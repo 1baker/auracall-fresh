@@ -1,3 +1,10 @@
+## 2026-12-08 — Local runtime review index
+
+Added the [local runtime review index](../reviews/local-runtime/README.md) with
+category counts and commit references for the evidence held in the private
+review repository. See [AuraCall PR #8](https://github.com/1baker/auracall-fresh/pull/8)
+and [work-tracker #1898](https://github.com/1baker/work-tracker/issues/1898).
+
 ## 2026-10-21 — Issue226 source merged, verified installation staged
 
 PR360/727fbf35d implements typed observed-child exit versus unknownCDP readiness.
