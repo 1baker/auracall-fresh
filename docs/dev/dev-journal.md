@@ -2,7 +2,8 @@
 
 Added the [local runtime review index](../reviews/local-runtime/README.md) with
 category counts and commit references for the evidence held in the private
-review repository. Tracked in [work-tracker #1898](https://github.com/1baker/work-tracker/issues/1898).
+review repository. See [AuraCall PR #8](https://github.com/1baker/auracall-fresh/pull/8)
+and [work-tracker #1898](https://github.com/1baker/work-tracker/issues/1898).
 
 ## 2026-10-21 — Issue226 source merged, verified installation staged
 
