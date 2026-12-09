@@ -887,10 +887,20 @@ test("Claude reads a two-exchange transcript and completes its second reply usin
 		cursor: secondAssistant,
 		turns: [{ id: firstAssistant, role: "assistant", text: "First answer", complete: true }, lastReply],
 	});
-	expect(await waitChat(page, {
+	const receipt: Parameters<typeof waitChat>[1] = {
 		state: "sent", document: "document", userKey: secondUser, userText: "Second question",
 		action: "click", baselineAssistantKeys: [firstAssistant],
-	}, timing)).toEqual({
+	};
+	const expected = {
 		state: "done", userKey: secondUser, assistantKey: secondAssistant, text: "Second answer",
-	});
+	};
+	expect(await waitChat(page, receipt, timing)).toEqual(expected);
+
+	const secondArticle = element(document, `article[data-of="${secondAssistant}"]`);
+	const laterAssistant = secondArticle.cloneNode(true) as Element;
+	laterAssistant.setAttribute("data-of", "50000000-0000-4000-8000-000000000005");
+	element(laterAssistant, '[data-cds="Prose"]').textContent = "Later assistant article";
+	element(document, '[data-testid="pane-scroller"]').append(laterAssistant);
+	element(secondArticle, '[data-testid="assistant-message"]').removeAttribute("data-turn-key");
+	expect(await waitChat(page, receipt, timing)).toEqual(expected);
 });

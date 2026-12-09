@@ -14,7 +14,6 @@ type ChatDomSelectors = {
 	transcript?: {
 		idAttribute: string;
 		pairAttribute: string;
-		replySuffix: string;
 		streaming: string;
 		assistantMessage: string;
 		userText: string;
@@ -66,7 +65,6 @@ export const CHAT_CDP_PROVIDERS = {
 			transcript: {
 				idAttribute: "data-of",
 				pairAttribute: "data-turn-key",
-				replySuffix: "-hub",
 				streaming: "data-is-streaming",
 				assistantMessage: '[data-cds="AssistantMessage"], [data-testid="assistant-message"]',
 				userText: '[data-testid="user-message"]',
@@ -80,7 +78,7 @@ export type ChatCdpProvider = keyof typeof CHAT_CDP_PROVIDERS;
 
 type Action = "click" | "enter";
 export type ChatVisibility = "visible" | "hidden";
-type Turn = { key: string; position: number; text: string; complete: boolean; replyTo?: string | null };
+type Turn = { key: string; position: number; text: string; complete: boolean; transcriptTurnKey?: string | null };
 export type ChatSnapshot = {
 	document: string;
 	visibility: ChatVisibility;
@@ -250,10 +248,6 @@ export function chatDom(
 				const key = node.getAttribute(transcript.idAttribute);
 				if (!key || unique.has(key) || userKeys.has(key)) continue;
 				const message = role === "assistant" ? node.querySelector(transcript.assistantMessage) : null;
-				const pair = message?.getAttribute(transcript.pairAttribute);
-				const replyTo = pair?.endsWith(transcript.replySuffix)
-					? pair.slice(0, -transcript.replySuffix.length)
-					: null;
 				const content = role === "assistant"
 					? message?.querySelector(transcript.assistantText)
 					: node.querySelector(transcript.userText);
@@ -262,7 +256,9 @@ export function chatDom(
 					position: order.get(node) ?? -1,
 					text: content ? text(content as HTMLElement) : "",
 					complete: idleSend && message?.getAttribute(transcript.streaming) === "false",
-					...(role === "assistant" && { replyTo }),
+					...(role === "assistant" && {
+						transcriptTurnKey: message?.getAttribute(transcript.pairAttribute) ?? null,
+					}),
 				});
 				continue;
 			}
@@ -512,14 +508,25 @@ export async function waitChat(
 				}
 				if (!user || user.key !== sent.userKey || user.text !== sent.userText)
 					return failure(page, "turn_changed");
-				const followsUser = ({ key, position, replyTo }: Turn) =>
-					position > user.position && !sent.baselineAssistantKeys.includes(key) &&
-					(replyTo === undefined || replyTo === user.key);
-				const candidates = current.dots
-					? current.assistants.slice(-1).filter(followsUser)
-					: current.assistants.filter(followsUser);
-				if (candidates.length > 1) return failure(page, "turn_changed");
-				const reply = candidates[0];
+				const followsUser = ({ key, position }: Turn) =>
+					position > user.position && !sent.baselineAssistantKeys.includes(key);
+				const following = current.dots
+					? current.assistants.slice(-1)
+					: current.assistants.filter(({ position }) => position > user.position);
+				const first = following[0];
+				const turnKey = first?.transcriptTurnKey;
+				let reply: Turn | undefined;
+				if (turnKey !== undefined) {
+					// The article order selects the reply. A present key is only a cross-check.
+					if (followsUser(first) &&
+						(!turnKey || turnKey === user.key || turnKey.startsWith(`${user.key}-`))) {
+						reply = first;
+					}
+				} else {
+					const candidates = following.filter(followsUser);
+					if (candidates.length > 1) return failure(page, "turn_changed");
+					reply = candidates[0];
+				}
 				if (reply && isReplyText(reply.text)) {
 					if (!replying) options.onReplying?.(reply.key);
 					replying = true;
