@@ -15,7 +15,7 @@ import {
 	type ChatSnapshot,
 	type ChatTurnStructure,
 } from "./chatCdp.js";
-import { buildClickDispatcher, dispatchComposerEnter } from "./domEvents.js";
+import { dispatchComposerEnter } from "./domEvents.js";
 
 const CHATGPT = CHAT_CDP_PROVIDERS.chatgpt.origin;
 const CLAUDE = CHAT_CDP_PROVIDERS.claude.origin;
@@ -157,12 +157,36 @@ export async function withChatCdpPage<T>(
 			throw new ChatCdpCommandError("target_unavailable", "Chat page evaluation failed.");
 		return result.result.value as R;
 	};
-	const effortKey = async (key: "ArrowLeft" | "ArrowRight" | "Escape") => {
-		const virtualKey = { ArrowLeft: 37, ArrowRight: 39, Escape: 27 }[key];
-		const event = { key, code: key, windowsVirtualKeyCode: virtualKey, nativeVirtualKeyCode: virtualKey };
-		await command(() => client.Input.dispatchKeyEvent({ ...event, type: "keyDown" }));
-		await command(() => client.Input.dispatchKeyEvent({ ...event, type: "keyUp" }));
+	type Point = { x: number; y: number };
+	const mouseMove = (point: Point) => command(() => client.Input.dispatchMouseEvent({ type: "mouseMoved", ...point }));
+	const mouseGesture = async (start: Point, end?: Point) => {
+		await mouseMove(start);
+		await command(() => client.Input.dispatchMouseEvent({
+			type: "mousePressed", ...start, button: "left", buttons: 1, clickCount: 1,
+		}));
+		try {
+			if (end) {
+				for (const fraction of [0.5, 1]) {
+					await command(() => client.Input.dispatchMouseEvent({
+						type: "mouseMoved", x: start.x + (end.x - start.x) * fraction,
+						y: start.y + (end.y - start.y) * fraction, button: "left", buttons: 1,
+					}));
+				}
+			}
+		} finally {
+			await command(() => client.Input.dispatchMouseEvent({
+				type: "mouseReleased", ...(end ?? start), button: "left", buttons: 0, clickCount: 1,
+			}));
+		}
 	};
+	const pointHelper = `
+		const center = node => {
+			const rect = node?.getBoundingClientRect();
+			return rect && rect.width > 0 && rect.height > 0
+				? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+				: null;
+		};
+	`;
 	let effortUrl: string | undefined;
 	// Bind effort proof to the URL as well as the document. ChatGPT changes
 	// conversation routes without replacing the document.
@@ -186,7 +210,7 @@ export async function withChatCdpPage<T>(
 		let buttonEnabled = false;
 		let snapshot = {
 			expanded: false, sliderFound: false, value: null as number | null,
-			proven: false, locked: false, focused: false,
+			proven: false, locked: false, start: null as Point | null, end: null as Point | null,
 		};
 		const report = () => probe?.({
 			mode, sessionFound, buttonVisible, buttonEnabled,
@@ -198,17 +222,15 @@ export async function withChatCdpPage<T>(
 			return { reason };
 		};
 		try {
-			const opening = await evaluate<{ url: string; composerFocused: boolean; buttonVisible: boolean; buttonEnabled: boolean }>(`
+			const opening = await evaluate<{ url: string; composerFocused: boolean; buttonVisible: boolean; buttonEnabled: boolean; openAt: Point | null }>(`
 				${guard}
 				${controls}
 				const buttonEnabled = Boolean(button && !button.disabled && button.getAttribute("aria-disabled") !== "true");
 				if (!buttonEnabled) return { url: location.href, composerFocused: false, buttonVisible: buttons.length > 0, buttonEnabled };
 				const composerFocused = Boolean(dom.composer && document.activeElement === dom.composer);
-				if (button.getAttribute("aria-expanded") !== "true") {
-					${buildClickDispatcher()}
-					dispatchClickSequence(button);
-				}
-				return { url: location.href, composerFocused, buttonVisible: true, buttonEnabled };
+				${pointHelper}
+				return { url: location.href, composerFocused, buttonVisible: true, buttonEnabled,
+					openAt: button.getAttribute("aria-expanded") !== "true" ? center(button) : null };
 			`);
 			sessionFound = true;
 			buttonVisible = opening.buttonVisible;
@@ -220,7 +242,8 @@ export async function withChatCdpPage<T>(
 			}
 			session = opening;
 			if (mode === "set") effortUrl = session.url;
-			const scan = async (focus = false) => {
+			if (opening.openAt) await mouseGesture(opening.openAt);
+			const scan = async () => {
 				snapshot = await evaluate<typeof snapshot>(`
 				${guard}
 				if (location.href !== ${JSON.stringify(session?.url)}) throw Error("Effort menu moved");
@@ -253,9 +276,20 @@ export async function withChatCdpPage<T>(
 					const match = (node.textContent ?? "").trim().match(/(?:^|[,\\s])([1-5])\\s+of\\s+5(?:$|[.!?](?:\\s|$))/i);
 					return match ? [Number(match[1])] : [];
 				}));
-				if (${focus} && value !== null) slider.focus();
+				${pointHelper}
+				const thumb = slider?.getBoundingClientRect();
+				const track = slider?.parentElement?.closest('[data-orientation="horizontal"]');
+				const rail = track?.getBoundingClientRect();
+				let start = null, end = null;
+				if (value !== null && rail?.width > (thumb?.width ?? 0) && rail.height > 0) {
+					const y = rail.top + rail.height / 2;
+					const xAt = index => rail.left + Math.max(0.5, Math.min(rail.width - 0.5,
+						rail.width * (getComputedStyle(track).direction === "rtl" ? 4 - index : index) / 4));
+					start = center(slider) ?? { x: xAt(value), y };
+					end = { x: xAt(${target}), y };
+				}
 				return { expanded, sliderFound: Boolean(slider), value, proven: value !== null && positions.size === 1 && positions.has(value + 1),
-					locked, focused: Boolean(slider && document.activeElement === slider) };
+					locked, start, end };
 			`, "() => null");
 				return snapshot;
 			};
@@ -274,15 +308,13 @@ export async function withChatCdpPage<T>(
 				if (current.value === null) return fail("invalid_slider_value");
 				if (!current.proven) return fail("position_unconfirmed");
 				if (mode === "verify" && current.value !== target) return fail("effort_changed");
-				for (let step = 0; step < 4 && current.value !== null && current.value !== target; step++) {
-					const focused = await scan(true);
-					if (!focused.focused || !focused.proven || focused.value !== current.value) return fail("slider_focus_unconfirmed");
-					if (mode === "set") previous ??= current.value;
-					const increment = current.value < target ? 1 : -1;
-					await effortKey(increment > 0 ? "ArrowRight" : "ArrowLeft");
-					const next = await sample(current.value + increment);
+				if (current.value !== target) {
+					if (!current.start || !current.end) return fail("slider_geometry_unconfirmed");
+					if (mode === "set") previous = current.value;
+					await mouseGesture(current.start, current.end);
+					const next = await sample(target);
 					if (next.value === current.value && next.locked) return fail("target_locked", "effort_unavailable");
-					if (!next.proven || next.value !== current.value + increment) return fail("key_step_unconfirmed");
+					if (!next.proven || next.value !== target) return fail("drag_unconfirmed");
 					current = next;
 				}
 				if (current.value !== target) return fail("target_unconfirmed");
@@ -295,13 +327,14 @@ export async function withChatCdpPage<T>(
 		}
 		if (session) {
 			try {
-				const isOpen = await evaluate<boolean>(`
+				const closeAt = await evaluate<Point | null>(`
 					${guard}
 					${controls}
 					if (location.href !== ${JSON.stringify(session.url)} || !button) throw Error("Effort menu moved");
-					return button.getAttribute("aria-expanded") === "true";
+					${pointHelper}
+					return button.getAttribute("aria-expanded") === "true" ? center(button) : null;
 				`, "() => null");
-				if (isOpen) await effortKey("Escape");
+				if (closeAt) await mouseGesture(closeAt);
 				await evaluate(`
 					${guard}
 					${controls}
@@ -317,8 +350,66 @@ export async function withChatCdpPage<T>(
 		report();
 		return { ...result, previous };
 	};
+	// Keep the same effort index contract as chat-cdp. Claude's Extra is
+	// observable for restoration, while Max is never selected here.
+	const claudeLevels = ["Extra", "Low", "Medium", "High", "Max"] as const;
+	const claudeEffort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode) => {
+		const targetLabel = claudeLevels[target];
+		if (!targetLabel || targetLabel === "Max") return { reason: "effort_unavailable" };
+		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : undefined;
+		const scan = () => evaluate<{ url: string; value: number; button: Point | null;
+			submenu: Point | null; option: Point | null }>(`
+			if (identity !== ${JSON.stringify(originalDocument)} ||
+				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
+				throw Error("Effort target changed");
+			${pointHelper}
+			const only = nodes => nodes.length === 1 ? nodes[0] : null;
+			const eligible = node => visible(node) && !node.matches('[disabled], [aria-disabled="true"], [data-disabled]');
+			const button = only([...document.querySelectorAll('button[aria-label^="Model: Opus 5.5 "]')].filter(eligible));
+			const label = button?.getAttribute("aria-label").slice("Model: Opus 5.5 ".length);
+			const value = ${JSON.stringify(claudeLevels)}.indexOf(label);
+			const text = node => (node.innerText ?? node.textContent ?? "").trim().replace(/\\s+/g, " ");
+			const submenu = only([...document.querySelectorAll('[role="menu"] [role="menuitem"]')].filter(node =>
+				eligible(node) && /^Effort(?:[\\s/]|$)/.test(text(node))));
+			const option = only([...document.querySelectorAll('[role="menu"] [role="menuitemradio"]')].filter(node =>
+				eligible(node) && (text(node) === ${JSON.stringify(targetLabel)} ||
+					text(node) === ${JSON.stringify(targetLabel + " Recommended")})));
+			return { url: location.href, value, button: center(button), submenu: center(submenu), option: center(option) };
+		`, "() => null");
+		const ready = async (predicate: (state: Awaited<ReturnType<typeof scan>>) => boolean, url: string) => {
+			for (let attempt = 0; attempt <= 5; attempt++) {
+				const state = await scan();
+				if (state.url !== url) throw Error("Effort menu moved");
+				if (predicate(state)) return state;
+				if (attempt < 5) await delay(50);
+			}
+		};
+		let previous: number | undefined;
+		try {
+			const state = await scan();
+			const { url, value, button } = state;
+			if (!button || value < 0) return { reason: mode === "set" ? "effort_unavailable" : "effort_unconfirmed" };
+			if (mode === "verify") return value === target ? {} : { reason: "effort_unconfirmed" };
+			if (mode === "set") effortUrl = url;
+			if (value === target) return {};
+			if (!state.submenu && !state.option) await mouseGesture(button);
+			const menu = await ready(current => Boolean(current.submenu || current.option), url);
+			if (!menu) return { reason: "effort_unavailable" };
+			if (!menu.option && menu.submenu) {
+				await mouseMove(menu.submenu);
+			}
+			const options = await ready(current => Boolean(current.option), url);
+			if (!options?.option) return { reason: "effort_unavailable" };
+			if (mode === "set") previous = value;
+			await mouseGesture(options.option);
+			return await ready(current => current.value === target && !current.submenu && !current.option, url)
+				? { previous } : { previous, reason: "effort_unconfirmed" };
+		} catch {
+			return { previous, reason: "effort_unconfirmed" };
+		}
+	};
 	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {
-		effort: provider === "chatgpt" ? effort : undefined,
+		effort: provider === "chatgpt" ? effort : provider === "claude" ? claudeEffort : undefined,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: (signal) => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };", undefined, signal),
 		type: async (prompt, identity, onInsert) => {

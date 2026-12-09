@@ -1,3 +1,20 @@
+## 2026-12-09 — Verify live ChatGPT drag and repair Claude.ai send confirmation
+
+[#1950](https://github.com/1baker/work-tracker/issues/1950) exercised the
+ChatGPT source mouse drag from High to Extra High on Baker's chromiumQ,
+verified the setting after reopening, then confirmed one send.
+A redacted Claude.ai transcript fixture reproduces its omitted final
+line ending after dispatch. The corrected receipt path is fixture-tested.
+
+## 2026-12-09 — Verify effort changes through mouse input
+
+The [#1950 reopen](https://github.com/1baker/work-tracker/issues/1950) adds
+a ChatGPT mouse drag and Claude.ai Effort menu selection. The live pass
+requires before and after screenshots, a persistence check after reopening,
+the full effort label map, and one send per provider with restore disabled.
+The approved chromiumQ CDP 9333 access plan reported
+`runtime_admission_draining` during the ownership transfer.
+
 ## 2026-12-08 — Verify and restore chat-cdp effort
 
 [#1950](https://github.com/1baker/work-tracker/issues/1950) adds verified thinking

@@ -112,6 +112,7 @@ export type ChatSnapshot = {
 	users: Turn[];
 	assistants: Turn[];
 	busy: boolean;
+	claude?: true;
 	superhuman?: {
 		approvalMode: string | null;
 		unknownControl?: string;
@@ -465,6 +466,7 @@ export function chatDom(
 		action,
 		snapshot: {
 			dots, visibility, composer: composerText, action, users, assistants, busy,
+			...(transcript && { claude: true as const }),
 			...(approval && { superhuman: approval }),
 		},
 	};
@@ -512,6 +514,12 @@ function hiddenFramePoll(page: Pick<ChatPage, "forceFrame">, timing: Timing, dea
 
 function normalizePrompt(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
+}
+
+function matchesEcho(snapshot: ChatSnapshot, received: string, expected: string): boolean {
+	if (snapshot.superhuman) return normalizePrompt(received) === normalizePrompt(expected);
+	// Claude can omit the prompt file's final line ending from the echoed turn.
+	return received === expected || (snapshot.claude === true && received === expected.replace(/\r?\n$/, ""));
 }
 
 export async function sendChat(
@@ -696,9 +704,7 @@ async function sendChatOnce(
 			const composerEmpty = current.composer === "";
 			const go = current.superhuman;
 			const newest = go ? go.latestUser : current.users.at(-1);
-			const promptMatches = Boolean(newest && (goBaseline
-				? normalizePrompt(newest.text) === normalizePrompt(prompt)
-				: newest.text === prompt));
+			const promptMatches = Boolean(newest && matchesEcho(current, newest.text, prompt));
 			let hasEcho: boolean;
 			if (goBaseline && go) {
 				const taskMatches = !goBaseline.taskId || go.taskId === goBaseline.taskId;
@@ -813,9 +819,7 @@ export async function waitChat(
 					await pauseForReply();
 					continue;
 				}
-				const matchesPrompt = user && (current.superhuman
-					? normalizePrompt(user.text) === normalizePrompt(sent.userText)
-					: user.text === sent.userText);
+				const matchesPrompt = user && matchesEcho(current, user.text, sent.userText);
 				if (!user || user.key !== userKey || !matchesPrompt)
 					return failure(page, "turn_changed");
 				const followsUser = ({ key, position }: Turn) => position > user.position &&

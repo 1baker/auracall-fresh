@@ -1,6 +1,6 @@
-# ChatGPT thinking effort in chat-cdp
+# Thinking effort in chat-cdp
 
-Use `chat-cdp send --effort <level>` with the selected ChatGPT tab and prompt file.
+Use `chat-cdp send --effort <level>` with the selected ChatGPT or Claude.ai tab and prompt file.
 The default, `current`, leaves the model and effort controls alone. Explicit
 levels use the normal ChatGPT composer's five-position slider. Project and dots
 composers may have no effort control.
@@ -13,7 +13,13 @@ composers may have no effort control.
 | `heavy` | 3 | Difficult debugging, complex design and multi-source analysis |
 | `max` | 4 | Pro for proposals and hard research |
 
-The command compares the slider's numeric value with its visible position
+ChatGPT uses CDP mouse events to drag the slider. On Claude.ai, the same
+options `light`, `standard`, and `heavy` select Low, Medium, and High
+from the Opus 5.5 Effort menu using mouse input. Claude Max is unavailable
+through this command. The send checks the resulting composer label while
+keeping Opus 5.5 selected.
+
+For ChatGPT, the command compares the slider's numeric value with its visible position
 announcement before typing, then verifies the position again before dispatch.
 `effort_set` precedes `typed`. A missing or unreachable position returns
 `effort_unavailable`. Inconsistent evidence returns `effort_unconfirmed`.

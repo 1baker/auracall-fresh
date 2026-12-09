@@ -1,3 +1,16 @@
+## 2026-12-09 — Confirm Claude.ai echoes with an omitted final line ending
+
+Claude.ai can render the sent text without the final line ending from a prompt
+file. Send confirmation and reply polling accept that echo while retaining
+the new-turn, exact-document, and draft-cleared checks.
+
+## 2026-12-09 — Select chat-cdp effort with mouse input
+
+ChatGPT uses a CDP mouse drag from the slider thumb to the requested
+position. Claude.ai opens the Opus 5.5 Effort submenu and clicks the
+requested radio item. Both providers confirm effort before typing and
+again before dispatch.
+
 ## 2026-12-08 — Verify ChatGPT effort before typing and dispatch
 
 chat-cdp checks the ChatGPT slider value against the visible position before
