@@ -1,3 +1,10 @@
+## 2026-12-08 — Add the Claude chat-cdp provider
+
+[#1957](https://github.com/1baker/work-tracker/issues/1957) uses sanitized
+composer and transcript fixtures to verify Claude target routing, one direct
+Send click in a hidden document, and stable assistant replies. Live validation
+remains with the PM.
+
 ## 2026-12-08 — Dispatch chat-cdp sends in hidden tabs
 
 For [#1948](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7539483963),

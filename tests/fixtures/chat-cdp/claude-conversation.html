@@ -1,0 +1,20 @@
+<!doctype html>
+<main data-testid="primary-pane">
+  <div data-testid="pane-scroller">
+    <div data-testid="transcript-row" data-index="0">
+      <article role="article" data-transcript-row="true" data-perf-row="human" data-perf-row-streaming="false" data-of="10000000-0000-4000-8000-000000000001" data-message-position="0">
+        <div data-cds="UserMessage" data-turn-key="10000000-0000-4000-8000-000000000001">
+          <div data-testid="user-message"><p>Fixture prompt</p></div>
+        </div>
+      </article>
+    </div>
+    <div data-testid="transcript-row" data-index="1" data-last-message="true">
+      <article role="article" data-transcript-row="true" data-perf-row="assistant" data-perf-row-streaming="true" data-of="20000000-0000-4000-8000-000000000002" data-message-position="1">
+        <div data-cds="AssistantMessage" data-testid="assistant-message" data-turn-key="10000000-0000-4000-8000-000000000001-hub" data-is-streaming="true">
+          <div data-cds="Prose"><p>Fixture reply</p><p>Second paragraph</p></div>
+        </div>
+      </article>
+    </div>
+  </div>
+  <div contenteditable="true" class="tiptap ProseMirror" data-testid="chat-input" aria-label="Write your prompt to Claude"><p></p></div>
+</main>

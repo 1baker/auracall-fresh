@@ -785,3 +785,71 @@ test.each([
 		"sent",
 	]);
 });
+
+test("Claude recognizes the empty composer and waits for the Send control to enable", () => {
+	const { document, visible } = fixture("claude-composer");
+	Object.defineProperty(document, "visibilityState", { value: "hidden" });
+	expect(snapshotChat(document, visible, "document", false, "claude")).toMatchObject({
+		composer: "",
+		action: null,
+		visibility: "hidden",
+	});
+	element(document, '[data-testid="chat-input"] p').textContent = "Fixture prompt";
+	element(document, '[data-testid="chat-input-send"]').removeAttribute("disabled");
+	expect(snapshotChat(document, visible, "document", false, "claude")).toMatchObject({
+		composer: "Fixture prompt",
+		action: "click",
+	});
+});
+
+test("Claude waits for the paired assistant to finish streaming and the idle Send control to return", async () => {
+	const { document, visible } = fixture("claude-conversation");
+	const userKey = "10000000-0000-4000-8000-000000000001";
+	const assistantKey = "20000000-0000-4000-8000-000000000002";
+	const assistant = element(document, '[data-testid="assistant-message"]');
+	const pane = element(document, '[data-testid="primary-pane"]');
+	const page = {
+		observe: async () => snapshotChat(document, visible, "document", false, "claude"),
+		type: vi.fn(),
+		dispatch: vi.fn(),
+		screenshot: vi.fn(),
+	};
+	const text = "Fixture reply\nSecond paragraph";
+	expect(await page.observe()).toMatchObject({
+		busy: true,
+		assistants: [{ key: assistantKey, complete: false }],
+	});
+	let elapsed = 0;
+	const reply = await waitChat(
+		page,
+		{ state: "sent", document: "document", userKey, userText: "Fixture prompt", action: "click", baselineAssistantKeys: [] },
+		{
+			now: () => elapsed,
+			timeoutMs: 5000,
+			stableMs: 100,
+			pause: async () => {
+				elapsed += 100;
+				if (elapsed === 200) {
+					assistant.setAttribute("data-is-streaming", "false");
+					assistant.closest("article")?.setAttribute("data-perf-row-streaming", "false");
+				}
+				if (elapsed === 400) {
+					assistant.setAttribute("data-turn-key", "another-user-hub");
+					pane.insertAdjacentHTML("beforeend", '<button data-testid="chat-input-send" disabled></button>');
+				}
+				if (elapsed === 700) assistant.setAttribute("data-turn-key", `${userKey}-hub`);
+			},
+		},
+	);
+	expect(elapsed).toBe(800);
+	expect(reply).toEqual({ state: "done", text, userKey, assistantKey });
+	const turns = await readChatTurns(page, userKey, "assistant", {
+		now: () => elapsed,
+		stableMs: 100,
+		pause: async () => { elapsed += 100; },
+	});
+	expect(turns).toEqual({
+		cursor: assistantKey,
+		turns: [{ id: assistantKey, role: "assistant", text, complete: true }],
+	});
+});

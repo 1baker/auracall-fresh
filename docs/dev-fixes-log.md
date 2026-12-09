@@ -1,3 +1,10 @@
+## 2026-12-08 — Match Claude transcript messages by ID and turn key
+
+Claude's transcript uses a distinct article ID for each message. Read cursors
+use that ID. Wait pairs the assistant with the sent user via the turn key and
+requires streaming to end and the empty composer's disabled Send control to
+return before sampling for a stable reply.
+
 ## 2026-12-08 — Use direct Send clicks in hidden chat tabs
 
 A hidden Derpy tab can ignore Enter and synthetic mouse events. Use one direct

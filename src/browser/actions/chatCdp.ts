@@ -1,5 +1,26 @@
 import { isAnswerNowPlaceholderText } from "./assistantResponse.js";
 
+type ChatDomSelectors = {
+	composer: readonly string[];
+	send: readonly string[];
+	stop: string;
+	region: string;
+	user: string;
+	assistant: string;
+	dots: { message: string; fittedText: string; busy: string };
+	turn: string;
+	terminal: string;
+	completion: string;
+	transcript?: {
+		idAttribute: string;
+		pairAttribute: string;
+		replySuffix: string;
+		streaming: string;
+		userText: string;
+		assistantText: string;
+	};
+};
+
 export const CHAT_CDP_SELECTORS = {
 	version: 2,
 	composer: [
@@ -28,9 +49,36 @@ export const CHAT_CDP_SELECTORS = {
 		'button[aria-label="Copy" i], button[aria-label="Copy response" i], button[data-testid="copy-turn-action-button"]',
 } as const;
 
+export const CHAT_CDP_PROVIDERS = {
+	chatgpt: { origin: "https://chatgpt.com", selectors: CHAT_CDP_SELECTORS },
+	claude: {
+		origin: "https://claude.ai",
+		selectors: {
+			...CHAT_CDP_SELECTORS,
+			composer: ['[contenteditable="true"].tiptap.ProseMirror[data-testid="chat-input"]'],
+			send: ['button[data-testid="chat-input-send"]'],
+			stop: '[data-cds="AssistantMessage"][data-is-streaming="true"]',
+			region: '[data-testid="pane-scroller"]',
+			user: 'article[data-transcript-row="true"][data-perf-row="human"][data-of] [data-cds="UserMessage"][data-turn-key]',
+			assistant: 'article[data-transcript-row="true"][data-perf-row="assistant"][data-of] [data-cds="AssistantMessage"][data-turn-key]',
+			turn: 'article[data-transcript-row="true"][data-of]',
+			transcript: {
+				idAttribute: "data-of",
+				pairAttribute: "data-turn-key",
+				replySuffix: "-hub",
+				streaming: "data-is-streaming",
+				userText: '[data-testid="user-message"]',
+				assistantText: '[data-cds="Prose"]',
+			},
+		},
+	},
+} satisfies Record<string, { origin: string; selectors: ChatDomSelectors }>;
+
+export type ChatCdpProvider = keyof typeof CHAT_CDP_PROVIDERS;
+
 type Action = "click" | "enter";
 export type ChatVisibility = "visible" | "hidden";
-type Turn = { key: string; position: number; text: string; complete: boolean };
+type Turn = { key: string; position: number; text: string; complete: boolean; replyTo?: string };
 export type ChatSnapshot = {
 	document: string;
 	visibility: ChatVisibility;
@@ -97,7 +145,7 @@ export function findChatTurns(
 	document: Document,
 	root: ParentNode | null,
 	visible: (node: Element) => boolean,
-	selectors: typeof CHAT_CDP_SELECTORS,
+	selectors: ChatDomSelectors,
 	dots: boolean,
 ): TurnNode[] {
 	if (!root) return [];
@@ -136,7 +184,7 @@ export function findChatTurns(
 export function chatDom(
 	document: Document,
 	visible: (node: Element) => boolean,
-	selectors: typeof CHAT_CDP_SELECTORS,
+	selectors: ChatDomSelectors,
 	dots: boolean,
 	findTurns = findChatTurns,
 ) {
@@ -157,11 +205,14 @@ export function chatDom(
 	const regions = Array.from(document.querySelectorAll(selectors.region)).filter(visible);
 	const region = regions.length === 1 ? regions[0] : regions.length === 0 ? document : null;
 	const composer = region && editors.length === 1 ? (editors[0] as HTMLElement) : null;
-	const form = composer?.closest("form, [data-chatgpt-composer], [data-testid*='composer']");
+	const transcript = selectors.transcript;
+	const form = composer && (transcript
+		? document
+		: composer.closest("form, [data-chatgpt-composer], [data-testid*='composer']"));
 	const buttons = form ? choose(form, selectors.send) : [];
 	const send = buttons.length === 1 && enabled(buttons[0]) ? (buttons[0] as HTMLButtonElement) : null;
 	const hasSend = Boolean(form?.querySelector(selectors.send.join(", ")));
-	const action: Action | null = composer && (send ? "click" : hasSend ? null : "enter");
+	const action: Action | null = composer && (send ? "click" : hasSend || transcript ? null : "enter");
 	const visibility: ChatVisibility = document.visibilityState === "hidden" ? "hidden" : "visible";
 	const observed = findTurns(document, region, visible, selectors, dots);
 	const order = new Map(observed.map(({ node }, index) => [node, index]));
@@ -181,6 +232,8 @@ export function chatDom(
 		}
 		return node.innerText ?? node.textContent ?? "";
 	};
+	const composerText = composer ? text(composer) : null;
+	const idleSend = buttons.length === 1 && !send && composerText === "";
 	const turns = (role: TurnRole, userKeys = new Set<string>()): Turn[] => {
 		const matching = observed.filter((entry) => entry.role === role);
 		const unique = new Map<string, Turn>();
@@ -188,6 +241,24 @@ export function chatDom(
 			if (matching.some(({ node: candidate }) => candidate !== node && node.contains(candidate)))
 				continue;
 			const group = node.closest(selectors.turn);
+			if (transcript) {
+				const key = group?.getAttribute(transcript.idAttribute);
+				const pair = node.getAttribute(transcript.pairAttribute);
+				const content = node.querySelector(role === "user" ? transcript.userText : transcript.assistantText);
+				if (!key || !pair || !content || !visible(content) || unique.has(key) || userKeys.has(key)) continue;
+				const replyTo = role === "assistant" && pair.endsWith(transcript.replySuffix)
+					? pair.slice(0, -transcript.replySuffix.length)
+					: undefined;
+				if (role === "assistant" ? !replyTo : pair !== key) continue;
+				unique.set(key, {
+					key,
+					position: order.get(node) ?? -1,
+					text: text(content as HTMLElement),
+					complete: Boolean(replyTo) && idleSend && node.getAttribute(transcript.streaming) === "false",
+					...(replyTo && { replyTo }),
+				});
+				continue;
+			}
 			const groupKey =
 				group?.getAttribute("data-turn-key") ??
 				group?.getAttribute("data-message-id") ??
@@ -228,7 +299,7 @@ export function chatDom(
 		composer,
 		send,
 		action,
-		snapshot: { dots, visibility, composer: composer ? text(composer) : null, action, users, assistants, busy },
+		snapshot: { dots, visibility, composer: composerText, action, users, assistants, busy },
 	};
 }
 
@@ -237,8 +308,9 @@ export function snapshotChat(
 	visible: (node: Element) => boolean,
 	identity: string,
 	dots = false,
+	provider: ChatCdpProvider = "chatgpt",
 ): ChatSnapshot {
-	return { ...chatDom(document, visible, CHAT_CDP_SELECTORS, dots).snapshot, document: identity };
+	return { ...chatDom(document, visible, CHAT_CDP_PROVIDERS[provider].selectors, dots).snapshot, document: identity };
 }
 
 async function evidence(page: ChatPage): Promise<string | null> {
@@ -432,8 +504,9 @@ export async function waitChat(
 				}
 				if (!user || user.key !== sent.userKey || user.text !== sent.userText)
 					return failure(page, "turn_changed");
-				const followsUser = ({ key, position }: Turn) =>
-					position > user.position && !sent.baselineAssistantKeys.includes(key);
+				const followsUser = ({ key, position, replyTo }: Turn) =>
+					position > user.position && !sent.baselineAssistantKeys.includes(key) &&
+					(replyTo === undefined || replyTo === user.key);
 				const candidates = current.dots
 					? current.assistants.slice(-1).filter(followsUser)
 					: current.assistants.filter(followsUser);
@@ -573,7 +646,7 @@ export type ChatTurnStructure = {
 export function inspectChatTurns(
 	document: Document,
 	visible: (node: Element) => boolean,
-	selectors: typeof CHAT_CDP_SELECTORS,
+	selectors: ChatDomSelectors,
 	dots: boolean,
 	findTurns = findChatTurns,
 ): ChatTurnStructure[] {
@@ -581,6 +654,7 @@ export function inspectChatTurns(
 	if (regions.length > 1) throw Error("Ambiguous conversation region");
 	const root = regions[0] ?? document;
 	const names = [
+		...(selectors.transcript ? [selectors.transcript.idAttribute] : []),
 		"data-turn-key",
 		"data-message-id",
 		"data-response-body",
