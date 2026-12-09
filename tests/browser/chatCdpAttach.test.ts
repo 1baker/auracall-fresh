@@ -1,9 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { assert, beforeEach, expect, test, vi } from "vitest";
-import { sendChat } from "../../src/browser/actions/chatCdp.js";
+import { sendChat, waitChat, type ChatTraceDetail } from "../../src/browser/actions/chatCdp.js";
 import {
 	parseChatCdpPort,
 	parseChatTarget,
@@ -540,3 +542,277 @@ test("Claude targets accept only the official new and UUID chat routes", async (
 	}, vi.fn())).rejects.toThrow(/does not match/);
 	expect(cdp.list).not.toHaveBeenCalled();
 });
+
+const goRoot = "https://go.superhuman.com/";
+const goPath = "/tasks/30000000-0000-4000-8000-000000000003";
+const goUrl = new URL(goPath, goRoot);
+
+test("Superhuman targets accept the root and exact task routes only", () => {
+	for (const target of [goUrl.href, goPath]) expect(parseChatTarget(target)).toEqual(goUrl);
+	expect(parseChatTarget(goRoot)).toEqual(new URL(goRoot));
+	for (const target of [
+		"https://go.superhuman.com.example/",
+		"https://go.superhuman.com/tasks/invalid",
+		"https://go.superhuman.com/settings",
+		"https://name@go.superhuman.com/",
+	]) expect(() => parseChatTarget(target)).toThrow();
+});
+
+async function goFixtureCli(action: "send" | "wait", content: string) {
+	const dir = mkdtempSync(join(tmpdir(), "chat-cdp-go-test-"));
+	const file = join(dir, "input");
+	const argv = process.argv;
+	const exitCode = process.exitCode;
+	const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
+	const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+	try {
+		writeFileSync(file, content);
+		vi.resetModules();
+		process.exitCode = undefined;
+		process.argv = ["node", "chat-cdp", action, ...(action === "send"
+			? ["--trace", "--provider", "superhuman", "--target", "current", "--prompt-file", file]
+			: ["--trace", "--receipt", file])];
+		await import("../../bin/chat-cdp.js");
+		expect(stdout).toHaveBeenCalledOnce();
+		return {
+			verdict: JSON.parse(stdout.mock.calls[0][0]),
+			trace: stderr.mock.calls.map(([line]) => JSON.parse(line)).filter(({ stage }) => stage),
+		};
+	} finally {
+		process.argv = argv;
+		process.exitCode = exitCode;
+		stdout.mockRestore();
+		stderr.mockRestore();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)(
+	"Superhuman uses native textarea input and only clicks Send on the %s target",
+	async (target) => {
+		const existing = target !== "new" && target !== "task";
+		let location = existing ? goUrl : new URL(goRoot);
+		cdp.list.mockResolvedValue([{ ...tab, id: "other" }, { ...tab, url: location.href }]);
+		const { document, window } = parseHTML(
+			readFileSync(new URL("../fixtures/chat-cdp/superhuman-two-exchanges.html", import.meta.url), "utf8"),
+		);
+		Object.defineProperty(document, "URL", { get: () => location.href });
+		const composer = document.querySelector<HTMLTextAreaElement>("textarea");
+		const send = document.querySelector<HTMLButtonElement>('button[aria-label="Send message"]');
+		const thread = document.querySelector('[data-testid="chat-messages"]');
+		assert(composer && send && thread);
+		if (target === "new") thread.innerHTML = "";
+		if (existing) {
+			thread.querySelector('[data-message-id="20000000-0000-4000-8000-000000000002"]')?.remove();
+			thread.querySelectorAll('[data-testid="UserChatMessage"]')[1]?.remove();
+			Object.defineProperty(document, "visibilityState", { value: "hidden" });
+		}
+		const visibleRect = () => ({ width: 10, height: 10 });
+		for (const node of document.querySelectorAll("*")) {
+			Object.defineProperty(node, "getBoundingClientRect", { value: visibleRect });
+		}
+		const clicks: string[] = [];
+		for (const button of document.querySelectorAll("button")) {
+			button.click = () => { clicks.push(button.getAttribute("aria-label") ?? ""); };
+		}
+		const inputs: string[] = [];
+		composer.addEventListener("input", () => {
+			inputs.push(composer.value);
+			send.removeAttribute("disabled");
+		});
+		let appendLateEcho: (() => void) | undefined;
+		send.click = () => {
+			clicks.push("Send message");
+			location = goUrl;
+			composer.value = "";
+			send.setAttribute("disabled", "");
+			const user = document.createElement("div");
+			user.setAttribute("data-testid", "UserChatMessage");
+			user.textContent = existing ? "  Fixture\n   prompt  " : "Fixture prompt";
+			Object.defineProperty(user, "getBoundingClientRect", { value: visibleRect });
+			if (existing) {
+				const appendEcho = () => {
+					thread.innerHTML += `<div data-testid="UserChatMessage"><span>${user.textContent}</span></div>
+					<div data-testid="AssistantChatMessage" data-message-id="20000000-0000-4000-8000-000000000002"
+						data-message-state="final"><p>Second answer<time datetime="2026-12-08T22:00:00Z">Just now</time></p>
+						<div><button aria-label="Copy">Copy</button><button aria-label="Good response">Good response</button></div></div>`;
+					for (const node of thread.querySelectorAll("*")) {
+						const echo = node === thread.querySelectorAll('[data-testid="UserChatMessage"]')[1];
+						Object.defineProperty(node, "getBoundingClientRect", {
+							value: echo ? () => ({ width: 0, height: 0 }) : visibleRect,
+						});
+					}
+				};
+				if (target !== "current") appendLateEcho = appendEcho;
+				else appendEcho();
+			} else {
+				thread.append(user);
+			}
+		};
+		const pageTimer = vi.fn(() => 1);
+		const animationFrame = vi.fn(() => 1);
+		let timeOrigin = 123;
+		const navigate = vi.fn(async ({ url }: { url: string }) => {
+			location = new URL(url);
+			timeOrigin++;
+			return { loaderId: "fixture-navigation" };
+		});
+		const key = vi.fn();
+		const insert = vi.fn();
+		const clip = { x: 0, y: 0, width: 1, height: 1, scale: 1 };
+		let frameReply: Element | null = null;
+		const screenshot = vi.fn(async (params: unknown) => {
+			expect(params).toEqual({ format: "png", fromSurface: true, clip });
+			if (target === "framed" && appendLateEcho) {
+				appendLateEcho();
+				appendLateEcho = undefined;
+				frameReply = thread.querySelector('[data-message-id="20000000-0000-4000-8000-000000000002"]');
+				assert(frameReply);
+				frameReply.remove();
+			} else if (frameReply) {
+				thread.append(frameReply);
+				frameReply = null;
+			}
+			return { data: "fixture-frame-bytes" };
+		});
+		cdp.attach.mockResolvedValue({
+			close: vi.fn().mockResolvedValue(undefined),
+			Page: { navigate, captureScreenshot: screenshot },
+			Runtime: {
+				evaluate: async ({ expression, awaitPromise }: { expression: string; awaitPromise: boolean }) => {
+					expect(awaitPromise).toBe(false);
+					return {
+						result: {
+							value: runInNewContext(expression, {
+								document,
+								location,
+								performance: { timeOrigin },
+								getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+								HTMLTextAreaElement: window.HTMLTextAreaElement,
+								InputEvent: window.Event,
+								setTimeout: pageTimer,
+								requestAnimationFrame: animationFrame,
+							}),
+						},
+					};
+				},
+			},
+			Input: { insertText: insert, dispatchKeyEvent: key },
+		});
+		if (target === "current") {
+			const sendClock = vi.spyOn(performance, "now");
+			let sendElapsed = 0;
+			sendClock.mockImplementation(() => { sendElapsed += 5000; return sendElapsed; });
+			const { verdict, trace } = await goFixtureCli("send", "Fixture prompt").finally(() => sendClock.mockRestore());
+			expect(trace.map(({ stage }) => stage)).toEqual([
+				"validating", "attaching", "observing", "typing", "typed", "waiting_for_send",
+				"send_ready", "dispatch_started", "dispatch_acknowledged", "confirming", "confirmation_sample", "sent",
+			]);
+			expect(trace.find(({ stage }) => stage === "confirmation_sample")).toEqual({
+				stage: "confirmation_sample", timestamp: expect.any(String), visibility: "hidden",
+				baselineUserCount: 1, userCount: 2, promptMatches: true, composerEmpty: true,
+				documentMatches: true, taskMatches: true, userKeyPresent: true,
+			});
+			expect(verdict).toMatchObject({ state: "sent", action: "click", userKey: `${goPath.split("/").at(-1)}:2` });
+			const clock = vi.spyOn(performance, "now");
+			let elapsed = 0;
+			clock.mockImplementation(() => { elapsed += 5000; return elapsed; });
+			try {
+				const wait = await goFixtureCli("wait", JSON.stringify(verdict));
+				expect(wait.verdict).toMatchObject({
+					state: "done", text: "Second answer", approval_mode: "Ask for approval",
+				});
+				expect(wait.trace.filter(({ stage }) => stage === "frame_forced")).toEqual([
+					{ stage: "frame_forced", timestamp: expect.any(String), count: 1 },
+				]);
+			} finally {
+				clock.mockRestore();
+			}
+		} else {
+			let elapsed = 0;
+			const sampleTimes: number[] = [];
+			const frameCounts: number[] = [];
+			const trace = (stage: string, _visibility: unknown, detail?: ChatTraceDetail) => {
+				if (stage === "confirmation_sample") sampleTimes.push(elapsed);
+				if (stage === "frame_forced" && detail && "count" in detail) frameCounts.push(detail.count);
+			};
+			const initialPause = async (ms = 250) => {
+				elapsed += ms;
+				if (target === "delayed" && elapsed === 2000) {
+					assert(appendLateEcho);
+					appendLateEcho();
+				}
+			};
+			const result = await withChatCdpPage({
+				port: 9333,
+				provider: "superhuman",
+				target: target === "task" ? parseChatTarget(goPath) : existing ? "current" : "new",
+			}, async (page) => {
+				const sent = await sendChat(page, "Fixture prompt", {
+					now: () => elapsed,
+					pause: initialPause,
+					timeoutMs: target === "framed" ? 4000 : undefined,
+					trace,
+				});
+				if (target === "framed") {
+					assert(sent.state === "sent");
+					expect(await waitChat(page, sent, {
+						now: () => elapsed, pause: initialPause, timeoutMs: 4000, stableMs: 250, trace,
+					})).toMatchObject({ state: "done", text: "Second answer" });
+					expect(frameCounts).toEqual([1, 1]);
+					expect(screenshot).toHaveBeenCalledTimes(2);
+				}
+				const inspected = await page.inspect();
+				expect(inspected.filter(({ role }) => role === "user").at(-1)).toEqual({
+					role: "user", keys: [{ name: "data-testid", value: "UserChatMessage" }], textNodeCount: 1,
+				});
+				return sent;
+			});
+			if (target === "delayed") {
+				expect(result).toMatchObject({ state: "sent", action: "click" });
+				expect(sampleTimes).toEqual([0, 250, 500, 750, 1000, 1250, 1500, 1750, 2000]);
+			} else if (target === "uncertain") {
+				expect(sampleTimes).toHaveLength(120);
+				expect(sampleTimes[0]).toBe(0);
+				expect(sampleTimes.at(-1)).toBe(29_750);
+				expect(elapsed).toBe(30_000);
+				expect(result).toMatchObject({
+					state: "uncertain", reason: "send_unconfirmed", baselineUserCount: 1,
+					baselineLastAssistantKey: "10000000-0000-4000-8000-000000000001",
+				});
+				const { baselineLastAssistantKey: _missing, ...incomplete } = result as {
+					baselineLastAssistantKey: string;
+				};
+				const attaches = cdp.attach.mock.calls.length;
+				expect((await goFixtureCli("wait", JSON.stringify({ ...incomplete, tabId: tab.id, port: 9333 }))).verdict)
+					.toMatchObject({ state: "failed", reason: "invalid_receipt" });
+				expect(cdp.attach.mock.calls).toHaveLength(attaches);
+				assert(appendLateEcho);
+				appendLateEcho();
+				const clock = vi.spyOn(performance, "now");
+				clock.mockImplementation(() => { elapsed += 5000; return elapsed; });
+				try {
+					expect((await goFixtureCli("wait", JSON.stringify({ ...result, tabId: tab.id, port: 9333 }))).verdict)
+						.toMatchObject({ state: "done", text: "Second answer", approval_mode: "Ask for approval" });
+				} finally {
+					clock.mockRestore();
+				}
+			} else {
+				expect(result).toMatchObject({
+					state: "sent",
+					action: "click",
+					userKey: `${goPath.split("/").at(-1)}:${target === "new" ? 0 : target === "framed" ? 2 : 4}`,
+				});
+			}
+		}
+		expect(pageTimer).not.toHaveBeenCalled();
+		expect(animationFrame).not.toHaveBeenCalled();
+		expect(inputs).toEqual(["Fixture prompt"]);
+		expect(clicks).toEqual(["Send message"]);
+		expect(insert).not.toHaveBeenCalled();
+		expect(key).not.toHaveBeenCalled();
+		if (!existing) expect(screenshot).not.toHaveBeenCalled();
+		if (existing) expect(navigate).not.toHaveBeenCalled();
+		else expect(navigate).toHaveBeenCalledExactlyOnceWith({ url: target === "new" ? goRoot : goUrl.href });
+	},
+);

@@ -388,9 +388,9 @@ the same tab, then print the reply from the completed receipt. Progress events
 go to stderr and the final JSON receipt goes to stdout.
 
 A `sent` receipt requires both an empty composer and a new user turn matching
-the prompt. Run `wait` only after receiving `sent`. If the outcome is
-`uncertain`, inspect the specified local screenshot and the tab before taking
-another action. After typing, the command allows up to 30 seconds for Send
+the prompt. Use a `sent` receipt or a Superhuman Go receipt with the baseline
+described below to run `wait`. If the outcome is `uncertain`, review the
+available evidence before taking another action. After typing, the command allows up to 30 seconds for Send
 readiness. It clicks an enabled Send button once even when the selected tab is
 hidden. Enter is a fallback for a visible tab with no Send button. If readiness
 expires before dispatch, it reports `failed` with
@@ -407,6 +407,36 @@ A verdict before the first page observation reports `visibility: null`. These
 trace records omit prompt and reply text. Failure receipts include a screenshot path
 when capture succeeds. The receipt and screenshot can contain conversation
 text. Keep them local.
+
+For Superhuman Go, select `--provider superhuman`. Use `current` for the
+existing page, `new` or `https://go.superhuman.com/` for the composer at the
+root, or the exact `/tasks/<uuid>` path or URL for a task. The command uses
+the textarea's native setter, emits an input event and dispatches through
+`Send message`. User turn IDs combine the task UUID and zero-based DOM
+turn index. Assistant IDs come from `data-message-id`. A reply can settle
+once its state is `final` and Send is idle. Go confirms dispatch when the
+composer clears and the mounted user-turn count grows by one with a matching
+prompt after whitespace normalization. Node requests a fresh snapshot
+every 250 ms for up to 30 seconds after dispatch. `--trace` reports each
+snapshot's counts and confirmation flags, or a failed read. It omits the
+prompt and document/task IDs. Reply text in `wait` and `turns` omits time
+labels and copy and feedback controls. If confirmation times out after dispatch,
+the Go receipt carries the document, task when known, prompt, baseline user
+count and last assistant ID. The receipt uses the last observation without a
+screenshot. `wait` can use it to observe the late echo and pair its reply
+without dispatching again.
+
+During send confirmation and reply wait, chat-cdp requests a 1×1 capture
+once per second while the tab is hidden to let delayed rows render. It
+discards the returned bytes. With `--trace`, send and wait report the
+number of successful requests in `frame_forced` events.
+
+Go's `wait` records the observed `approval_mode` and stops with
+`approval_mode_changed` when it cannot verify `Ask for approval`. A visible,
+enabled control in the thread after the latest user turn also ends the wait
+with `approval_requested` and its `control_label`, unless its label is
+`Copy prompt`, `Copy`, `Good response` or `Bad response`. Both terminal
+failures leave the controls untouched and return `screenshotPath: null`.
 
 Use `chat-cdp inspect --tab <id>` to inspect the current conversation's visible
 turn roles, key attribute names and values, and text-node counts. This

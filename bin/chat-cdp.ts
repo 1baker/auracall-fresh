@@ -2,7 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { Command, CommanderError, Option } from "commander";
 import { z } from "zod";
-import { readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
+import { readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatTraceDetail, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
 import { ChatCdpCommandError, parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
 const sent = z.object({
@@ -15,6 +15,21 @@ const sent = z.object({
 	tabId: z.string().min(1),
 	port: z.number().int().min(1).max(65_535),
 });
+const waitReceipt = z.discriminatedUnion("state", [
+	sent,
+	z.object({
+		state: z.literal("uncertain"),
+		reason: z.literal("send_unconfirmed"),
+		provider: z.literal("superhuman"),
+		document: z.string().min(1),
+		taskId: z.string().uuid().nullable(),
+		userText: z.string().min(1),
+		baselineUserCount: z.number().int().nonnegative(),
+		baselineLastAssistantKey: z.string().min(1).nullable(),
+		tabId: z.string().min(1),
+		port: z.number().int().min(1).max(65_535),
+	}),
+]);
 const done = z.object({
 	state: z.literal("done"),
 	userKey: z.string().min(1),
@@ -33,8 +48,8 @@ async function readJson(path: string): Promise<unknown> {
 	}
 }
 
-function traceSend(stage: string, visibility?: ChatVisibility): void {
-	console.error(JSON.stringify({ stage, timestamp: new Date().toISOString(), visibility }));
+function traceSend(stage: string, visibility?: ChatVisibility, detail?: ChatTraceDetail): void {
+	console.error(JSON.stringify({ stage, timestamp: new Date().toISOString(), visibility, ...detail }));
 }
 
 const program = new Command().name("chat-cdp");
@@ -42,8 +57,8 @@ const sendCommand = program.command("send")
 	.exitOverride()
 	.option("--trace", "write timestamped send stages to stderr")
 	.requiredOption("--prompt-file <file>", "UTF-8 prompt file")
-	.addOption(new Option("--provider <provider>", "provider for current or new").choices(["chatgpt", "claude"]))
-	.option("--target <target>", "current, new, a ChatGPT GPT URL, or a Claude new/chat URL", "current")
+	.addOption(new Option("--provider <provider>", "provider for current or new").choices(["chatgpt", "claude", "superhuman"]))
+	.option("--target <target>", "current, new, a ChatGPT GPT URL, a Claude new/chat URL, or a Superhuman root/task target", "current")
 	.option("--tab <id>", "existing chat page target ID")
 	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
 	.action(async (options: { promptFile: string; target: string; tab?: string; port?: string; trace?: boolean; provider?: ChatCdpProvider }) => {
@@ -73,12 +88,17 @@ const sendCommand = program.command("send")
 	});
 
 program.command("wait")
-	.requiredOption("--receipt <file>", "JSON output from a confirmed send")
-	.action(async (options: { receipt: string }) => {
-		const receipt = sent.parse(await readJson(options.receipt));
-		const result = await withChatCdpPage({ port: receipt.port, target: "current", tabId: receipt.tabId },
+	.option("--trace", "write timestamped wait stages to stderr")
+	.requiredOption("--receipt <file>", "JSON receipt from send")
+	.action(async (options: { receipt: string; trace?: boolean }) => {
+		const receipt = waitReceipt.parse(await readJson(options.receipt));
+		const result = await withChatCdpPage({
+			port: receipt.port, target: "current", tabId: receipt.tabId,
+			provider: receipt.state === "uncertain" ? receipt.provider : undefined,
+		},
 			(page) => waitChat(page, receipt, {
 				...timing,
+				trace: options.trace ? traceSend : undefined,
 				onReplying: (assistantKey) => console.error(JSON.stringify({ state: "replying", assistantKey })),
 			}));
 		console.log(JSON.stringify(result));

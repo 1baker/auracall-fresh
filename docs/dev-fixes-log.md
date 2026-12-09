@@ -1,3 +1,38 @@
+## 2026-12-08 — Render delayed chat rows in hidden tabs
+
+Force a frame once per second during send confirmation and reply wait on a
+hidden tab. The bounded 1×1 capture discards its response. The send and wait
+traces report only the number of successful frame requests.
+
+## 2026-12-08 — Bound Superhuman send confirmation in Node
+
+Node schedules independent synchronous Go DOM snapshots at 250 ms intervals
+within a 30-second post-dispatch budget. The trace emits every sample, including
+unchanged results, and records read failures. A timeout retains the uncertain
+receipt baseline for read-only recovery through wait.
+
+## 2026-12-08 — Count mounted Superhuman user rows
+
+Go send confirmation reads the mounted task rows and the latest attached user
+echo. It can confirm a row whose layout box is unavailable in a hidden tab.
+The trace reports confirmation counts and booleans. Wait and turns exclude
+time labels and toolbar controls from reply text.
+
+## 2026-12-08 — Confirm Superhuman sends across transcript re-renders
+
+Go can render prompt whitespace differently after clearing the composer. The
+send receipt checks for exactly one new user turn with matching normalized
+text. A dispatched but unconfirmed send retains the baseline so wait can
+validate a late echo and pair a reply without issuing another send.
+
+## 2026-12-08 — Stop Superhuman Go waits at unknown controls
+
+The `chat-cdp` Go provider treats any visible, enabled control after the
+latest user turn as an approval request unless its label matches a known
+copy or feedback action. The mode setting is checked separately. Both
+terminal failures return through the normal wait receipt without clicks
+or screenshots.
+
 ## 2026-12-08 — Match Claude transcript messages by ID and turn key
 
 Claude's transcript uses a distinct article ID for each message. Read cursors
