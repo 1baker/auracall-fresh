@@ -125,7 +125,15 @@ export type ChatSnapshot = {
 export const CHAT_EFFORTS = ["current", "light", "standard", "heavy", "max"] as const;
 export type ChatEffort = typeof CHAT_EFFORTS[number];
 const EFFORT_INDEX = { light: 1, standard: 2, heavy: 3, max: 4 } as const;
-export type EffortFailure = "effort_unavailable" | "effort_unconfirmed";
+export const CLAUDE_MODELS = {
+	"fable-5.2": "Fable 5.2",
+	"opus-5.5": "Opus 5.5",
+	"sonnet-5.5": "Sonnet 5.5",
+	"haiku-5.5": "Haiku 5.5",
+} as const;
+export type ClaudeModel = keyof typeof CLAUDE_MODELS;
+export type EffortFailure = "effort_unavailable" | "effort_unconfirmed" | "effort_limited";
+type ModelFailure = "model_unavailable" | "model_unconfirmed";
 export type EffortResult = { reason?: EffortFailure; previous?: number };
 export type EffortMode = "set" | "verify" | "restore" | "rollback";
 export type EffortProbe = {
@@ -142,6 +150,8 @@ export type EffortProbe = {
 };
 
 export interface ChatPage {
+	model?(target: ClaudeModel, document: string, mode: EffortMode):
+		Promise<{ reason?: ModelFailure; previous?: ClaudeModel }>;
 	effort?(target: number, document: string, mode: EffortMode,
 		probe?: (detail: EffortProbe) => void): Promise<EffortResult>;
 	observe(signal?: AbortSignal): Promise<ChatSnapshot>;
@@ -171,6 +181,8 @@ type Timing = {
 	stableMs?: number;
 	onTyped?: () => void;
 	onEffortSet?: () => void;
+	model?: ClaudeModel;
+	modelRestore?: boolean;
 	effort?: ChatEffort;
 	effortRestore?: boolean;
 	trace?: (stage: string, visibility?: ChatVisibility, detail?: ChatTraceDetail) => void;
@@ -206,7 +218,7 @@ type ApprovalFailure = {
 type WaitResult = (DoneChat | Failure | ApprovalFailure | WaitTimeout) & { approval_mode?: string | null };
 type WaitTimeout = { state: "uncertain"; reason: "wait_timeout"; screenshotPath: null };
 type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
-	reason: FailureReason | "send_not_ready" | EffortFailure;
+	reason: FailureReason | "send_not_ready" | EffortFailure | ModelFailure;
 })) & { composer_left_text: boolean; cleared: boolean; visibility: ChatVisibility | null };
 const SEND_READINESS_MS = 30_000;
 const GO_CONFIRMATION_MS = 30_000;
@@ -526,37 +538,71 @@ export async function sendChat(
 	page: ChatPage,
 	prompt: string,
 	timing = defaultTiming,
-): Promise<(SentChat | SendFailure) & { effort_restored?: boolean }> {
+): Promise<(SentChat | SendFailure) & { effort_restored?: boolean; model_restored?: boolean }> {
 	const level = timing.effort ?? "current";
-	if (level === "current") return sendChatOnce(page, prompt, timing);
-	const target = EFFORT_INDEX[level];
+	const target = level === "current" ? undefined : EFFORT_INDEX[level];
+	const model = timing.model;
+	if (!model && target === undefined) return sendChatOnce(page, prompt, timing);
 	const probe = (detail: EffortProbe) => timing.trace?.("effort_probe", undefined, detail);
-	let restore: ((sent: boolean) => Promise<EffortResult>) | undefined;
+	let restoreEffort: ((mode: EffortMode) => Promise<EffortResult>) | undefined;
+	let restoreModel: ((mode: EffortMode) => Promise<{ reason?: ModelFailure }>) | undefined;
 	const result = await sendChatOnce(page, prompt, timing, {
 		set: async (document) => {
+			if (model) {
+				const outcome = await page.model?.(model, document, "set").catch(() => ({ reason: "model_unconfirmed" } as const));
+				if (!outcome) return "model_unavailable";
+				if ("previous" in outcome && outcome.previous && timing.modelRestore) {
+					const previous = outcome.previous;
+					restoreModel = (mode) => page.model!(previous, document, mode);
+				}
+				if (outcome.reason) return outcome.reason;
+				timing.trace?.("model_set");
+			}
+			if (target === undefined) return;
 			const outcome = await page.effort?.(target, document, "set", probe);
 			if (!outcome) return "effort_unavailable";
 			const previous = outcome.previous;
-			if (previous !== undefined && timing.effortRestore !== false) {
-				restore = (sent) => page.effort!(previous, document, sent ? "restore" : "rollback", probe);
+			if (previous !== undefined && previous !== EFFORT_INDEX.max && timing.effortRestore !== false) {
+				restoreEffort = (mode) => page.effort!(previous, document, mode, probe);
 			}
-			return outcome.reason;
+			if (outcome.reason) return outcome.reason;
+			if (model) {
+				const verified = await page.model!(model, document, "verify")
+					.catch(() => ({ reason: "model_unconfirmed" } as const));
+				if (verified.reason) return verified.reason;
+			}
+			timing.onEffortSet?.();
+			timing.trace?.("effort_set");
 		},
-		verify: async (document) => (await page.effort!(target, document, "verify", probe)).reason,
+		verify: async (document) => {
+			if (target !== undefined) {
+				const reason = (await page.effort!(target, document, "verify", probe)).reason;
+				if (reason) return reason;
+			}
+			if (model) {
+				return (await page.model!(model, document, "verify")
+					.catch(() => ({ reason: "model_unconfirmed" } as const))).reason;
+			}
+		},
 	});
-	if (!restore) return result;
-	const restored = await restore(result.state === "sent").then(({ reason }) => !reason, () => false);
-	timing.trace?.(restored ? "effort_restored" : "effort_restore_unconfirmed");
-	return { ...result, effort_restored: restored };
+	const mode = result.state === "sent" ? "restore" : "rollback";
+	const restored = await restoreEffort?.(mode).then(({ reason }) => !reason, () => false);
+	if (restored !== undefined) timing.trace?.(restored ? "effort_restored" : "effort_restore_unconfirmed");
+	const modelRestored = await restoreModel?.(mode).then(({ reason }) => !reason, () => false);
+	return {
+		...result,
+		...(restored === undefined ? {} : { effort_restored: restored }),
+		...(modelRestored === undefined ? {} : { model_restored: modelRestored }),
+	};
 }
 
 async function sendChatOnce(
 	page: ChatPage,
 	prompt: string,
 	timing: Timing,
-	effort?: {
-		set(document: string): Promise<EffortFailure | undefined>;
-		verify(document: string): Promise<EffortFailure | undefined>;
+	selection?: {
+		set(document: string): Promise<EffortFailure | ModelFailure | undefined>;
+		verify(document: string): Promise<EffortFailure | ModelFailure | undefined>;
 	},
 ): Promise<SentChat | SendFailure> {
 	let dispatchedVisibility: ChatVisibility | undefined;
@@ -599,11 +645,9 @@ async function sendChatOnce(
 		const before = await observe();
 		if (before.composer === null || before.busy) return finish("composer_unavailable");
 		if (before.composer !== "") return finish("composer_not_empty");
-		if (effort) {
-			const reason = await effort.set(before.document).catch(() => "effort_unconfirmed" as const);
+		if (selection) {
+			const reason = await selection.set(before.document).catch(() => "effort_unconfirmed" as const);
 			if (reason) return finish(reason);
-			timing.onEffortSet?.();
-			timing.trace?.("effort_set");
 		}
 		timing.trace?.("typing");
 		await page.type(prompt, before.document, () => {
@@ -650,8 +694,8 @@ async function sendChatOnce(
 			if (left > 0) await timing.pause(left);
 		}
 		if (!ready?.action) return finish("send_not_ready");
-		if (effort) {
-			const reason = await effort.verify(before.document).catch(() => "effort_unconfirmed" as const);
+		if (selection) {
+			const reason = await selection.verify(before.document).catch(() => "effort_unconfirmed" as const);
 			if (reason) return finish(reason);
 		}
 		timing.trace?.("send_ready", ready.visibility);

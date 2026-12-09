@@ -1,3 +1,10 @@
+## 2026-12-09 · #1967 composer selection
+
+ChatGPT Pro is available with explicit max for the final iteration. Claude
+model selection uses mouse input and checks the selected model before effort.
+Source fixtures cover selection and refusal. CDP 9333 acceptance is with the PM
+after review heads are frozen.
+
 ## 2026-12-09 — Verify live ChatGPT drag and repair Claude.ai send confirmation
 
 [#1950](https://github.com/1baker/work-tracker/issues/1950) exercised the

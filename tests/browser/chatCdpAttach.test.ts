@@ -193,6 +193,12 @@ test.each([
 });
 
 test.each([
+	{ scenario: "absent model refuses before typing", level: "current", model: "fable-5.2", absent: true, expected: "model_unavailable" },
+	{ scenario: "disabled model refuses before typing", level: "current", model: "fable-5.2", disabled: true, expected: "model_unavailable" },
+	{ scenario: "Fable selected before High, with reopen proof", level: "heavy", model: "fable-5.2", label: "Fable 5.2 · High", moves: [15, 75, 15, 15, 15, 55], expected: "sent" },
+	{ scenario: "Opus already selected", level: "current", model: "opus-5.5", label: "Opus 5.5 Medium", moves: [15, 15], expected: "sent" },
+	{ scenario: "Sonnet retained by default", level: "current", model: "sonnet-5.5", label: "Sonnet 5.5 · Medium", moves: [15, 95, 15, 15], expected: "sent" },
+	{ scenario: "Haiku restores prior model only on request", level: "current", model: "haiku-5.5", restore: true, label: "Haiku 5.5 · Medium", moves: [15, 105, 15, 15, 15, 85, 15, 15], expected: "sent" },
 	{ scenario: "verified High", level: "heavy", expected: "sent" },
 	{ scenario: "echo omits the prompt file terminal newline", level: "heavy", newline: true, expected: "sent" },
 	{ scenario: "selection changes before dispatch", level: "heavy", reset: true, expected: "effort_unconfirmed" },
@@ -208,11 +214,17 @@ test.each([
 	const [menu, options] = document.querySelectorAll('[role="menu"]');
 	const effortItem = menu.querySelector('[role="menuitem"]')!;
 	const high = options.querySelector('[role="menuitemradio"]:nth-child(3)')!;
+	const radios = [...menu.querySelectorAll('[role="menuitemradio"]')];
+	if ("absent" in fixture) radios[0].remove();
+	if ("disabled" in fixture) radios[0].setAttribute("aria-disabled", "true");
+	let model = "Opus 5.5";
+	let typedLabel: string | null = null;
 	Object.defineProperty(document, "visibilityState", { value: "visible" });
 	composer.focus = () => Object.defineProperty(document, "activeElement", { value: composer, configurable: true });
 	const setLabel = (value: string) => {
-		button.setAttribute("aria-label", `Model: Opus 5.5 ${value}`);
-		button.textContent = `Opus 5.5 ${value}`;
+		const separator = model === "Opus 5.5" ? " " : " · ";
+		button.textContent = model + separator + value;
+		button.setAttribute("aria-label", "Model: " + button.textContent);
 	};
 	const submit = vi.fn(() => {
 		composer.textContent = "";
@@ -220,8 +232,19 @@ test.each([
 	});
 	send.click = submit;
 	const mouse = vi.fn(async ({ type, x }: { type: string; x: number }) => {
-		if (type === "mouseReleased" && x === 15) menu.removeAttribute("hidden");
-		if (type === "mouseMoved" && x === 35) options.removeAttribute("hidden");
+		if (type === "mouseReleased" && x === 15) menu.toggleAttribute("hidden");
+		if (type === "mouseReleased" && x >= 75) {
+			const selected = radios[(x - 75) / 10];
+			expect(selected.getAttribute("aria-disabled")).not.toBe("true");
+			model = selected.textContent!;
+			for (const radio of radios) radio.setAttribute("aria-checked", String(radio === selected));
+			setLabel("Medium");
+			menu.setAttribute("hidden", "");
+		}
+		if (type === "mouseMoved" && x === 35) {
+			if ("model" in fixture) expect(model).toBe("Fable 5.2");
+			options.removeAttribute("hidden");
+		}
 		if (type === "mouseReleased" && x === 55) {
 			setLabel("High");
 			menu.setAttribute("hidden", "");
@@ -238,7 +261,8 @@ test.each([
 					Object.defineProperty(node, "getBoundingClientRect", {
 						configurable: true,
 						value: () => ({ width: 10, height: 10, top: 0,
-							left: node === button ? 10 : node === effortItem ? 30 : node === high ? 50 : 0 }),
+							left: node === button ? 10 : node === effortItem ? 30 : node === high ? 50 :
+								radios.includes(node) ? 70 + radios.indexOf(node) * 10 : 0 }),
 					});
 				}
 				return { result: { value: runInNewContext(expression, {
@@ -251,6 +275,7 @@ test.each([
 		Input: {
 			dispatchMouseEvent: mouse,
 			insertText: async ({ text }: { text: string }) => {
+				typedLabel = button.textContent;
 				composer.replaceChildren(...text.split("\n").map(line => {
 					const paragraph = document.createElement("p");
 					paragraph.textContent = line;
@@ -264,17 +289,26 @@ test.each([
 	});
 	const result = await withChatCdpPage({ port: 9333, target: new URL(claudeUrl) }, page =>
 		sendChat(page, "newline" in fixture ? "Reply OK\n" : "Reply OK", { now: () => performance.now(), timeoutMs: 150,
-			pause: async () => {}, effort: fixture.level, effortRestore: false }));
+			pause: async () => {}, effort: fixture.level, effortRestore: false,
+			model: "model" in fixture ? fixture.model : undefined, modelRestore: "restore" in fixture }));
 	if (fixture.expected === "sent") {
 		expect(submit).toHaveBeenCalledOnce();
 		expect(result).toMatchObject({ state: "sent" });
-		expect(button.textContent).toBe("Opus 5.5 High");
+		expect(typedLabel).toBe("label" in fixture ? fixture.label : "Opus 5.5 High");
+		if ("restore" in fixture) {
+			expect(button.textContent).toBe("Opus 5.5 Medium");
+			expect(result).toHaveProperty("model_restored", true);
+		} else {
+			expect(button.textContent).toBe(typedLabel);
+			expect(result).not.toHaveProperty("model_restored");
+		}
 	} else {
 		expect(result).toMatchObject({ state: "failed", reason: fixture.expected });
 		expect(submit).not.toHaveBeenCalled();
+		if (fixture.expected === "model_unavailable") expect(typedLabel).toBeNull();
 	}
 	expect(mouse.mock.calls.filter(([event]) => event.type === "mouseReleased").map(([event]) => event.x))
-		.toEqual(fixture.level === "max" ? [] : [15, 55]);
+		.toEqual("moves" in fixture ? fixture.moves : fixture.level === "max" ? [] : "model" in fixture ? [15, 15] : [15, 55]);
 });
 
 test("port configuration and GPT target input are constrained", () => {
@@ -963,11 +997,16 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 );
 
 test.each([
-	{ scenario: "standard and default restore", moves: [-2, 2], final: 4, sentRoute: true },
+	{ scenario: "explicit max drags to Pro", max: true, start: 2, moves: [2], restore: false, final: 4 },
+	{ scenario: "explicit Pro is selected but usage is limited", max: true, quota: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_limited" },
+	{ scenario: "explicit Pro is locked by the usage limit", max: true, quota: true, blocked: true, locked: true, start: 2, moves: [2], restore: false, final: 2, reason: "effort_limited" },
+	{ scenario: "omitted effort keeps Standard without touching the slider", current: true, start: 2, moves: [], final: 2 },
+	{ scenario: "a Standard request does not reselect Pro", noProRestore: true, moves: [-2], final: 2 },
+	{ scenario: "standard and default restore", start: 3, moves: [-1, 1], final: 3, sentRoute: true },
 	{ scenario: "opt out of restore", restore: false, moves: [-2], final: 2 },
 	{ scenario: "simple view restores index zero", simple: true, start: 0, moves: [2, -2], final: 0 },
 	{ scenario: "already at requested effort", start: 2, moves: [], final: 2 },
-	{ scenario: "live sentence and persistent quota banner", live: true, quota: true, moves: [-2, 2], final: 4 },
+	{ scenario: "live sentence and persistent quota banner", live: true, quota: true, start: 3, moves: [-1, 1], final: 3 },
 	{ scenario: "quota banner alone cannot explain an immobile slider", quota: true, blocked: true, reason: "effort_unconfirmed", moves: [-2], final: 4 },
 	{ scenario: "hidden slider inside the controlled popover", suppressed: "hidden", reason: "effort_unavailable", moves: [], final: 4 },
 	{ scenario: "inert slider inside the controlled popover", suppressed: "inert", reason: "effort_unavailable", moves: [], final: 4 },
@@ -975,9 +1014,9 @@ test.each([
 	{ scenario: "missing level", missing: true, reason: "effort_unavailable", moves: [], final: 4 },
 	{ scenario: "quota blocks requested position", quota: true, blocked: true, locked: true, reason: "effort_unavailable", moves: [-2], final: 4 },
 	{ scenario: "stale visible label", stale: true, reason: "effort_unconfirmed", moves: [-2], final: 2 },
-	{ scenario: "reset after typing", reset: true, reason: "effort_unconfirmed", moves: [-2], final: 4 },
-	{ scenario: "SPA navigation before dispatch", navigate: true, reason: "effort_unconfirmed", moves: [-2], final: 4 },
-	{ scenario: "restore fails after verified send", restoreFails: true, moves: [-2, 2], final: 2 },
+	{ scenario: "reset after typing", reset: true, start: 3, reason: "effort_unconfirmed", moves: [-1], final: 3 },
+	{ scenario: "SPA navigation before dispatch", navigate: true, start: 3, reason: "effort_unconfirmed", moves: [-1], final: 3 },
+	{ scenario: "restore fails after verified send", restoreFails: true, start: 3, moves: [-1, 1], final: 2 },
 	{ scenario: "current leaves effort alone", current: true, moves: [], final: 4 },
 ])("ChatGPT effort fixture: $scenario", async (fixture) => {
 	const { document, window } = parseHTML(readFileSync(
@@ -1016,7 +1055,7 @@ test.each([
 	if (fixture.quota) popup.querySelector("p")!.textContent = "Usage limit reached";
 	if (fixture.locked) {
 		const tick = document.createElement("button");
-		tick.setAttribute("data-value", "2");
+		tick.setAttribute("data-value", fixture.max ? "4" : "2");
 		tick.setAttribute("aria-disabled", "true");
 		popup.querySelector('[role="menu"]')!.append(tick);
 	}
@@ -1066,7 +1105,7 @@ test.each([
 			insertText: async ({ text }: { text: string }) => {
 				typed();
 				composer.textContent = text;
-				if (fixture.reset || fixture.navigate) show(4);
+				if (fixture.reset || fixture.navigate) show(fixture.start ?? 4);
 				if (fixture.navigate) location = new URL("/c/fixture-other", tab.url);
 			},
 			dispatchMouseEvent: async ({ type, x, buttons }: { type: string; x: number; buttons?: number }) => {
@@ -1102,7 +1141,7 @@ test.each([
 				submitted();
 				if (fixture.sentRoute) location = new URL("/c/fixture-sent", tab.url);
 				expect(document.activeElement).toBe(composer);
-				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? "4" : "2");
+				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? String(fixture.start ?? 4) : fixture.max ? "4" : "2");
 				composer.textContent = "";
 				conversation.innerHTML = '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
 			},
@@ -1114,7 +1153,7 @@ test.each([
 				trace.push(stage);
 				if (stage === "effort_probe" && detail) probes.push(detail);
 			},
-			effort: fixture.current ? "current" : "standard", effortRestore: fixture.restore,
+			effort: fixture.current ? undefined : fixture.max ? "max" : "standard", effortRestore: fixture.restore,
 		}));
 	if (fixture.reason) {
 		expect(result).toMatchObject({ state: "failed", reason: fixture.reason });
@@ -1129,7 +1168,8 @@ test.each([
 			expect(trace).toContain("effort_set");
 			expect(trace.indexOf("effort_set")).toBeLessThan(trace.indexOf("typed"));
 		}
-		if (fixture.restore !== false && !fixture.current && fixture.start !== 2) {
+		if (fixture.noProRestore) expect(result).not.toHaveProperty("effort_restored");
+		else if (fixture.restore !== false && !fixture.current && fixture.start !== 2) {
 			expect(result.effort_restored).toBe(!fixture.restoreFails);
 		}
 	}
@@ -1140,24 +1180,27 @@ test.each([
 			{ mode: "verify", sessionFound: true, buttonVisible: true, buttonEnabled: true, expanded: true,
 				sliderFound: true, value: 2, positionMatched: true, locked: false, branch: "confirmed" },
 			{ mode: "restore", sessionFound: true, buttonVisible: true, buttonEnabled: true, expanded: true,
-				sliderFound: true, value: 4, positionMatched: true, locked: false, branch: "confirmed" },
+				sliderFound: true, value: 3, positionMatched: true, locked: false, branch: "confirmed" },
 		]);
 	}
 	if (fixture.blocked) {
 		expect(probes[0]).toMatchObject(fixture.locked
-			? { value: 4, locked: true, branch: "target_locked" }
+			? { value: fixture.start ?? 4, locked: true, branch: fixture.max ? "usage_limit" : "target_locked" }
 			: { value: 4, locked: false, branch: "drag_unconfirmed" });
 	}
 	expect(moves).toEqual(fixture.moves);
 	expect(slider.getAttribute("aria-valuenow")).toBe(String(fixture.final));
 });
 
-test("the CLI rejects an unknown effort before inspecting the prompt or attaching", () => {
+test.each([
+	["--effort", "ultra", "current, light, standard, heavy, max"],
+	["--model", "fable-5.1", "fable-5.2, opus-5.5, sonnet-5.5, haiku-5.5"],
+])("the CLI rejects an invalid %s before inspecting the prompt or attaching", (flag, value, choices) => {
 	const result = spawnSync(process.execPath, [
 		"--import", "tsx", "bin/chat-cdp.ts", "send", "--trace",
-		"--effort", "ultra", "--prompt-file", "missing-fixture.txt",
+		flag, value, "--prompt-file", "missing-fixture.txt",
 	], { encoding: "utf8" });
 	expect(result.status).toBe(1);
-	expect(result.stderr).toContain("Allowed choices are current, light, standard, heavy, max");
+	expect(result.stderr).toContain(`Allowed choices are ${choices}`);
 	expect(result.stderr).not.toContain('"stage":"attaching"');
 });

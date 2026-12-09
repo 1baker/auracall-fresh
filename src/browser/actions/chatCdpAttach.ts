@@ -6,6 +6,8 @@ import CDP from "../cdp.js";
 import { withCdpCommandTimeout } from "../../../packages/browser-service/src/guardedCdp.js";
 import {
 	CHAT_CDP_PROVIDERS,
+	CLAUDE_MODELS,
+	type ClaudeModel,
 	type ChatCdpProvider,
 	type EffortResult,
 	chatDom,
@@ -210,7 +212,7 @@ export async function withChatCdpPage<T>(
 		let buttonEnabled = false;
 		let snapshot = {
 			expanded: false, sliderFound: false, value: null as number | null,
-			proven: false, locked: false, start: null as Point | null, end: null as Point | null,
+			proven: false, locked: false, limited: false, start: null as Point | null, end: null as Point | null,
 		};
 		const report = () => probe?.({
 			mode, sessionFound, buttonVisible, buttonEnabled,
@@ -272,6 +274,8 @@ export async function withChatCdpPage<T>(
 					slider.getAttribute("aria-valuemax") === "4" ? Number(raw) : null;
 				const labels = [...popup?.querySelectorAll("*") ?? []].filter(node =>
 					visible(node) && (node.getAttribute("role") === "status" || !node.children.length));
+				const limited = ${target === 4} && labels.some(node =>
+					/^Usage limit reached\\b/i.test((node.textContent ?? "").trim()));
 				const positions = new Set(labels.flatMap(node => {
 					const match = (node.textContent ?? "").trim().match(/(?:^|[,\\s])([1-5])\\s+of\\s+5(?:$|[.!?](?:\\s|$))/i);
 					return match ? [Number(match[1])] : [];
@@ -289,7 +293,7 @@ export async function withChatCdpPage<T>(
 					end = { x: xAt(${target}), y };
 				}
 				return { expanded, sliderFound: Boolean(slider), value, proven: value !== null && positions.size === 1 && positions.has(value + 1),
-					locked, start, end };
+					locked, limited, start, end };
 			`, "() => null");
 				return snapshot;
 			};
@@ -313,11 +317,14 @@ export async function withChatCdpPage<T>(
 					if (mode === "set") previous = current.value;
 					await mouseGesture(current.start, current.end);
 					const next = await sample(target);
-					if (next.value === current.value && next.locked) return fail("target_locked", "effort_unavailable");
+					if (next.value === current.value && next.locked) {
+						return next.limited ? fail("usage_limit", "effort_limited") : fail("target_locked", "effort_unavailable");
+					}
 					if (!next.proven || next.value !== target) return fail("drag_unconfirmed");
 					current = next;
 				}
 				if (current.value !== target) return fail("target_unconfirmed");
+				if (current.limited && (mode === "set" || mode === "verify")) return fail("usage_limit", "effort_limited");
 				branch = "confirmed";
 				return {};
 			};
@@ -350,25 +357,88 @@ export async function withChatCdpPage<T>(
 		report();
 		return { ...result, previous };
 	};
+	const claudeControls = `
+		const only = nodes => nodes.length === 1 ? nodes[0] : null;
+		const eligible = node => visible(node) && !node.matches('[disabled], [aria-disabled="true"], [data-disabled]');
+		const button = only([...document.querySelectorAll('button[aria-label^="Model: "]')].filter(eligible));
+		const text = node => (node.innerText ?? node.textContent ?? "").trim().replace(/\\s+/g, " ");
+		const label = button?.getAttribute("aria-label").slice("Model: ".length);
+		const models = ${JSON.stringify(Object.entries(CLAUDE_MODELS))};
+		const entry = models.find(([, name]) => label === name ||
+			label?.startsWith(name + " ") || label?.startsWith(name + " ·"));
+		const effortLabel = entry ? label.slice(entry[1].length).replace(/^\\s*(?:·\\s*)?/, "") : "";
+	`;
+	let modelUrl: string | undefined;
+	const claudeModel: NonNullable<ChatPage["model"]> = async (target, originalDocument, mode) => {
+		const name = CLAUDE_MODELS[target];
+		const expectedUrl = mode === "verify" || mode === "rollback" ? modelUrl : undefined;
+		const scan = () => evaluate<{ url: string; current: ClaudeModel | null; button: Point | null;
+			menuOpen: boolean; item: Point | null; checked: boolean }>(`
+			if (identity !== ${JSON.stringify(originalDocument)} ||
+				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
+				throw Error("Model target changed");
+			${pointHelper}
+			${claudeControls}
+			const menus = [...document.querySelectorAll('[role="menu"]')].filter(visible);
+			const item = only(menus.flatMap(menu => [...menu.querySelectorAll('[role="menuitemradio"]')])
+				.filter(node => eligible(node) && text(node) === ${JSON.stringify(name)}));
+			return { url: location.href, current: entry?.[0] ?? null, button: center(button),
+				menuOpen: menus.length > 0, item: center(item), checked: item?.getAttribute("aria-checked") === "true" };
+		`, "() => null");
+		let previous: ClaudeModel | undefined;
+		try {
+			const first = await scan();
+			if (!first.button) return { reason: "model_unavailable" };
+			if (mode === "verify") {
+				return first.current === target && !first.menuOpen ? {} : { reason: "model_unconfirmed" };
+			}
+			if (mode === "set") modelUrl = first.url;
+			const waitFor = async (predicate: (state: Awaited<ReturnType<typeof scan>>) => boolean) => {
+				for (let attempt = 0; attempt <= 5; attempt++) {
+					const state = await scan();
+					if (state.url !== first.url) throw Error("Model menu moved");
+					if (predicate(state)) return state;
+					if (attempt < 5) await delay(50);
+				}
+			};
+			if (!first.menuOpen) await mouseGesture(first.button);
+			const open = await waitFor(state => Boolean(state.item));
+			if (!open?.item) {
+				const state = await scan();
+				if (state.url === first.url && state.menuOpen && state.button) await mouseGesture(state.button);
+				return { reason: "model_unavailable" };
+			}
+			if (first.current !== target || !open.checked) {
+				if (mode === "set" && first.current) previous = first.current;
+				await mouseGesture(open.item);
+				const closed = await waitFor(state => state.current === target && !state.menuOpen);
+				if (!closed?.button) return { previous, reason: "model_unconfirmed" };
+				await mouseGesture(closed.button);
+			}
+			const proof = await waitFor(state => state.checked && state.current === target);
+			if (!proof?.button) return { previous, reason: "model_unconfirmed" };
+			await mouseGesture(proof.button);
+			return await waitFor(state => state.current === target && !state.menuOpen)
+				? { previous } : { previous, reason: "model_unconfirmed" };
+		} catch {
+			return { previous, reason: "model_unconfirmed" };
+		}
+	};
 	// Keep the same effort index contract as chat-cdp. Claude's Extra is
 	// observable for restoration, while Max is never selected here.
 	const claudeLevels = ["Extra", "Low", "Medium", "High", "Max"] as const;
 	const claudeEffort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode) => {
 		const targetLabel = claudeLevels[target];
 		if (!targetLabel || targetLabel === "Max") return { reason: "effort_unavailable" };
-		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : undefined;
+		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : mode === "set" ? modelUrl : undefined;
 		const scan = () => evaluate<{ url: string; value: number; button: Point | null;
 			submenu: Point | null; option: Point | null }>(`
 			if (identity !== ${JSON.stringify(originalDocument)} ||
 				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
 				throw Error("Effort target changed");
 			${pointHelper}
-			const only = nodes => nodes.length === 1 ? nodes[0] : null;
-			const eligible = node => visible(node) && !node.matches('[disabled], [aria-disabled="true"], [data-disabled]');
-			const button = only([...document.querySelectorAll('button[aria-label^="Model: Opus 5.5 "]')].filter(eligible));
-			const label = button?.getAttribute("aria-label").slice("Model: Opus 5.5 ".length);
-			const value = ${JSON.stringify(claudeLevels)}.indexOf(label);
-			const text = node => (node.innerText ?? node.textContent ?? "").trim().replace(/\\s+/g, " ");
+			${claudeControls}
+			const value = ${JSON.stringify(claudeLevels)}.indexOf(effortLabel);
 			const submenu = only([...document.querySelectorAll('[role="menu"] [role="menuitem"]')].filter(node =>
 				eligible(node) && /^Effort(?:[\\s/]|$)/.test(text(node))));
 			const option = only([...document.querySelectorAll('[role="menu"] [role="menuitemradio"]')].filter(node =>
@@ -409,6 +479,7 @@ export async function withChatCdpPage<T>(
 		}
 	};
 	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {
+		model: provider === "claude" ? claudeModel : undefined,
 		effort: provider === "chatgpt" ? effort : provider === "claude" ? claudeEffort : undefined,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: (signal) => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };", undefined, signal),
@@ -427,7 +498,7 @@ export async function withChatCdpPage<T>(
 			}
 			await evaluate(`
 				if (identity !== ${JSON.stringify(identity)} ||
-					(${JSON.stringify(effortUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
+					(${JSON.stringify(effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
 					throw Error("Composer changed");
 				}
 				dom.composer.focus();
@@ -460,7 +531,7 @@ export async function withChatCdpPage<T>(
 				: `JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}`;
 			await evaluate(`
 				if (identity !== ${JSON.stringify(baseline.document)} ||
-					(${JSON.stringify(effortUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl)}) || dom.action !== ${JSON.stringify(action)} ||
+					(${JSON.stringify(effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl ?? modelUrl)}) || dom.action !== ${JSON.stringify(action)} ||
 					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
 					dom.snapshot.dots !== ${baseline.dots} ||
 					dom.snapshot.superhuman?.userCount !== ${JSON.stringify(baseline.superhuman?.userCount)} ||
