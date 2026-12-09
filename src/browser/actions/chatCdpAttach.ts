@@ -13,7 +13,7 @@ import {
 	type ChatSnapshot,
 	type ChatTurnStructure,
 } from "./chatCdp.js";
-import { buildClickDispatcher, dispatchComposerEnter } from "./domEvents.js";
+import { dispatchComposerEnter } from "./domEvents.js";
 
 const CHATGPT = "https://chatgpt.com";
 const HOST = "127.0.0.1";
@@ -179,11 +179,13 @@ export async function withChatCdpPage<T>(
 				${
 					action === "click"
 						? `
-					${buildClickDispatcher()}
-					return dispatchClickSequence(dom.send);
+					dom.send.click();
+					return true;
 				`
 						: `
-					if (document.activeElement !== dom.composer) throw Error("Composer is not focused");
+					if (dom.snapshot.visibility !== "visible" || document.activeElement !== dom.composer) {
+						throw Error("Composer cannot receive Enter");
+					}
 					return true;
 				`
 				}

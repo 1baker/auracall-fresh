@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parseHTML } from "linkedom";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
 	snapshotChat,
 	sendChat,
@@ -154,6 +154,7 @@ test("hidden duplicate composer does not displace the visible editor", async () 
 		screenshotPath: "duplicate.png",
 		composer_left_text: false,
 		cleared: false,
+		visibility: "visible",
 	});
 	expect(hidden.textContent).toBe("Hidden draft");
 	expect(attempts).toBe(1);
@@ -179,6 +180,7 @@ test("stale hidden selectors never cause a write to an unrelated editor", async 
 		screenshotPath: "stale.png",
 		composer_left_text: false,
 		cleared: false,
+		visibility: "visible",
 	});
 });
 
@@ -221,6 +223,7 @@ test("a dispatch error stays uncertain and never invokes the other action", asyn
 		screenshotPath: "dispatch.png",
 		composer_left_text: true,
 		cleared: false,
+		visibility: "visible",
 	});
 });
 
@@ -290,6 +293,7 @@ test("an old equal prompt cannot qualify as a new send after the composer clears
 		screenshotPath: "old.png",
 		composer_left_text: false,
 		cleared: false,
+		visibility: "visible",
 	});
 });
 
@@ -650,12 +654,19 @@ test("turns fails closed if the attached document changes during stability sampl
 	).resolves.toEqual({ state: "failed", reason: "target_changed" });
 });
 
-test("Derpy readiness times out at 30 seconds and clears its own unattempted prompt", async () => {
+test.each([
+	"visible",
+	"hidden",
+])("Derpy readiness times out and clears its unattempted prompt in a %s page", async (visibility) => {
 	const { document, visible } = fixture("derpy-sender");
 	const composer = element(document, '[role="textbox"]');
-	element(document, "button").setAttribute("disabled", "");
+	Object.defineProperty(document, "visibilityState", { value: visibility });
+	const send = element(document, "button");
+	if (visibility === "hidden") send.remove();
+	else send.setAttribute("disabled", "");
 	let elapsed = 0;
 	let dispatches = 0;
+	const trace = vi.fn();
 	const result = await sendChat(
 		{
 			observe: async () => snapshotChat(document, visible, "derpy", true),
@@ -675,6 +686,7 @@ test("Derpy readiness times out at 30 seconds and clears its own unattempted pro
 		"Reply OK",
 		{
 			now: () => elapsed,
+			trace,
 			pause: async () => {
 				elapsed += 250;
 			},
@@ -685,7 +697,9 @@ test("Derpy readiness times out at 30 seconds and clears its own unattempted pro
 		reason: "send_not_ready",
 		composer_left_text: false,
 		cleared: true,
+		visibility,
 	});
+	expect(trace).toHaveBeenCalledWith("failed", visibility);
 	expect(elapsed).toBe(30_000);
 	expect(dispatches).toBe(0);
 	expect(composer.textContent).toBe("");

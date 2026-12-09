@@ -37,9 +37,10 @@ test("ambiguous retained pages fail before making the attach call", async () => 
 });
 
 test.each([
-	false,
-	true,
-])("the attach adapter dispatches one Enter sequence (already-open URL target: %s)", async (urlTarget) => {
+	{ urlTarget: false, hidden: false },
+	{ urlTarget: true, hidden: false },
+	{ urlTarget: false, hidden: true },
+])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden)", async ({ urlTarget, hidden }) => {
 	const url = urlTarget
 		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
 		: tab.url;
@@ -50,6 +51,29 @@ test.each([
 	const composer = document.querySelector<HTMLElement>('[role="textbox"]');
 	const conversation = document.querySelector("main");
 	assert(composer && conversation);
+	const visibility = hidden ? "hidden" : "visible";
+	Object.defineProperty(document, "visibilityState", { value: visibility });
+	let directClicks = 0;
+	const submit = () => {
+		composer.textContent = "";
+		conversation.innerHTML =
+			'<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
+		const bubble = conversation.querySelector("[data-user-message-bubble]");
+		assert(bubble);
+		Object.defineProperty(bubble, "getBoundingClientRect", {
+			value: () => ({ width: 10, height: 10 }),
+		});
+	};
+	if (hidden) {
+		const send = document.createElement("button");
+		send.setAttribute("aria-label", "Send");
+		// Synthetic mouse events have no submit handler in the hidden fixture.
+		send.click = () => {
+			directClicks++;
+			submit();
+		};
+		composer.parentElement?.append(send);
+	}
 	if (urlTarget) {
 		conversation.innerHTML =
 			'<section data-turn-key="old"><div data-user-message-bubble="true">Old</div></section>' +
@@ -59,12 +83,13 @@ test.each([
 		Object.defineProperty(document, "activeElement", { value: composer });
 	};
 	const close = vi.fn().mockResolvedValue(undefined);
+	const bringToFront = vi.fn();
 	const navigate = vi.fn().mockResolvedValue({ errorText: "The already-open page was reloaded" });
 	const events: string[] = [];
 	cdp.attach.mockResolvedValue({
 		close,
 		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
-		Page: { navigate },
+		Page: { navigate, bringToFront },
 		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
 		Runtime: {
 			evaluate: async ({ expression }: { expression: string }) => {
@@ -76,6 +101,12 @@ test.each([
 						value: runInNewContext(expression, {
 							document,
 							window,
+							// biome-ignore lint/style/useNamingConvention: DOM constructor name.
+							EventTarget: window.EventTarget,
+							// biome-ignore lint/style/useNamingConvention: DOM constructor name.
+							Element: window.Element,
+							// biome-ignore lint/style/useNamingConvention: DOM constructor name.
+							MouseEvent: window.Event,
 							location: new URL(url),
 							performance: { timeOrigin: 123 },
 							getComputedStyle: () => ({ visibility: "visible", display: "block" }),
@@ -91,18 +122,7 @@ test.each([
 			},
 			dispatchKeyEvent: async ({ type }: { type: string }) => {
 				events.push(type);
-				if (type === "keyDown") {
-					composer.textContent = "";
-					conversation.innerHTML =
-						'<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
-					Object.defineProperty(
-						conversation.querySelector("[data-user-message-bubble]"),
-						"getBoundingClientRect",
-						{
-							value: () => ({ width: 10, height: 10 }),
-						},
-					);
-				}
+				if (!hidden && type === "keyDown") submit();
 			},
 		},
 	});
@@ -112,6 +132,7 @@ test.each([
 		});
 	}
 	let elapsed = 0;
+	const trace = vi.fn();
 	const result = await withChatCdpPage(
 		{ port: 9333, target: urlTarget ? parseChatTarget(url) : "current" },
 		(page) =>
@@ -121,9 +142,16 @@ test.each([
 					elapsed += 250;
 				},
 				timeoutMs: 500,
+				trace,
 			}),
 	);
-	expect(result).toMatchObject({ state: "sent", userKey: "sent" });
+	expect(result).toMatchObject({
+		state: "sent",
+		userKey: "sent",
+		action: hidden ? "click" : "enter",
+		visibility,
+	});
+	expect(trace).toHaveBeenCalledWith("send_ready", visibility);
 	expect(cdp.list).toHaveBeenCalledWith({ host: "127.0.0.1", port: 9333 });
 	expect(cdp.attach).toHaveBeenCalledWith({
 		host: "127.0.0.1",
@@ -131,9 +159,11 @@ test.each([
 		local: true,
 		target: tab.webSocketDebuggerUrl,
 	});
-	expect(events).toEqual(["keyDown", "keyUp"]);
+	expect(events).toEqual(hidden ? [] : ["keyDown", "keyUp"]);
+	expect(directClicks).toBe(hidden ? 1 : 0);
 	expect(close).toHaveBeenCalledOnce();
 	expect(navigate).not.toHaveBeenCalled();
+	expect(bringToFront).not.toHaveBeenCalled();
 });
 
 test("port configuration and GPT target input are constrained", () => {
@@ -278,6 +308,7 @@ test("invalid target yields a closed CLI failure and a text-free trace before at
 		screenshotPath: null,
 		composer_left_text: false,
 		cleared: false,
+		visibility: null,
 	});
 	const trace = result.stderr.trim().split("\n").map((line) => JSON.parse(line));
 	expect(trace.map(({ stage }) => stage)).toEqual(["validating", "invalid_target", "failed"]);

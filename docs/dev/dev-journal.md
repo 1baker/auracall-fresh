@@ -1,3 +1,10 @@
+## 2026-12-08 — Dispatch chat-cdp sends in hidden tabs
+
+For [#1948](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7539483963),
+local fixtures exercise one direct Send click in a hidden document and bounded
+pre-dispatch cleanup when the Send button is absent. Field validation is a
+separate step.
+
 ## 2026-12-08 — Read stable turns after a visible cursor
 
 [#1949 slice A](https://github.com/1baker/work-tracker/issues/1949#issuecomment-7538979904)
