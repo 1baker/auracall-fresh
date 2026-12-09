@@ -420,3 +420,74 @@ test("Derpy confirms the send and completes the sender-labelled reply even when 
 	expect(result).toHaveProperty("assistantKey", `assistant:${sent.userKey}`);
 	expect(elapsed).toBe(1_250);
 });
+
+test("Derpy completes after the Sentinel is replaced even when no Send control returns", async () => {
+	const { document, visible } = fixture("derpy-sender");
+	const composer = element(document, '[role="textbox"]');
+	const button = element(document, "button");
+	const user = element(document, '[aria-describedby="fixture-user-sender"]');
+	const assistant = element(document, '[aria-describedby="fixture-assistant-sender"]');
+	const finalKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbb~CalpicoMessage~final";
+	assistant.setAttribute(
+		"data-message-id",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbb~CalpicoMessage~Sentinel_a1",
+	);
+	let elapsed = 0;
+	const timing = {
+		now: () => elapsed,
+		pause: async () => {
+			elapsed += 250;
+		},
+		timeoutMs: 2_000,
+	};
+	const page = {
+		observe: async () => snapshotChat(document, visible, "derpy-sentinel", true),
+		type: async (text: string) => {
+			composer.textContent = text;
+		},
+		dispatch: async () => {
+			composer.textContent = "";
+			button.remove();
+			user.removeAttribute("hidden");
+			assistant.removeAttribute("hidden");
+		},
+		screenshot: async () => "derpy-sentinel.png",
+	};
+	const sent = await sendChat(page, "Reply OK", timing);
+	if (sent.state !== "sent") throw Error("Expected confirmation");
+	const result = await waitChat(page, sent, {
+		...timing,
+		stableMs: 500,
+		pause: async () => {
+			await timing.pause();
+			if (elapsed === 1_000) assistant.setAttribute("data-message-id", finalKey);
+		},
+	});
+	expect(result).toMatchObject({ state: "done", assistantKey: finalKey, text: "OK" });
+	expect(elapsed).toBe(1_500);
+});
+
+test("a stuck page observation cannot keep wait open past its hard deadline", async () => {
+	const result = await waitChat(
+		{
+			observe: () => new Promise(() => {}),
+			type: async () => {},
+			dispatch: async () => {},
+			screenshot: () => new Promise(() => {}),
+		},
+		{
+			state: "sent",
+			document: "stuck",
+			userKey: "u",
+			action: "enter",
+			baselineAssistantKeys: [],
+			userText: "Hi",
+		},
+		{
+			now: () => performance.now(),
+			pause: async () => {},
+			timeoutMs: 20,
+		},
+	);
+	expect(result).toEqual({ state: "uncertain", reason: "wait_timeout", screenshotPath: null });
+});

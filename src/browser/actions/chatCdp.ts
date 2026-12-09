@@ -29,7 +29,7 @@ export const CHAT_CDP_SELECTORS = {
 } as const;
 
 type Action = "click" | "enter";
-type Turn = { key: string; position: number; text: string; complete: boolean };
+type Turn = { key: string; position: number; text: string; complete: boolean; dots: boolean };
 export type ChatSnapshot = {
 	document: string;
 	composer: string | null;
@@ -63,10 +63,11 @@ type FailureReason =
 	| "composer_mismatch"
 	| "target_changed"
 	| "page_unavailable"
-	| "reply_timeout"
 	| "turn_changed";
 type Failure = { state: "failed"; reason: FailureReason; screenshotPath: string | null };
 type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null };
+type WaitTimeout = { state: "uncertain"; reason: "wait_timeout"; screenshotPath: null };
+const WAIT_TIMEOUT_MS = 120_000;
 
 export type SentChat = {
 	state: "sent";
@@ -197,6 +198,7 @@ export function chatDom(
 				) ?? node;
 			unique.set(key, {
 				key,
+				dots: senderLabelled,
 				position: order.get(node) ?? -1,
 				text: text(content as HTMLElement),
 				complete:
@@ -323,51 +325,79 @@ export async function waitChat(
 	options: Timing & {
 		onReplying?: (assistantKey: string) => void;
 	} = defaultTiming,
-): Promise<DoneChat | Failure> {
-	const deadline = options.now() + (options.timeoutMs ?? 30 * 60_000);
-	let replying = false;
-	let stable: { key: string; text: string; since: number } | undefined;
-	try {
-		while (options.now() <= deadline) {
-			const current = await page.observe();
-			const now = options.now();
-			if (now > deadline) break;
-			if (current.document !== sent.document) return failure(page, "target_changed");
-			const user = current.users.at(-1);
-			if (!user || user.key !== sent.userKey || user.text !== sent.userText)
-				return failure(page, "turn_changed");
-			const candidates = current.assistants.filter(
-				({ key, position }) =>
-					position > user.position && !sent.baselineAssistantKeys.includes(key),
-			);
-			if (candidates.length > 1) return failure(page, "turn_changed");
-			const reply = candidates[0];
-			if (reply?.text.trim() && !isAnswerNowPlaceholderText(reply.text)) {
-				// One candidate after the same confirmed user turn remains attributable
-				// as ChatGPT replaces its streaming container with the settled message.
-				if (!replying) options.onReplying?.(reply.key);
-				replying = true;
-				if (current.busy || !reply.complete) {
+): Promise<DoneChat | Failure | WaitTimeout> {
+	const timeoutMs = options.timeoutMs ?? WAIT_TIMEOUT_MS;
+	const deadline = options.now() + timeoutMs;
+	const timeout: WaitTimeout = { state: "uncertain", reason: "wait_timeout", screenshotPath: null };
+	let stopped = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const hardLimit = new Promise<WaitTimeout>((resolve) => {
+		timer = setTimeout(() => {
+			stopped = true;
+			resolve(timeout);
+		}, timeoutMs);
+	});
+	const expired = () => stopped || options.now() >= deadline;
+	const isSentinel = ({ key, dots }: Turn) =>
+		dots && /~CalpicoMessage~Sentinel_[a-f0-9]+$/i.test(key);
+
+	const poll = async (): Promise<DoneChat | Failure | WaitTimeout> => {
+		let replying = false;
+		let sawSentinel = false;
+		let stable: { key: string; text: string; since: number } | undefined;
+		try {
+			while (!expired()) {
+				const current = await page.observe();
+				const now = options.now();
+				if (stopped || now >= deadline) break;
+				if (current.document !== sent.document) return failure(page, "target_changed");
+				const user = current.users.at(-1);
+				if (!user || user.key !== sent.userKey || user.text !== sent.userText)
+					return failure(page, "turn_changed");
+				const candidates = current.assistants.filter(
+					({ key, position }) =>
+						position > user.position && !sent.baselineAssistantKeys.includes(key),
+				);
+				const placeholders = candidates.filter(isSentinel);
+				const settled = candidates.filter((turn) => !isSentinel(turn));
+				if (settled.length > 1 || placeholders.length > 1) return failure(page, "turn_changed");
+				const placeholder = placeholders[0];
+				if (placeholder) sawSentinel = true;
+				const reply = placeholder ?? settled[0];
+				if (reply?.text.trim() && !isAnswerNowPlaceholderText(reply.text)) {
+					if (!replying) options.onReplying?.(reply.key);
+					replying = true;
+					// Derpy may remove the streaming Sentinel before restoring any
+					// composer controls. Its one replacement is the terminal cue.
+					const terminal = !placeholder && (reply.complete || (reply.dots && sawSentinel));
+					if (current.busy || !terminal) {
+						stable = undefined;
+					} else if (!stable || stable.key !== reply.key || stable.text !== reply.text) {
+						stable = { key: reply.key, text: reply.text, since: now };
+					} else if (now - stable.since >= (options.stableMs ?? 5_000)) {
+						return {
+							state: "done",
+							userKey: sent.userKey,
+							assistantKey: reply.key,
+							text: reply.text,
+						};
+					}
+				} else {
 					stable = undefined;
-				} else if (!stable || stable.key !== reply.key || stable.text !== reply.text) {
-					stable = { key: reply.key, text: reply.text, since: now };
-				} else if (now - stable.since >= (options.stableMs ?? 5_000)) {
-					return {
-						state: "done",
-						userKey: sent.userKey,
-						assistantKey: reply.key,
-						text: reply.text,
-					};
 				}
-			} else {
-				stable = undefined;
+				await options.pause();
 			}
-			await options.pause();
+		} catch {
+			if (!expired()) return failure(page, "page_unavailable");
 		}
-	} catch {
-		return failure(page, "page_unavailable");
+		return timeout;
+	};
+	try {
+		return await Promise.race([poll(), hardLimit]);
+	} finally {
+		stopped = true;
+		clearTimeout(timer);
 	}
-	return failure(page, "reply_timeout");
 }
 
 export function readChat(done: DoneChat): string {

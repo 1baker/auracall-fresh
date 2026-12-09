@@ -247,3 +247,10 @@ test("invalid target yields a closed CLI failure before reading the prompt or at
 		screenshotPath: null,
 	});
 });
+
+test("accepts a dashed UUID paired with a 32-hex Derpy ID", () => {
+	const url =
+		"https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210";
+	expect(parseChatTarget(url)).toEqual(new URL(url));
+	expect(() => parseChatTarget(url.replace("/dots/", "/g/"))).toThrow();
+});

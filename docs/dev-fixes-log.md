@@ -1,3 +1,10 @@
+## 2026-12-08 — Bound reply observation and handle Derpy placeholders
+
+A single Derpy Sentinel can mark an in-progress assistant turn. Start the
+stability interval after it is replaced and generation is idle, including
+when the Send control stays absent. The observer stops at its deadline even
+if a page observation stalls and reports an uncertain timeout.
+
 ## 2026-12-08 — Resolve Derpy turns from sender labels
 
 On paired `/dots/` routes, Derpy can render sender-labelled wrappers with

@@ -48,7 +48,7 @@ export function parseChatTarget(value: string): ChatTarget {
 		url.username ||
 		url.password ||
 		(!/^\/(?:g|dots)\/[A-Za-z0-9_-]+\/?$/.test(url.pathname) &&
-			!/^\/dots\/[a-f0-9]{32}~[a-f0-9]{32}\/?$/i.test(url.pathname))
+			!/^\/dots\/(?:[a-f0-9-]{36}|[a-f0-9]{32})~[a-f0-9]{32}\/?$/i.test(url.pathname))
 	) {
 		throw new ChatCdpCommandError("invalid_target", "Expected a ChatGPT GPT URL.");
 	}

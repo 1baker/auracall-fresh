@@ -1,3 +1,11 @@
+## 2026-12-08 — Derpy UUID route and Sentinel transition
+
+The [third fix list](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538529575)
+records the corrected paired route and a live wait that remained pending after
+the Derpy reply was visible. The local fixture models a Sentinel becoming a
+final message without the Send control returning. The reply observer now has
+a two-minute deadline. Live acceptance remains with the PM.
+
 ## 2026-12-08 — Derpy sender-labelled turns
 
 The [Derpy live diagnosis](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538316682)
