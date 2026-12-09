@@ -576,7 +576,7 @@ async function goFixtureCli(action: "send" | "wait", content: string) {
 		expect(stdout).toHaveBeenCalledOnce();
 		return {
 			verdict: JSON.parse(stdout.mock.calls[0][0]),
-			trace: stderr.mock.calls.map(([line]) => JSON.parse(line).stage).filter(Boolean),
+			trace: stderr.mock.calls.map(([line]) => JSON.parse(line)).filter(({ stage }) => stage),
 		};
 	} finally {
 		process.argv = argv;
@@ -632,11 +632,15 @@ test.each(["new", "current", "task", "uncertain"] as const)(
 			Object.defineProperty(user, "getBoundingClientRect", { value: visibleRect });
 			if (existing) {
 				const appendEcho = () => {
-					thread.innerHTML += `<div data-testid="UserChatMessage">${user.textContent}</div>
+					thread.innerHTML += `<div data-testid="UserChatMessage"><span>${user.textContent}</span></div>
 					<div data-testid="AssistantChatMessage" data-message-id="20000000-0000-4000-8000-000000000002"
-						data-message-state="final"><p>Second answer</p></div>`;
+						data-message-state="final"><p>Second answer<time datetime="2026-12-08T22:00:00Z">Just now</time></p>
+						<div><button aria-label="Copy">Copy</button><button aria-label="Good response">Good response</button></div></div>`;
 					for (const node of thread.querySelectorAll("*")) {
-						Object.defineProperty(node, "getBoundingClientRect", { value: visibleRect });
+						const echo = node === thread.querySelectorAll('[data-testid="UserChatMessage"]')[1];
+						Object.defineProperty(node, "getBoundingClientRect", {
+							value: echo ? () => ({ width: 0, height: 0 }) : visibleRect,
+						});
 					}
 				};
 				if (target === "uncertain") appendLateEcho = appendEcho;
@@ -674,11 +678,19 @@ test.each(["new", "current", "task", "uncertain"] as const)(
 			Input: { insertText: insert, dispatchKeyEvent: key },
 		});
 		if (target === "current") {
-			const { verdict, trace } = await goFixtureCli("send", "Fixture prompt");
-			expect(trace).toEqual([
+			const sendClock = vi.spyOn(performance, "now");
+			let sendElapsed = 0;
+			sendClock.mockImplementation(() => { sendElapsed += 5000; return sendElapsed; });
+			const { verdict, trace } = await goFixtureCli("send", "Fixture prompt").finally(() => sendClock.mockRestore());
+			expect(trace.map(({ stage }) => stage)).toEqual([
 				"validating", "attaching", "observing", "typing", "typed", "waiting_for_send",
-				"send_ready", "dispatch_started", "dispatch_acknowledged", "confirming", "sent",
+				"send_ready", "dispatch_started", "dispatch_acknowledged", "confirming", "confirmation_sample", "sent",
 			]);
+			expect(trace.find(({ stage }) => stage === "confirmation_sample")).toEqual({
+				stage: "confirmation_sample", timestamp: expect.any(String), visibility: "hidden",
+				baselineUserCount: 1, userCount: 2, promptMatches: true, composerEmpty: true,
+				documentMatches: true, taskMatches: true, userKeyPresent: true,
+			});
 			expect(verdict).toMatchObject({ state: "sent", action: "click", userKey: `${goPath.split("/").at(-1)}:2` });
 			const clock = vi.spyOn(performance, "now");
 			let elapsed = 0;

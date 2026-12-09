@@ -2,7 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { Command, CommanderError, Option } from "commander";
 import { z } from "zod";
-import { readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
+import { readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatConfirmationTrace, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
 import { ChatCdpCommandError, parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
 const sent = z.object({
@@ -48,8 +48,8 @@ async function readJson(path: string): Promise<unknown> {
 	}
 }
 
-function traceSend(stage: string, visibility?: ChatVisibility): void {
-	console.error(JSON.stringify({ stage, timestamp: new Date().toISOString(), visibility }));
+function traceSend(stage: string, visibility?: ChatVisibility, confirmation?: ChatConfirmationTrace): void {
+	console.error(JSON.stringify({ stage, timestamp: new Date().toISOString(), visibility, ...confirmation }));
 }
 
 const program = new Command().name("chat-cdp");

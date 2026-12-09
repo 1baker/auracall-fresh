@@ -1,3 +1,10 @@
+## 2026-12-08 — Count mounted Superhuman user rows
+
+Go send confirmation reads the mounted task rows and the latest attached user
+echo. It can confirm a row whose layout box is unavailable in a hidden tab.
+The trace reports confirmation counts and booleans. Wait and turns exclude
+time labels and toolbar controls from reply text.
+
 ## 2026-12-08 — Confirm Superhuman sends across transcript re-renders
 
 Go can render prompt whitespace differently after clearing the composer. The

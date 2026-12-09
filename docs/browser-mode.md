@@ -415,8 +415,11 @@ the textarea's native setter, emits an input event and dispatches through
 `Send message`. User turn IDs combine the task UUID and zero-based DOM
 turn index. Assistant IDs come from `data-message-id`. A reply can settle
 once its state is `final` and Send is idle. Go confirms dispatch when the
-composer clears and the user-turn count grows by one with a matching prompt
-after whitespace normalization. If confirmation times out after dispatch,
+composer clears and the mounted user-turn count grows by one with a matching
+prompt after whitespace normalization. `--trace` reports changes to the
+baseline and current counts and the confirmation predicates. It omits the
+prompt and document/task IDs. Reply text in `wait` and `turns` omits time
+labels and copy and feedback controls. If confirmation times out after dispatch,
 the Go receipt carries the document, task when known, prompt, baseline user
 count and last assistant ID. `wait` can use that receipt to observe the late
 echo and pair its reply without dispatching again.

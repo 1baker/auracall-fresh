@@ -205,7 +205,9 @@ export async function withChatCdpPage<T>(
 			await evaluate(`
 				if (identity !== ${JSON.stringify(baseline.document)} || dom.action !== ${JSON.stringify(action)} ||
 					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
-					dom.snapshot.dots !== ${baseline.dots} || (${userChanged})) {
+					dom.snapshot.dots !== ${baseline.dots} ||
+					dom.snapshot.superhuman?.userCount !== ${JSON.stringify(baseline.superhuman?.userCount)} ||
+					(${userChanged})) {
 					throw Error("Send evidence changed");
 				}
 				${
