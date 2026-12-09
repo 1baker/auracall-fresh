@@ -7,6 +7,7 @@ import { withCdpCommandTimeout } from "../../../packages/browser-service/src/gua
 import {
 	CHAT_CDP_PROVIDERS,
 	type ChatCdpProvider,
+	type EffortResult,
 	chatDom,
 	findChatTurns,
 	inspectChatTurns,
@@ -14,7 +15,7 @@ import {
 	type ChatSnapshot,
 	type ChatTurnStructure,
 } from "./chatCdp.js";
-import { dispatchComposerEnter } from "./domEvents.js";
+import { buildClickDispatcher, dispatchComposerEnter } from "./domEvents.js";
 
 const CHATGPT = CHAT_CDP_PROVIDERS.chatgpt.origin;
 const CLAUDE = CHAT_CDP_PROVIDERS.claude.origin;
@@ -156,7 +157,168 @@ export async function withChatCdpPage<T>(
 			throw new ChatCdpCommandError("target_unavailable", "Chat page evaluation failed.");
 		return result.result.value as R;
 	};
+	const effortKey = async (key: "ArrowLeft" | "ArrowRight" | "Escape") => {
+		const virtualKey = { ArrowLeft: 37, ArrowRight: 39, Escape: 27 }[key];
+		const event = { key, code: key, windowsVirtualKeyCode: virtualKey, nativeVirtualKeyCode: virtualKey };
+		await command(() => client.Input.dispatchKeyEvent({ ...event, type: "keyDown" }));
+		await command(() => client.Input.dispatchKeyEvent({ ...event, type: "keyUp" }));
+	};
+	let effortUrl: string | undefined;
+	// Bind effort proof to the URL as well as the document. ChatGPT changes
+	// conversation routes without replacing the document.
+	const effort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode, probe) => {
+		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : undefined;
+		const guard = `
+			if (identity !== ${JSON.stringify(originalDocument)} ||
+				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
+				throw Error("Effort target changed");
+		`;
+		const controls = `
+			const buttons = [...document.querySelectorAll('button[aria-label="Select ChatGPT model"][aria-haspopup="menu"]')].filter(visible);
+			const button = buttons.length === 1 ? buttons[0] : null;
+		`;
+		let previous: number | undefined;
+		let session: { url: string; composerFocused: boolean } | null = null;
+		let result: EffortResult;
+		let branch = "evaluation_failed";
+		let sessionFound = false;
+		let buttonVisible = false;
+		let buttonEnabled = false;
+		let snapshot = {
+			expanded: false, sliderFound: false, value: null as number | null,
+			proven: false, locked: false, focused: false,
+		};
+		const report = () => probe?.({
+			mode, sessionFound, buttonVisible, buttonEnabled,
+			expanded: snapshot.expanded, sliderFound: snapshot.sliderFound, value: snapshot.value,
+			positionMatched: snapshot.proven, locked: snapshot.locked, branch,
+		});
+		const fail = (path: string, reason: NonNullable<EffortResult["reason"]> = "effort_unconfirmed"): EffortResult => {
+			branch = path;
+			return { reason };
+		};
+		try {
+			const opening = await evaluate<{ url: string; composerFocused: boolean; buttonVisible: boolean; buttonEnabled: boolean }>(`
+				${guard}
+				${controls}
+				const buttonEnabled = Boolean(button && !button.disabled && button.getAttribute("aria-disabled") !== "true");
+				if (!buttonEnabled) return { url: location.href, composerFocused: false, buttonVisible: buttons.length > 0, buttonEnabled };
+				const composerFocused = Boolean(dom.composer && document.activeElement === dom.composer);
+				if (button.getAttribute("aria-expanded") !== "true") {
+					${buildClickDispatcher()}
+					dispatchClickSequence(button);
+				}
+				return { url: location.href, composerFocused, buttonVisible: true, buttonEnabled };
+			`);
+			sessionFound = true;
+			buttonVisible = opening.buttonVisible;
+			buttonEnabled = opening.buttonEnabled;
+			if (!buttonEnabled) {
+				const unavailable = fail(buttonVisible ? "button_disabled_or_ambiguous" : "button_missing", "effort_unavailable");
+				report();
+				return unavailable;
+			}
+			session = opening;
+			if (mode === "set") effortUrl = session.url;
+			const scan = async (focus = false) => {
+				snapshot = await evaluate<typeof snapshot>(`
+				${guard}
+				if (location.href !== ${JSON.stringify(session?.url)}) throw Error("Effort menu moved");
+				${controls}
+				const popupSelector = '[data-radix-popper-content-wrapper], [role="menu"]';
+				const controlledId = button?.getAttribute("aria-controls");
+				const popovers = controlledId ? [document.getElementById(controlledId)].filter(Boolean) :
+					[...document.querySelectorAll(popupSelector)].filter(node => !node.parentElement?.closest(popupSelector));
+				const expanded = button?.getAttribute("aria-expanded") === "true";
+				// The owned Radix thumb can have no layout box and can be
+				// excluded from the accessibility tree while still accepting focus.
+				const sliders = expanded
+					? popovers.flatMap(popup => [...popup.querySelectorAll('[role="slider"]')].filter(node =>
+						!node.closest("[hidden], [inert]") &&
+						(controlledId || !node.closest("[aria-hidden=true]")) &&
+						getComputedStyle(node).visibility === "visible" && getComputedStyle(node).display !== "none"))
+					: [];
+				const slider = sliders.length === 1 ? sliders[0] : null;
+				const popup = slider?.closest("[data-radix-popper-content-wrapper]") ??
+					popovers.find(node => slider && node.contains(slider));
+				const disabled = node => node.matches('[disabled], [aria-disabled="true"], [data-disabled]');
+				const locked = Boolean(slider && (disabled(slider) ||
+					[...popup.querySelectorAll('[data-value="${target}"]')].some(node => visible(node) && disabled(node))));
+				const raw = slider?.getAttribute("aria-valuenow") ?? "";
+				const value = /^[0-4]$/.test(raw) && slider.getAttribute("aria-valuemin") === "0" &&
+					slider.getAttribute("aria-valuemax") === "4" ? Number(raw) : null;
+				const labels = [...popup?.querySelectorAll("*") ?? []].filter(node =>
+					visible(node) && (node.getAttribute("role") === "status" || !node.children.length));
+				const positions = new Set(labels.flatMap(node => {
+					const match = (node.textContent ?? "").trim().match(/(?:^|[,\\s])([1-5])\\s+of\\s+5(?:$|[.!?](?:\\s|$))/i);
+					return match ? [Number(match[1])] : [];
+				}));
+				if (${focus} && value !== null) slider.focus();
+				return { expanded, sliderFound: Boolean(slider), value, proven: value !== null && positions.size === 1 && positions.has(value + 1),
+					locked, focused: Boolean(slider && document.activeElement === slider) };
+			`, "() => null");
+				return snapshot;
+			};
+			const sample = async (expected?: number) => {
+				let current = await scan();
+				for (let tries = 0; tries < 5 && (!current.proven || (expected !== undefined && current.value !== expected)); tries++) {
+					await delay(50);
+					current = await scan();
+				}
+				return current;
+			};
+			const apply = async (): Promise<EffortResult> => {
+				let current = await sample(mode === "verify" ? target : undefined);
+				if (!current.sliderFound) return fail(current.expanded ? "slider_missing" : "menu_not_expanded",
+					mode === "set" ? "effort_unavailable" : "effort_unconfirmed");
+				if (current.value === null) return fail("invalid_slider_value");
+				if (!current.proven) return fail("position_unconfirmed");
+				if (mode === "verify" && current.value !== target) return fail("effort_changed");
+				for (let step = 0; step < 4 && current.value !== null && current.value !== target; step++) {
+					const focused = await scan(true);
+					if (!focused.focused || !focused.proven || focused.value !== current.value) return fail("slider_focus_unconfirmed");
+					if (mode === "set") previous ??= current.value;
+					const increment = current.value < target ? 1 : -1;
+					await effortKey(increment > 0 ? "ArrowRight" : "ArrowLeft");
+					const next = await sample(current.value + increment);
+					if (next.value === current.value && next.locked) return fail("target_locked", "effort_unavailable");
+					if (!next.proven || next.value !== current.value + increment) return fail("key_step_unconfirmed");
+					current = next;
+				}
+				if (current.value !== target) return fail("target_unconfirmed");
+				branch = "confirmed";
+				return {};
+			};
+			result = await apply();
+		} catch {
+			result = { reason: "effort_unconfirmed" };
+		}
+		if (session) {
+			try {
+				const isOpen = await evaluate<boolean>(`
+					${guard}
+					${controls}
+					if (location.href !== ${JSON.stringify(session.url)} || !button) throw Error("Effort menu moved");
+					return button.getAttribute("aria-expanded") === "true";
+				`, "() => null");
+				if (isOpen) await effortKey("Escape");
+				await evaluate(`
+					${guard}
+					${controls}
+					if (location.href !== ${JSON.stringify(session.url)} || !button ||
+						button.getAttribute("aria-expanded") === "true") throw Error("Effort menu remains open");
+					if (${session.composerFocused}) dom.composer?.focus();
+					return true;
+				`);
+			} catch {
+				if (!result.reason) result = fail("menu_close_unconfirmed");
+			}
+		}
+		report();
+		return { ...result, previous };
+	};
 	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {
+		effort: provider === "chatgpt" ? effort : undefined,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: (signal) => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };", undefined, signal),
 		type: async (prompt, identity, onInsert) => {
@@ -173,7 +335,8 @@ export async function withChatCdpPage<T>(
 				return;
 			}
 			await evaluate(`
-				if (identity !== ${JSON.stringify(identity)} || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
+				if (identity !== ${JSON.stringify(identity)} ||
+					(${JSON.stringify(effortUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
 					throw Error("Composer changed");
 				}
 				dom.composer.focus();
@@ -205,7 +368,8 @@ export async function withChatCdpPage<T>(
 					dom.snapshot.users.at(-1)?.text !== ${JSON.stringify(newest?.text)}`
 				: `JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}`;
 			await evaluate(`
-				if (identity !== ${JSON.stringify(baseline.document)} || dom.action !== ${JSON.stringify(action)} ||
+				if (identity !== ${JSON.stringify(baseline.document)} ||
+					(${JSON.stringify(effortUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl)}) || dom.action !== ${JSON.stringify(action)} ||
 					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
 					dom.snapshot.dots !== ${baseline.dots} ||
 					dom.snapshot.superhuman?.userCount !== ${JSON.stringify(baseline.superhuman?.userCount)} ||

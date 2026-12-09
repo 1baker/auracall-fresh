@@ -1,3 +1,10 @@
+## 2026-12-08 — Verify and restore chat-cdp effort
+
+[#1950](https://github.com/1baker/work-tracker/issues/1950) adds verified thinking
+effort for ChatGPT sends and a per-task [effort rubric](../chat-effort.md).
+Local fixtures cover position evidence, quota-limited sliders, navigation
+resets and restoration. The PM owns live acceptance.
+
 ## 2026-12-08 — Add the Superhuman Go chat-cdp provider
 
 [#1958 Slice A](https://github.com/1baker/work-tracker/issues/1958) adds

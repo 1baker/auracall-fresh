@@ -1,3 +1,10 @@
+## 2026-12-08 — Verify ChatGPT effort before typing and dispatch
+
+chat-cdp checks the ChatGPT slider value against the visible position before
+typing and again before dispatch. An unchanged slider under a quota gate can
+block a requested position while other positions remain reachable. Restoration
+reports its own outcome on the send receipt.
+
 ## 2026-12-08 — Render delayed chat rows in hidden tabs
 
 Force a frame once per second during send confirmation and reply wait on a

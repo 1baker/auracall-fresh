@@ -876,3 +876,189 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 		else expect(navigate).toHaveBeenCalledExactlyOnceWith({ url: target === "new" ? goRoot : goUrl.href });
 	},
 );
+
+test.each([
+	{ scenario: "standard and default restore", moves: [-1, -1, 1, 1], final: 4, sentRoute: true },
+	{ scenario: "opt out of restore", restore: false, moves: [-1, -1], final: 2 },
+	{ scenario: "simple view restores index zero", simple: true, start: 0, moves: [1, 1, -1, -1], final: 0 },
+	{ scenario: "already at requested effort", start: 2, moves: [], final: 2 },
+	{ scenario: "live sentence and persistent quota banner", live: true, quota: true, moves: [-1, -1, 1, 1], final: 4 },
+	{ scenario: "quota banner alone cannot explain an immobile slider", quota: true, blocked: true, reason: "effort_unconfirmed", moves: [-1], final: 4 },
+	{ scenario: "hidden slider inside the controlled popover", suppressed: "hidden", reason: "effort_unavailable", moves: [], final: 4 },
+	{ scenario: "inert slider inside the controlled popover", suppressed: "inert", reason: "effort_unavailable", moves: [], final: 4 },
+	{ scenario: "aria-hidden fallback slider without aria-controls", suppressed: "aria-hidden", reason: "effort_unavailable", moves: [], final: 4 },
+	{ scenario: "missing level", missing: true, reason: "effort_unavailable", moves: [], final: 4 },
+	{ scenario: "quota blocks requested position", quota: true, blocked: true, locked: true, reason: "effort_unavailable", moves: [-1], final: 4 },
+	{ scenario: "stale visible label", stale: true, reason: "effort_unconfirmed", moves: [-1], final: 3 },
+	{ scenario: "reset after typing", reset: true, reason: "effort_unconfirmed", moves: [-1, -1], final: 4 },
+	{ scenario: "SPA navigation before dispatch", navigate: true, reason: "effort_unconfirmed", moves: [-1, -1], final: 4 },
+	{ scenario: "restore fails after verified send", restoreFails: true, moves: [-1, -1, 1], final: 2 },
+	{ scenario: "current leaves effort alone", current: true, moves: [], final: 4 },
+])("ChatGPT effort fixture: $scenario", async (fixture) => {
+	const { document, window } = parseHTML(readFileSync(
+		new URL("../fixtures/chat-cdp/effort-slider.html", import.meta.url), "utf8",
+	));
+	const button = document.querySelector("button")!;
+	const slider = document.querySelector<HTMLElement>('[role="slider"]')!;
+	const status = document.querySelector('[role="status"]')!;
+	const popup = document.querySelector("[data-radix-popper-content-wrapper]")!;
+	const composer = document.querySelector<HTMLElement>('[role="textbox"]')!;
+	const conversation = document.querySelector("main")!;
+	const active = (node: Element) => Object.defineProperty(document, "activeElement", { configurable: true, value: node });
+	Object.defineProperty(document, "visibilityState", { value: "visible" });
+	composer.focus = () => active(composer);
+	slider.focus = () => active(slider);
+	const toggle = (open: boolean) => {
+		button.setAttribute("aria-expanded", String(open));
+		popup.toggleAttribute("hidden", !open);
+	};
+	const labels = ["Fixture 1", "Light", "Standard", "Extra High", "Pro"];
+	const show = (value: number, refreshLabel = true) => {
+		slider.setAttribute("aria-valuenow", String(value));
+		if (refreshLabel) status.textContent = `${labels[value]}, ${value + 1} of 5${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
+	};
+	if (fixture.simple) {
+		button.removeAttribute("aria-controls");
+		slider.parentElement!.setAttribute("data-model-picker-view", "simple");
+	}
+	if (fixture.live) {
+		popup.append(status);
+		slider.setAttribute("aria-hidden", "true");
+		slider.setAttribute("tabindex", "-1");
+		slider.setAttribute("aria-orientation", "horizontal");
+		slider.setAttribute("data-orientation", "horizontal");
+		slider.setAttribute("data-radix-collection-item", "");
+		slider.setAttribute("style", "transform: translateX(-50%)");
+	}
+	show(fixture.start ?? 4);
+	if (fixture.quota) popup.querySelector("p")!.textContent = "Usage limit reached";
+	if (fixture.locked) {
+		const tick = document.createElement("button");
+		tick.setAttribute("data-value", "2");
+		tick.setAttribute("aria-disabled", "true");
+		popup.querySelector('[role="menu"]')!.append(tick);
+	}
+	if (fixture.suppressed) {
+		slider.parentElement!.setAttribute(fixture.suppressed, "true");
+		if (fixture.suppressed === "aria-hidden") button.removeAttribute("aria-controls");
+	}
+	if (fixture.missing) slider.remove();
+	let opensAt = 0;
+	button.addEventListener("pointerdown", () => {
+		toggle(true);
+		if (fixture.live) {
+			slider.setAttribute("hidden", "");
+			opensAt = performance.now() + 57;
+		}
+	});
+	const typed = vi.fn();
+	const submitted = vi.fn();
+	const moves: number[] = [];
+	const trace: string[] = [];
+	const probes: ChatTraceDetail[] = [];
+	let location = new URL(tab.url);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Page: { captureScreenshot: vi.fn().mockRejectedValue(new Error("Fixture has no screenshot")) },
+		Runtime: {
+			evaluate: async ({ expression }: { expression: string }) => {
+				if (opensAt && performance.now() >= opensAt) {
+					slider.removeAttribute("hidden");
+					opensAt = 0;
+				}
+				for (const node of document.querySelectorAll("*")) {
+					Object.defineProperty(node, "getBoundingClientRect", {
+						configurable: true,
+						value: () => ({ width: fixture.live && node === slider ? 0 : 10, height: 10, left: 0, top: 0 }),
+					});
+				}
+				return { result: { value: runInNewContext(expression, {
+					document, window, location, performance: { timeOrigin: 123 },
+					EventTarget: window.EventTarget, Element: window.Element, MouseEvent: window.Event, InputEvent: window.Event,
+					getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+				}) } };
+			},
+		},
+		Input: {
+			insertText: async ({ text }: { text: string }) => {
+				typed();
+				composer.textContent = text;
+				if (fixture.reset || fixture.navigate) show(4);
+				if (fixture.navigate) location = new URL("/c/fixture-other", tab.url);
+			},
+			dispatchKeyEvent: async ({ key, type }: { key: string; type: string }) => {
+				if (type !== "keyDown") return;
+				if (key === "Escape") {
+					toggle(false);
+					active(button);
+				} else if (key === "Enter") {
+					submitted();
+					if (fixture.sentRoute) location = new URL("/c/fixture-sent", tab.url);
+					expect(document.activeElement).toBe(composer);
+					expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? "4" : "2");
+					composer.textContent = "";
+					conversation.innerHTML = '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
+				} else {
+					expect(document.activeElement).toBe(slider);
+					const move = key === "ArrowRight" ? 1 : -1;
+					moves.push(move);
+					if (!fixture.blocked && !(fixture.restoreFails && submitted.mock.calls.length)) {
+						show(Number(slider.getAttribute("aria-valuenow")) + move, !fixture.stale);
+					}
+				}
+			},
+		},
+	});
+	const result = await withChatCdpPage({ port: 9333, target: "current" }, (page) =>
+		sendChat(page, "Reply OK", {
+			now: () => performance.now(), timeoutMs: 100, pause: async () => {}, trace: (stage, _visibility, detail) => {
+				trace.push(stage);
+				if (stage === "effort_probe" && detail) probes.push(detail);
+			},
+			effort: fixture.current ? "current" : "standard", effortRestore: fixture.restore,
+		}));
+	if (fixture.reason) {
+		expect(result).toMatchObject({ state: "failed", reason: fixture.reason });
+		expect(submitted).not.toHaveBeenCalled();
+		if (fixture.reset) expect(result).toMatchObject({ cleared: true, composer_left_text: false, effort_restored: true });
+		if (fixture.navigate) expect(result.effort_restored).toBe(false);
+		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate ? 1 : 0);
+	} else {
+		expect(result).toMatchObject({ state: "sent" });
+		expect(submitted).toHaveBeenCalledTimes(1);
+		if (!fixture.current) {
+			expect(trace).toContain("effort_set");
+			expect(trace.indexOf("effort_set")).toBeLessThan(trace.indexOf("typed"));
+		}
+		if (fixture.restore !== false && !fixture.current && fixture.start !== 2) {
+			expect(result.effort_restored).toBe(!fixture.restoreFails);
+		}
+	}
+	if (fixture.live) {
+		expect(probes).toEqual([
+			{ mode: "set", sessionFound: true, buttonVisible: true, buttonEnabled: true, expanded: true,
+				sliderFound: true, value: 2, positionMatched: true, locked: false, branch: "confirmed" },
+			{ mode: "verify", sessionFound: true, buttonVisible: true, buttonEnabled: true, expanded: true,
+				sliderFound: true, value: 2, positionMatched: true, locked: false, branch: "confirmed" },
+			{ mode: "restore", sessionFound: true, buttonVisible: true, buttonEnabled: true, expanded: true,
+				sliderFound: true, value: 4, positionMatched: true, locked: false, branch: "confirmed" },
+		]);
+	}
+	if (fixture.blocked) {
+		expect(probes[0]).toMatchObject(fixture.locked
+			? { value: 4, locked: true, branch: "target_locked" }
+			: { value: 4, locked: false, branch: "key_step_unconfirmed" });
+	}
+	expect(moves).toEqual(fixture.moves);
+	expect(slider.getAttribute("aria-valuenow")).toBe(String(fixture.final));
+});
+
+test("the CLI rejects an unknown effort before inspecting the prompt or attaching", () => {
+	const result = spawnSync(process.execPath, [
+		"--import", "tsx", "bin/chat-cdp.ts", "send", "--trace",
+		"--effort", "ultra", "--prompt-file", "missing-fixture.txt",
+	], { encoding: "utf8" });
+	expect(result.status).toBe(1);
+	expect(result.stderr).toContain("Allowed choices are current, light, standard, heavy, max");
+	expect(result.stderr).not.toContain('"stage":"attaching"');
+});
