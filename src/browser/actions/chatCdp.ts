@@ -126,10 +126,11 @@ export interface ChatPage {
 	type(text: string, document: string, onInsert: () => void): Promise<void>;
 	clearPrompt?(prompt: string, document: string): Promise<boolean>;
 	dispatch(action: Action, prompt: string, baseline: ChatSnapshot): Promise<void>;
+	forceFrame?(signal: AbortSignal): Promise<void>;
 	screenshot(): Promise<string>;
 }
 
-export type ChatConfirmationTrace = {
+type ChatConfirmationTrace = {
 	baselineUserCount: number;
 	userCount: number;
 	promptMatches: boolean;
@@ -139,13 +140,15 @@ export type ChatConfirmationTrace = {
 	userKeyPresent: boolean;
 };
 
+export type ChatTraceDetail = ChatConfirmationTrace | { count: number };
+
 type Timing = {
 	now: () => number;
 	pause: (maxMs?: number) => Promise<void>;
 	timeoutMs?: number;
 	stableMs?: number;
 	onTyped?: () => void;
-	trace?: (stage: string, visibility?: ChatVisibility, confirmation?: ChatConfirmationTrace) => void;
+	trace?: (stage: string, visibility?: ChatVisibility, detail?: ChatTraceDetail) => void;
 };
 const defaultTiming: Timing = {
 	now: () => performance.now(),
@@ -183,6 +186,7 @@ type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
 const SEND_READINESS_MS = 30_000;
 const GO_CONFIRMATION_MS = 30_000;
 const GO_POLL_MS = 250;
+const HIDDEN_FRAME_INTERVAL_MS = 1000;
 const WAIT_TIMEOUT_MS = 120_000;
 const TURN_STABLE_MS = 5_000;
 
@@ -462,6 +466,24 @@ async function failure(page: ChatPage, reason: FailureReason): Promise<Failure> 
 	return { state: "failed", reason, screenshotPath: await evidence(page) };
 }
 
+function hiddenFramePoll(page: ChatPage, timing: Timing, deadline: number) {
+	let nextFrameAt = timing.now() + HIDDEN_FRAME_INTERVAL_MS;
+	let count = 0;
+	return async (visibility: ChatVisibility) => {
+		if (visibility !== "hidden" || !page.forceFrame) return;
+		const now = timing.now();
+		if (now < nextFrameAt || now >= deadline) return;
+		nextFrameAt = now + HIDDEN_FRAME_INTERVAL_MS;
+		const signal = AbortSignal.timeout(Math.ceil(Math.min(HIDDEN_FRAME_INTERVAL_MS, deadline - now)));
+		try {
+			await page.forceFrame(signal);
+		} catch {
+			return;
+		}
+		timing.trace?.("frame_forced", undefined, { count: ++count });
+	};
+}
+
 function normalizePrompt(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
@@ -581,6 +603,7 @@ export async function sendChat(
 			? timing.now() + Math.min(timing.timeoutMs ?? GO_CONFIRMATION_MS, GO_CONFIRMATION_MS)
 			: defaultDeadline;
 		timing.trace?.("confirming");
+		const forceHiddenFrame = hiddenFramePoll(page, timing, deadline);
 		const pauseConfirmation = async (sampleStarted: number) => {
 			if (!goBaseline) return timing.pause();
 			const remaining = Math.min(deadline, sampleStarted + GO_POLL_MS) - timing.now();
@@ -637,6 +660,7 @@ export async function sendChat(
 					baselineAssistantKeys: before.assistants.map(({ key }) => key),
 				};
 			}
+			await forceHiddenFrame(current.visibility);
 			await pauseConfirmation(sampleStarted);
 		}
 	} catch {
@@ -673,6 +697,7 @@ export async function waitChat(
 	});
 	const expired = () => stopped || options.now() >= deadline;
 	let approvalMode: string | null | undefined;
+	const forceHiddenFrame = hiddenFramePoll(page, options, deadline);
 	const poll = async (): Promise<WaitResult> => {
 		let replying = false;
 		let userKey = sent.state === "sent" ? sent.userKey : undefined;
@@ -691,12 +716,16 @@ export async function waitChat(
 					if (approvalMode !== "Ask for approval")
 						return { state: "failed", reason: "approval_mode_changed", screenshotPath: null };
 				}
+				const pauseForReply = async () => {
+					await forceHiddenFrame(current.visibility);
+					if (!expired()) await options.pause();
+				};
 				const user = current.superhuman ? current.superhuman.latestUser : current.users.at(-1);
 				if (sent.state === "uncertain") {
 					if (!current.superhuman || (sent.taskId && current.superhuman.taskId !== sent.taskId))
 						return failure(page, "target_changed");
 					if (!userKey && current.superhuman.userCount <= sent.baselineUserCount) {
-						await options.pause();
+						await pauseForReply();
 						continue;
 					}
 					if (current.superhuman.userCount !== sent.baselineUserCount + 1 || !user)
@@ -705,7 +734,7 @@ export async function waitChat(
 					if ((predecessor?.key ?? null) !== sent.baselineLastAssistantKey)
 						return failure(page, "turn_changed");
 					if (!userKey && current.composer !== "") {
-						await options.pause();
+						await pauseForReply();
 						continue;
 					}
 					userKey ??= user.key;
@@ -713,7 +742,7 @@ export async function waitChat(
 				if (current.dots && !current.users.some(({ key }) => key === userKey)) {
 					// The virtualized list can temporarily unmount the confirmed user turn.
 					stable = undefined;
-					await options.pause();
+					await pauseForReply();
 					continue;
 				}
 				const matchesPrompt = user && (current.superhuman
@@ -758,7 +787,7 @@ export async function waitChat(
 				} else {
 					stable = undefined;
 				}
-				await options.pause();
+				await pauseForReply();
 			}
 		} catch {
 			if (!expired()) return failure(page, "page_unavailable");

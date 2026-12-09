@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { assert, beforeEach, expect, test, vi } from "vitest";
-import { sendChat } from "../../src/browser/actions/chatCdp.js";
+import { sendChat, waitChat, type ChatTraceDetail } from "../../src/browser/actions/chatCdp.js";
 import {
 	parseChatCdpPort,
 	parseChatTarget,
@@ -571,7 +571,7 @@ async function goFixtureCli(action: "send" | "wait", content: string) {
 		process.exitCode = undefined;
 		process.argv = ["node", "chat-cdp", action, ...(action === "send"
 			? ["--trace", "--provider", "superhuman", "--target", "current", "--prompt-file", file]
-			: ["--receipt", file])];
+			: ["--trace", "--receipt", file])];
 		await import("../../bin/chat-cdp.js");
 		expect(stdout).toHaveBeenCalledOnce();
 		return {
@@ -587,10 +587,10 @@ async function goFixtureCli(action: "send" | "wait", content: string) {
 	}
 }
 
-test.each(["new", "current", "task", "delayed", "uncertain"] as const)(
+test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)(
 	"Superhuman uses native textarea input and only clicks Send on the %s target",
 	async (target) => {
-		const existing = target === "current" || target === "delayed" || target === "uncertain";
+		const existing = target !== "new" && target !== "task";
 		let location = existing ? goUrl : new URL(goRoot);
 		cdp.list.mockResolvedValue([{ ...tab, id: "other" }, { ...tab, url: location.href }]);
 		const { document, window } = parseHTML(
@@ -643,7 +643,7 @@ test.each(["new", "current", "task", "delayed", "uncertain"] as const)(
 						});
 					}
 				};
-				if (target === "uncertain" || target === "delayed") appendLateEcho = appendEcho;
+				if (target !== "current") appendLateEcho = appendEcho;
 				else appendEcho();
 			} else {
 				thread.append(user);
@@ -659,7 +659,22 @@ test.each(["new", "current", "task", "delayed", "uncertain"] as const)(
 		});
 		const key = vi.fn();
 		const insert = vi.fn();
-		const screenshot = vi.fn().mockRejectedValue(new Error("Fixture does not take screenshots"));
+		const clip = { x: 0, y: 0, width: 1, height: 1, scale: 1 };
+		let frameReply: Element | null = null;
+		const screenshot = vi.fn(async (params: unknown) => {
+			expect(params).toEqual({ format: "png", fromSurface: true, clip });
+			if (target === "framed" && appendLateEcho) {
+				appendLateEcho();
+				appendLateEcho = undefined;
+				frameReply = thread.querySelector('[data-message-id="20000000-0000-4000-8000-000000000002"]');
+				assert(frameReply);
+				frameReply.remove();
+			} else if (frameReply) {
+				thread.append(frameReply);
+				frameReply = null;
+			}
+			return { data: "fixture-frame-bytes" };
+		});
 		cdp.attach.mockResolvedValue({
 			close: vi.fn().mockResolvedValue(undefined),
 			Page: { navigate, captureScreenshot: screenshot },
@@ -703,15 +718,24 @@ test.each(["new", "current", "task", "delayed", "uncertain"] as const)(
 			let elapsed = 0;
 			clock.mockImplementation(() => { elapsed += 5000; return elapsed; });
 			try {
-				expect((await goFixtureCli("wait", JSON.stringify(verdict))).verdict).toMatchObject({
+				const wait = await goFixtureCli("wait", JSON.stringify(verdict));
+				expect(wait.verdict).toMatchObject({
 					state: "done", text: "Second answer", approval_mode: "Ask for approval",
 				});
+				expect(wait.trace.filter(({ stage }) => stage === "frame_forced")).toEqual([
+					{ stage: "frame_forced", timestamp: expect.any(String), count: 1 },
+				]);
 			} finally {
 				clock.mockRestore();
 			}
 		} else {
 			let elapsed = 0;
 			const sampleTimes: number[] = [];
+			const frameCounts: number[] = [];
+			const trace = (stage: string, _visibility: unknown, detail?: ChatTraceDetail) => {
+				if (stage === "confirmation_sample") sampleTimes.push(elapsed);
+				if (stage === "frame_forced" && detail && "count" in detail) frameCounts.push(detail.count);
+			};
 			const initialPause = async (ms = 250) => {
 				elapsed += ms;
 				if (target === "delayed" && elapsed === 2000) {
@@ -727,10 +751,17 @@ test.each(["new", "current", "task", "delayed", "uncertain"] as const)(
 				const sent = await sendChat(page, "Fixture prompt", {
 					now: () => elapsed,
 					pause: initialPause,
-					trace: (stage) => {
-						if (stage === "confirmation_sample") sampleTimes.push(elapsed);
-					},
+					timeoutMs: target === "framed" ? 4000 : undefined,
+					trace,
 				});
+				if (target === "framed") {
+					assert(sent.state === "sent");
+					expect(await waitChat(page, sent, {
+						now: () => elapsed, pause: initialPause, timeoutMs: 4000, stableMs: 250, trace,
+					})).toMatchObject({ state: "done", text: "Second answer" });
+					expect(frameCounts).toEqual([1, 1]);
+					expect(screenshot).toHaveBeenCalledTimes(2);
+				}
 				const inspected = await page.inspect();
 				expect(inspected.filter(({ role }) => role === "user").at(-1)).toEqual({
 					role: "user", keys: [{ name: "data-testid", value: "UserChatMessage" }], textNodeCount: 1,
@@ -770,7 +801,7 @@ test.each(["new", "current", "task", "delayed", "uncertain"] as const)(
 				expect(result).toMatchObject({
 					state: "sent",
 					action: "click",
-					userKey: `${goPath.split("/").at(-1)}:${target === "new" ? 0 : 4}`,
+					userKey: `${goPath.split("/").at(-1)}:${target === "new" ? 0 : target === "framed" ? 2 : 4}`,
 				});
 			}
 		}
@@ -780,7 +811,7 @@ test.each(["new", "current", "task", "delayed", "uncertain"] as const)(
 		expect(clicks).toEqual(["Send message"]);
 		expect(insert).not.toHaveBeenCalled();
 		expect(key).not.toHaveBeenCalled();
-		expect(screenshot).not.toHaveBeenCalled();
+		if (!existing) expect(screenshot).not.toHaveBeenCalled();
 		if (existing) expect(navigate).not.toHaveBeenCalled();
 		else expect(navigate).toHaveBeenCalledExactlyOnceWith({ url: target === "new" ? goRoot : goUrl.href });
 	},

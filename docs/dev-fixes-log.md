@@ -1,3 +1,9 @@
+## 2026-12-08 — Render delayed chat rows in hidden tabs
+
+Force a frame once per second during send confirmation and reply wait on a
+hidden tab. The bounded 1×1 capture discards its response. The send and wait
+traces report only the number of successful frame requests.
+
 ## 2026-12-08 — Bound Superhuman send confirmation in Node
 
 Node schedules independent synchronous Go DOM snapshots at 250 ms intervals

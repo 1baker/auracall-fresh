@@ -426,6 +426,11 @@ count and last assistant ID. The receipt uses the last observation without a
 screenshot. `wait` can use it to observe the late echo and pair its reply
 without dispatching again.
 
+During send confirmation and reply wait, chat-cdp requests a 1×1 capture
+once per second while the tab is hidden to let delayed rows render. It
+discards the returned bytes. With `--trace`, send and wait report the
+number of successful requests in `frame_forced` events.
+
 Go's `wait` records the observed `approval_mode` and stops with
 `approval_mode_changed` when it cannot verify `Ask for approval`. A visible,
 enabled control in the thread after the latest user turn also ends the wait

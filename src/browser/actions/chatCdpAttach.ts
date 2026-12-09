@@ -232,6 +232,13 @@ export async function withChatCdpPage<T>(
 				});
 			}
 		},
+		forceFrame: async (signal) => {
+			await command(() => client.Page.captureScreenshot({
+				format: "png",
+				fromSurface: true,
+				clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
+			}), signal);
+		},
 		screenshot: async () => {
 			await evaluate("return true;", "() => null");
 			const { data } = await command(() => client.Page.captureScreenshot({ format: "png" }));
