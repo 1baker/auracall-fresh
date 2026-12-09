@@ -9,6 +9,7 @@ import {
 	CLAUDE_MODELS,
 	type ChatCdpProvider,
 	type EffortResult,
+	type ModelStep,
 	chatDom,
 	findChatTurns,
 	inspectChatTurns,
@@ -160,8 +161,9 @@ export async function withChatCdpPage<T>(
 	};
 	type Point = { x: number; y: number };
 	const mouseMove = (point: Point) => command(() => client.Input.dispatchMouseEvent({ type: "mouseMoved", ...point }));
-	const mouseGesture = async (start: Point, end?: Point) => {
+	const mouseGesture = async (start: Point, end?: Point, hoverMs = 0) => {
 		await mouseMove(start);
+		if (hoverMs) await delay(hoverMs);
 		await command(() => client.Input.dispatchMouseEvent({
 			type: "mousePressed", ...start, button: "left", buttons: 1, clickCount: 1,
 		}));
@@ -372,7 +374,7 @@ export async function withChatCdpPage<T>(
 			? CLAUDE_MODELS[target as keyof typeof CLAUDE_MODELS] : target;
 		const expectedUrl = mode === "verify" || mode === "rollback" ? modelUrl : undefined;
 		const scan = () => evaluate<{ url: string; current: string | null; button: Point | null;
-			menuOpen: boolean; item: Point | null; more: Point | null; checked: boolean }>(`
+			menuOpen: boolean; menuCount: number; item: Point | null; more: Point | null; checked: boolean }>(`
 			if (identity !== ${JSON.stringify(originalDocument)} ||
 				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
 				throw Error("Model target changed");
@@ -384,46 +386,63 @@ export async function withChatCdpPage<T>(
 			const more = only([...document.querySelectorAll('[role="menu"] [role="menuitem"]')]
 				.filter(node => eligible(node) && text(node) === "More models"));
 			return { url: location.href, current: current ?? null, button: center(button),
-				menuOpen: menus.length > 0, item: center(item), more: center(more),
+				menuOpen: menus.length > 0, menuCount: menus.length, item: center(item), more: center(more),
 				checked: item?.getAttribute("aria-checked") === "true" };
 		`, "() => null");
 		let previous: string | undefined;
 		try {
 			const first = await scan();
-			if (!first.button) return { reason: "model_unavailable" };
+			if (!first.button) return { reason: "model_unavailable", step: "button" };
 			if (mode === "verify") {
 				return first.current === name && !first.menuOpen ? {} : { reason: "model_unconfirmed" };
 			}
 			if (mode === "set") modelUrl = first.url;
 			const waitFor = async (predicate: (state: Awaited<ReturnType<typeof scan>>) => boolean) => {
-				for (let attempt = 0; attempt <= 5; attempt++) {
+				const deadline = performance.now() + 3_000;
+				for (;;) {
 					const state = await scan();
 					if (state.url !== first.url) throw Error("Model menu moved");
 					if (predicate(state)) return state;
-					if (attempt < 5) await delay(50);
+					const remaining = deadline - performance.now();
+					if (remaining <= 0) return;
+					await delay(Math.min(100, remaining));
 				}
 			};
-			const findModel = async () => {
-				const top = await waitFor(state => Boolean(state.item || state.more));
-				if (top?.item || !top?.more) return top;
-				await mouseGesture(top.more);
-				return waitFor(state => Boolean(state.item));
+			const findModel = async (): Promise<
+				{ state: Awaited<ReturnType<typeof scan>> } | { step: ModelStep }
+			> => {
+				const opened = await waitFor(state => state.menuOpen);
+				if (!opened) return { step: "menu_open" };
+				const top = opened.item || opened.more ? opened :
+					await waitFor(state => Boolean(state.item || state.more));
+				if (top?.item) return { state: top };
+				if (!top?.more) return { step: "more" };
+				await mouseGesture(top.more, undefined, 100);
+				const submenu = await waitFor(state => Boolean(state.item) ||
+					state.menuCount > top.menuCount || (state.menuOpen && !state.more));
+				if (!submenu) return { step: "more" };
+				const item = submenu.item ? submenu : await waitFor(state => Boolean(state.item));
+				return item ? { state: item } : { step: "item" };
 			};
 			if (!first.menuOpen) await mouseGesture(first.button);
-			const open = await findModel();
-			if (!open?.item) {
+			const found = await findModel();
+			if ("step" in found) {
 				const state = await scan();
 				if (state.url === first.url && state.menuOpen && state.button) await mouseGesture(state.button);
-				return { reason: "model_unavailable" };
+				return { reason: "model_unavailable", step: found.step };
 			}
+			const open = found.state;
 			if (first.current !== name || !open.checked) {
 				if (mode === "set" && first.current) previous = first.current;
-				await mouseGesture(open.item);
+				if (!open.item) return { reason: "model_unavailable", step: "item" };
+				await mouseGesture(open.item, undefined, 100);
 				const closed = await waitFor(state => state.current === name && !state.menuOpen);
 				if (!closed?.button) return { previous, reason: "model_unconfirmed" };
 				await mouseGesture(closed.button);
 			}
-			const proof = await findModel();
+			const reopened = await findModel();
+			if ("step" in reopened) return { previous, reason: "model_unconfirmed" };
+			const proof = reopened.state;
 			if (!proof?.button || !proof.checked || proof.current !== name) return { previous, reason: "model_unconfirmed" };
 			await mouseGesture(proof.button);
 			return await waitFor(state => state.current === name && !state.menuOpen)

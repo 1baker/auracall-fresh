@@ -193,8 +193,12 @@ test.each([
 });
 
 test.each([
-	{ scenario: "absent model refuses before typing", level: "current", model: "fable-5.2", absent: true, expected: "model_unavailable" },
-	{ scenario: "disabled model refuses before typing", level: "current", model: "fable-5.2", disabled: true, expected: "model_unavailable" },
+	{ scenario: "missing model button identifies its stage", level: "current", model: "fable-5.2", step: "button", moves: [], expected: "model_unavailable" },
+	{ scenario: "model menu never opens", level: "current", model: "fable-5.2", step: "menu_open", moves: [15], expected: "model_unavailable" },
+	{ scenario: "More models never opens", level: "current", model: "fable-5.2", step: "more", moves: [15, 65, 15], expected: "model_unavailable" },
+	{ scenario: "absent model refuses before typing", level: "current", model: "fable-5.2", absent: true, step: "item", expected: "model_unavailable" },
+	{ scenario: "disabled model refuses before typing", level: "current", model: "fable-5.2", disabled: true, step: "item", expected: "model_unavailable" },
+	{ scenario: "delayed Fable menu opens by hover", level: "current", model: "fable-5.2", delayed: true, label: "Fable 5.2 · Medium", expected: "sent" },
 	{ scenario: "Fable selected before High, with reopen proof", level: "heavy", model: "fable-5.2", label: "Fable 5.2 · High", moves: [15, 65, 75, 15, 65, 15, 15, 55], expected: "sent" },
 	{ scenario: "exact legacy name is selectable", level: "current", model: "Opus 4.8", label: "Opus 4.8 · Medium", moves: [15, 65, 115, 15, 65, 15], expected: "sent" },
 	{ scenario: "Opus already selected", level: "current", model: "opus-5.5", label: "Opus 5.5 Medium", moves: [15, 15], expected: "sent" },
@@ -213,6 +217,7 @@ test.each([
 	const send = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]')!;
 	const transcript = document.querySelector('[data-testid="pane-scroller"]')!;
 	const [menu, moreModels, options] = document.querySelectorAll('[role="menu"]');
+	if ("step" in fixture && fixture.step === "button") button.removeAttribute("aria-label");
 	const moreItem = menu.querySelector('[aria-controls="more-models"]')!;
 	const effortItem = menu.querySelector('[role="menuitem"]')!;
 	const high = options.querySelector('[role="menuitemradio"]:nth-child(3)')!;
@@ -222,6 +227,9 @@ test.each([
 	if ("disabled" in fixture) radios[0].setAttribute("aria-disabled", "true");
 	let model = "Opus 5.5";
 	let typedLabel: string | null = null;
+	let topOpenAt = Infinity;
+	let moreOpenAt = Infinity;
+	let itemHoveredAt = Infinity;
 	Object.defineProperty(document, "visibilityState", { value: "visible" });
 	composer.focus = () => Object.defineProperty(document, "activeElement", { value: composer, configurable: true });
 	const setLabel = (value: string) => {
@@ -236,11 +244,22 @@ test.each([
 	send.click = submit;
 	const mouse = vi.fn(async ({ type, x }: { type: string; x: number }) => {
 		if (type === "mouseReleased" && x === 15) {
-			menu.toggleAttribute("hidden");
+			if ("step" in fixture && fixture.step === "menu_open") return;
+			if ("delayed" in fixture && menu.hasAttribute("hidden")) {
+				topOpenAt = performance.now() + 700;
+			} else {
+				menu.toggleAttribute("hidden");
+			}
 			moreModels.setAttribute("hidden", "");
+			moreOpenAt = Infinity;
 		}
-		if (type === "mouseReleased" && x === 65) moreModels.removeAttribute("hidden");
+		if (type === "mouseMoved" && x === 65 && "delayed" in fixture) moreOpenAt = performance.now() + 900;
+		if (type === "mouseReleased" && x === 65 && !("delayed" in fixture)) {
+			if (!("step" in fixture) || fixture.step !== "more") moreModels.removeAttribute("hidden");
+		}
+		if (type === "mouseMoved" && x === 75) itemHoveredAt = performance.now();
 		if (type === "mouseReleased" && x >= 75) {
+			if ("delayed" in fixture) expect(performance.now() - itemHoveredAt).toBeGreaterThanOrEqual(70);
 			const selected = radios[(x - 75) / 10];
 			expect(selected.closest("[hidden]")).toBeNull();
 			expect(selected.getAttribute("aria-disabled")).not.toBe("true");
@@ -266,6 +285,14 @@ test.each([
 		close: vi.fn().mockResolvedValue(undefined),
 		Runtime: {
 			evaluate: async ({ expression }: { expression: string }) => {
+				if (performance.now() >= topOpenAt) {
+					menu.removeAttribute("hidden");
+					topOpenAt = Infinity;
+				}
+				if (performance.now() >= moreOpenAt) {
+					moreModels.removeAttribute("hidden");
+					moreOpenAt = Infinity;
+				}
 				for (const node of document.querySelectorAll("*")) {
 					Object.defineProperty(node, "getBoundingClientRect", {
 						configurable: true,
@@ -301,8 +328,8 @@ test.each([
 			pause: async () => {}, effort: fixture.level, effortRestore: false,
 			model: "model" in fixture ? fixture.model : undefined, modelRestore: "restore" in fixture }));
 	if (fixture.expected === "sent") {
-		expect(submit).toHaveBeenCalledOnce();
 		expect(result).toMatchObject({ state: "sent" });
+		expect(submit).toHaveBeenCalledOnce();
 		expect(typedLabel).toBe("label" in fixture ? fixture.label : "Opus 5.5 High");
 		if ("restore" in fixture) {
 			expect(button.textContent).toBe("Opus 5.5 Medium");
@@ -314,8 +341,12 @@ test.each([
 	} else {
 		expect(result).toMatchObject({ state: "failed", reason: fixture.expected });
 		expect(submit).not.toHaveBeenCalled();
-		if (fixture.expected === "model_unavailable") expect(typedLabel).toBeNull();
+		if ("step" in fixture) {
+			expect(result).toHaveProperty("model_step", fixture.step);
+			expect(typedLabel).toBeNull();
+		}
 	}
+	if ("delayed" in fixture) return;
 	expect(mouse.mock.calls.filter(([event]) => event.type === "mouseReleased").map(([event]) => event.x))
 		.toEqual("moves" in fixture ? fixture.moves : fixture.level === "max" ? [] : "model" in fixture ? [15, 65, 15] : [15, 55]);
 });

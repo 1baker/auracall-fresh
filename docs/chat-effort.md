@@ -24,7 +24,9 @@ exact visible menu name, such as `--model "Opus 4.8"`. The launcher clicks
 the Model button and searches the top menu, then opens **More models** with
 the mouse if needed. It selects the matching radio with a mouse click and
 reopens the menu to confirm the checked item and checks the composer label.
-A model missing or disabled across those menus returns `model_unavailable` before typing.
+The launcher allows up to three seconds for each menu step. When it returns
+`model_unavailable` before typing, the receipt reports `model_step` as
+`button`, `menu_open`, `more`, or `item`.
 A selection that cannot be verified returns `model_unconfirmed`.
 
 When you request both controls, the launcher selects the Claude model

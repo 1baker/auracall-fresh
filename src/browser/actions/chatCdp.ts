@@ -133,6 +133,7 @@ export const CLAUDE_MODELS = {
 } as const;
 export type EffortFailure = "effort_unavailable" | "effort_unconfirmed" | "effort_limited";
 type ModelFailure = "model_unavailable" | "model_unconfirmed";
+export type ModelStep = "button" | "menu_open" | "more" | "item";
 export type EffortResult = { reason?: EffortFailure; previous?: number };
 export type EffortMode = "set" | "verify" | "restore" | "rollback";
 export type EffortProbe = {
@@ -150,7 +151,7 @@ export type EffortProbe = {
 
 export interface ChatPage {
 	model?(target: string, document: string, mode: EffortMode):
-		Promise<{ reason?: ModelFailure; previous?: string }>;
+		Promise<{ reason?: ModelFailure; previous?: string; step?: ModelStep }>;
 	effort?(target: number, document: string, mode: EffortMode,
 		probe?: (detail: EffortProbe) => void): Promise<EffortResult>;
 	observe(signal?: AbortSignal): Promise<ChatSnapshot>;
@@ -537,19 +538,24 @@ export async function sendChat(
 	page: ChatPage,
 	prompt: string,
 	timing = defaultTiming,
-): Promise<(SentChat | SendFailure) & { effort_restored?: boolean; model_restored?: boolean }> {
+): Promise<(SentChat | SendFailure) & { effort_restored?: boolean; model_restored?: boolean; model_step?: ModelStep }> {
 	const level = timing.effort ?? "current";
 	const target = level === "current" ? undefined : EFFORT_INDEX[level];
 	const model = timing.model;
 	if (!model && target === undefined) return sendChatOnce(page, prompt, timing);
 	const probe = (detail: EffortProbe) => timing.trace?.("effort_probe", undefined, detail);
+	let modelStep: ModelStep | undefined;
 	let restoreEffort: ((mode: EffortMode) => Promise<EffortResult>) | undefined;
 	let restoreModel: ((mode: EffortMode) => Promise<{ reason?: ModelFailure }>) | undefined;
 	const result = await sendChatOnce(page, prompt, timing, {
 		set: async (document) => {
 			if (model) {
 				const outcome = await page.model?.(model, document, "set").catch(() => ({ reason: "model_unconfirmed" } as const));
-				if (!outcome) return "model_unavailable";
+				if (!outcome) {
+					modelStep = "button";
+					return "model_unavailable";
+				}
+				if ("step" in outcome) modelStep = outcome.step;
 				if ("previous" in outcome && outcome.previous && timing.modelRestore) {
 					const previous = outcome.previous;
 					restoreModel = (mode) => page.model!(previous, document, mode);
@@ -590,6 +596,8 @@ export async function sendChat(
 	const modelRestored = await restoreModel?.(mode).then(({ reason }) => !reason, () => false);
 	return {
 		...result,
+		...(result.state === "failed" && result.reason === "model_unavailable" && modelStep
+			? { model_step: modelStep } : {}),
 		...(restored === undefined ? {} : { effort_restored: restored }),
 		...(modelRestored === undefined ? {} : { model_restored: modelRestored }),
 	};
