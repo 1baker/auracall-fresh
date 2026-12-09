@@ -114,7 +114,7 @@ export function chatDom(
 		}
 		return node.innerText ?? node.textContent ?? "";
 	};
-	const turns = (selector: string, assistant: boolean): Turn[] => {
+	const turns = (selector: string, assistant: boolean, userKeys = new Set<string>()): Turn[] => {
 		const nodes = Array.from(region?.querySelectorAll(selector) ?? []).filter(visible);
 		const unique = new Map<string, Turn>();
 		for (const node of nodes) {
@@ -125,12 +125,14 @@ export function chatDom(
 				group?.getAttribute("data-message-id") ??
 				group?.getAttribute("data-testid") ??
 				"";
-			const key =
+			let key =
 				node.getAttribute("data-response-body") ||
 				node.getAttribute("data-dil-message-id") ||
 				node.getAttribute("data-message-id") ||
 				groupKey;
-			if (!key || unique.has(key)) continue;
+			if (!key) continue;
+			while (userKeys.has(key)) key = `assistant:${key}`;
+			if (unique.has(key)) continue;
 			const content =
 				node.querySelector("[data-response-body], [data-dil-response], .markdown") ?? node;
 			unique.set(key, {
@@ -149,7 +151,7 @@ export function chatDom(
 		return [...unique.values()];
 	};
 	const users = turns(selectors.user, false);
-	const assistants = turns(selectors.assistant, true);
+	const assistants = turns(selectors.assistant, true, new Set(users.map(({ key }) => key)));
 	const busy = Array.from(document.querySelectorAll(selectors.stop)).some(visible);
 	return {
 		composer,
@@ -262,8 +264,8 @@ export async function waitChat(
 	} = defaultTiming,
 ): Promise<DoneChat | Failure> {
 	const deadline = options.now() + (options.timeoutMs ?? 30 * 60_000);
-	let replyingKey: string | undefined;
-	let stable: { text: string; since: number } | undefined;
+	let replying = false;
+	let stable: { key: string; text: string; since: number } | undefined;
 	try {
 		while (options.now() <= deadline) {
 			const current = await page.observe();
@@ -280,13 +282,14 @@ export async function waitChat(
 			if (candidates.length > 1) return failure(page, "turn_changed");
 			const reply = candidates[0];
 			if (reply?.text.trim() && !isAnswerNowPlaceholderText(reply.text)) {
-				if (replyingKey && replyingKey !== reply.key) return failure(page, "turn_changed");
-				if (!replyingKey) options.onReplying?.(reply.key);
-				replyingKey = reply.key;
+				// One candidate after the same confirmed user turn remains attributable
+				// as ChatGPT replaces its streaming container with the settled message.
+				if (!replying) options.onReplying?.(reply.key);
+				replying = true;
 				if (current.busy || !reply.complete) {
 					stable = undefined;
-				} else if (!stable || stable.text !== reply.text) {
-					stable = { text: reply.text, since: now };
+				} else if (!stable || stable.key !== reply.key || stable.text !== reply.text) {
+					stable = { key: reply.key, text: reply.text, since: now };
 				} else if (now - stable.since >= (options.stableMs ?? 5_000)) {
 					return {
 						state: "done",
@@ -308,4 +311,52 @@ export async function waitChat(
 
 export function readChat(done: DoneChat): string {
 	return done.text;
+}
+
+export type ChatTurnStructure = {
+	role: "user" | "assistant";
+	keys: { name: string; value: string }[];
+	textNodeCount: number;
+};
+
+/** Serialized into the page. Only structural fields cross the transport. */
+export function inspectChatTurns(
+	document: Document,
+	visible: (node: Element) => boolean,
+	selectors: typeof CHAT_CDP_SELECTORS,
+): ChatTurnStructure[] {
+	const regions = Array.from(document.querySelectorAll(selectors.region)).filter(visible);
+	if (regions.length > 1) throw Error("Ambiguous conversation region");
+	const root = regions[0] ?? document;
+	const names = [
+		"data-turn-key",
+		"data-message-id",
+		"data-response-body",
+		"data-dil-message-id",
+		"data-content-search-unit-key",
+		"data-chatgpt-search-unit-key",
+		"data-testid",
+	];
+	return Array.from(root.querySelectorAll(`${selectors.user}, ${selectors.assistant}`))
+		.filter(visible)
+		.map((node) => {
+			const role = node.matches(selectors.user) ? "user" : "assistant";
+			const keys: ChatTurnStructure["keys"] = [];
+			for (
+				let ancestor: Element | null = node;
+				ancestor && ancestor !== root;
+				ancestor = ancestor.parentElement
+			) {
+				for (const name of names) {
+					const value = ancestor.getAttribute(name);
+					if (!value || (name === "data-testid" && !value.startsWith("conversation-turn")))
+						continue;
+					keys.push({ name, value });
+				}
+			}
+			const walker = document.createTreeWalker(node, 4); // NodeFilter.SHOW_TEXT
+			let textNodeCount = 0;
+			while (walker.nextNode()) textNodeCount++;
+			return { role, keys, textNodeCount };
+		});
 }

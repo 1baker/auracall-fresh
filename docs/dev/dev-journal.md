@@ -1,3 +1,11 @@
+## 2026-12-08 — chat-cdp shared turn keys
+
+A [live acceptance run](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538143660)
+observed an assistant key equal to the sent user key before a false
+`turn_changed` result. A synthetic fixture now reproduces that sequence.
+The fix distinguishes the assistant key and restarts the idle stability timer
+if it changes. `inspect` emits turn structure for the follow-up observation.
+
 ## 2026-12-08 — chat-cdp source and fixtures
 
 [Work-tracker #1948](https://github.com/1baker/work-tracker/issues/1948) adds the

@@ -312,3 +312,64 @@ test("current turn state and response body prove done without legacy role or Sto
 	expect(result).toEqual({ state: "done", userKey: "u", assistantKey: "a", text: "OK" });
 	expect(elapsed).toBe(1_000);
 });
+
+test("a streaming assistant with the user's shared key can settle with its own message key", async () => {
+	const { document, visible } = fixture("shared-turn-key");
+	const composer = element(document, '[role="textbox"]');
+	const conversation = element(document, "main");
+	let elapsed = 0;
+	const replying: string[] = [];
+	const timing = {
+		now: () => elapsed,
+		pause: async () => {
+			elapsed += 250;
+		},
+		timeoutMs: 1_500,
+	};
+	const page = {
+		observe: async () => snapshotChat(document, visible, "shared-turn"),
+		type: async (text: string) => {
+			composer.textContent = text;
+		},
+		dispatch: async () => {
+			composer.textContent = "";
+			element(conversation, "[data-turn-key]").removeAttribute("hidden");
+		},
+		screenshot: async () => "shared.png",
+	};
+	const sent = await sendChat(page, "Reply OK", timing);
+	if (sent.state !== "sent") throw Error("Expected confirmation");
+	const result = await waitChat(page, sent, {
+		...timing,
+		stableMs: 500,
+		onReplying: (key) => replying.push(key),
+		pause: async () => {
+			await timing.pause();
+			if (elapsed === 500) {
+				element(conversation, '[data-turn="assistant"]').setAttribute(
+					"data-response-body",
+					"settling-id",
+				);
+				element(conversation, "[data-talvt-turn-state]").setAttribute(
+					"data-talvt-turn-state",
+					"complete",
+				);
+			}
+			if (elapsed === 750) {
+				element(conversation, '[data-turn="assistant"]').setAttribute(
+					"data-response-body",
+					"assistant-id",
+				);
+			}
+		},
+	});
+	expect(result).toEqual({
+		state: "done",
+		userKey: "shared",
+		assistantKey: "assistant-id",
+		text: "OK",
+	});
+	expect(replying).toHaveLength(1);
+	expect(replying[0]).not.toBe("shared");
+	expect(elapsed).toBe(1_250);
+});

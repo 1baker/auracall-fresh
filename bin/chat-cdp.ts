@@ -71,6 +71,18 @@ program.command("read")
 		process.stdout.write(readChat(done.parse(await readJson(options.receipt))));
 	});
 
+program.command("inspect")
+	.description("Print visible turn roles, key attributes, and text-node counts")
+	.option("--tab <id>", "existing ChatGPT page target ID")
+	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
+	.action(async (options: { tab?: string; port?: string }) => {
+		const result = await withChatCdpPage(
+			{ port: parseChatCdpPort(options.port), target: "current", tabId: options.tab },
+			(page) => page.inspect(),
+		);
+		console.log(JSON.stringify(result));
+	});
+
 try {
 	await program.parseAsync();
 } catch {

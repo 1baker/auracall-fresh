@@ -389,3 +389,7 @@ the prompt. Run `wait` only after receiving `sent`. If the outcome is
 `uncertain`, inspect the specified local screenshot and the tab before taking
 another action. Failure receipts include a screenshot path when capture succeeds.
 The receipt and screenshot can contain conversation text. Keep them local.
+
+Use `chat-cdp inspect --tab <id>` to inspect the current conversation's visible
+turn roles, key attribute names and values, and text-node counts. This
+read-only command leaves the tab where it is and omits prompt and reply text.

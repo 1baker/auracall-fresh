@@ -1,3 +1,10 @@
+## 2026-12-08 — Allow a chat reply key to settle
+
+ChatGPT can expose the shared user/assistant container key before the
+assistant message has its own ID. Keep the reply tied to the same confirmed
+user turn and a single assistant candidate. A new assistant key starts a
+fresh stability interval.
+
 ## 2026-12-08 — Confirm chat sends from page evidence
 
 chat-cdp uses a visible composer and captures the user-turn baseline before typing.
