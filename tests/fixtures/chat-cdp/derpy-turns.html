@@ -1,0 +1,13 @@
+<main>
+  <span id="fixture-user-sender">You</span>
+  <span id="fixture-assistant-sender">Derpy</span>
+  <div data-message-id="old" aria-describedby="fixture-assistant-sender"><p>Old reply</p></div>
+  <div data-message-id="cursor" aria-describedby="fixture-user-sender"><p>Previous prompt</p></div>
+  <div data-message-id="first" aria-describedby="fixture-assistant-sender">
+    <div data-fitted-message-text="true"><p>First paragraph.</p><p>Second paragraph.</p></div>
+  </div>
+  <div data-message-id="hidden" aria-describedby="fixture-assistant-sender" hidden><p>Hidden reply</p></div>
+  <div data-message-id="intervening" aria-describedby="fixture-user-sender"><p>Another prompt</p></div>
+  <div data-message-id="second" aria-describedby="fixture-assistant-sender"><p>Second reply.</p></div>
+</main>
+<form><div role="textbox" contenteditable="true"></div><button aria-label="Send">Send</button></form>

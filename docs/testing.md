@@ -1,3 +1,8 @@
+- chat-cdp turns fixtures ([#1949 slice A](https://github.com/1baker/work-tracker/issues/1949#issuecomment-7538979904)):
+  Run the chat-cdp source fixture suites below. These cases cover a sender-labelled
+  Derpy batch, busy and changing text, an incomplete intervening turn, cursor
+  initialization, a missing cursor, and the CLI's read-only attach path under fake CDP.
+
 - chat-cdp source fixtures ([#1948](https://github.com/1baker/work-tracker/issues/1948)):
   `pnpm test tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
   Run with a fresh temporary HOME. HTML fixtures cover the ChatGPT and Derpy

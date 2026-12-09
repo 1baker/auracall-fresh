@@ -1,3 +1,10 @@
+## 2026-12-08 — Read stable turns after a visible cursor
+
+[#1949 slice A](https://github.com/1baker/work-tracker/issues/1949#issuecomment-7538979904)
+adds the attach-only read command and local fixtures for ordered batches,
+incomplete turns and virtualized history. The bridge and live acceptance
+are separate work.
+
 ## 2026-12-08 — Derpy virtualized list
 
 The [fourth fix list](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538614937)
