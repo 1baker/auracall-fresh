@@ -1,0 +1,27 @@
+<!doctype html>
+<main data-testid="primary-pane">
+  <div data-testid="pane-scroller">
+    <div data-testid="transcript-row" data-index="0">
+      <article role="article" data-transcript-row="true" data-perf-row="human" data-perf-row-streaming="false" data-of="10000000-0000-4000-8000-000000000001" data-message-position="0">
+        <div data-cds="UserMessage" data-turn-key="10000000-0000-4000-8000-000000000001"><div data-testid="user-message"><p>First question</p></div></div>
+      </article>
+    </div>
+    <div data-testid="transcript-row" data-index="1">
+      <article role="article" data-transcript-row="true" data-perf-row="assistant" data-perf-row-streaming="false" data-of="20000000-0000-4000-8000-000000000002" data-message-position="1">
+        <div data-cds="AssistantMessage" data-testid="assistant-message" data-turn-key="10000000-0000-4000-8000-000000000001-hub" data-is-streaming="false"><div data-cds="Prose"><p>First answer</p></div></div>
+      </article>
+    </div>
+    <div data-testid="transcript-row" data-index="2">
+      <article role="article" data-transcript-row="true" data-perf-row="human" data-perf-row-streaming="false" data-of="30000000-0000-4000-8000-000000000003" data-message-position="2">
+        <div data-cds="UserMessage" data-turn-key="30000000-0000-4000-8000-000000000003"><div data-testid="user-message"><p>Second question</p></div></div>
+      </article>
+    </div>
+    <div data-testid="transcript-row" data-index="3" data-last-message="true">
+      <article role="article" data-transcript-row="true" data-perf-row="assistant" data-perf-row-streaming="false" data-of="40000000-0000-4000-8000-000000000004" data-message-position="3">
+        <div data-cds="AssistantMessage" data-testid="assistant-message" data-turn-key="30000000-0000-4000-8000-000000000003-hub" data-is-streaming="false"><div data-cds="Prose"><p>Second answer</p></div></div>
+      </article>
+    </div>
+  </div>
+  <div contenteditable="true" class="tiptap ProseMirror" data-testid="chat-input" aria-label="Write your prompt to Claude"><p></p></div>
+  <button data-testid="chat-input-send" aria-label="Send message" disabled></button>
+</main>

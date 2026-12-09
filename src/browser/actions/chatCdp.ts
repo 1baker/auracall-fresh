@@ -16,6 +16,7 @@ type ChatDomSelectors = {
 		pairAttribute: string;
 		replySuffix: string;
 		streaming: string;
+		assistantMessage: string;
 		userText: string;
 		assistantText: string;
 	};
@@ -57,16 +58,17 @@ export const CHAT_CDP_PROVIDERS = {
 			...CHAT_CDP_SELECTORS,
 			composer: ['[contenteditable="true"].tiptap.ProseMirror[data-testid="chat-input"]'],
 			send: ['button[data-testid="chat-input-send"]'],
-			stop: '[data-cds="AssistantMessage"][data-is-streaming="true"]',
+			stop: 'article[data-transcript-row="true"][data-perf-row-streaming="true"]',
 			region: '[data-testid="pane-scroller"]',
-			user: 'article[data-transcript-row="true"][data-perf-row="human"][data-of] [data-cds="UserMessage"][data-turn-key]',
-			assistant: 'article[data-transcript-row="true"][data-perf-row="assistant"][data-of] [data-cds="AssistantMessage"][data-turn-key]',
+			user: 'article[data-transcript-row="true"][data-perf-row="human"][data-of]',
+			assistant: 'article[data-transcript-row="true"][data-perf-row="assistant"][data-of]',
 			turn: 'article[data-transcript-row="true"][data-of]',
 			transcript: {
 				idAttribute: "data-of",
 				pairAttribute: "data-turn-key",
 				replySuffix: "-hub",
 				streaming: "data-is-streaming",
+				assistantMessage: '[data-cds="AssistantMessage"], [data-testid="assistant-message"]',
 				userText: '[data-testid="user-message"]',
 				assistantText: '[data-cds="Prose"]',
 			},
@@ -78,7 +80,7 @@ export type ChatCdpProvider = keyof typeof CHAT_CDP_PROVIDERS;
 
 type Action = "click" | "enter";
 export type ChatVisibility = "visible" | "hidden";
-type Turn = { key: string; position: number; text: string; complete: boolean; replyTo?: string };
+type Turn = { key: string; position: number; text: string; complete: boolean; replyTo?: string | null };
 export type ChatSnapshot = {
 	document: string;
 	visibility: ChatVisibility;
@@ -218,6 +220,10 @@ export function chatDom(
 	const order = new Map(observed.map(({ node }, index) => [node, index]));
 	const busy =
 		Array.from(document.querySelectorAll(selectors.stop)).some(visible) ||
+		(transcript && observed.some(({ node, role }) =>
+			role === "assistant" &&
+			node.querySelector(transcript.assistantMessage)?.getAttribute(transcript.streaming) === "true"
+		)) ||
 		(dots &&
 			observed.some(
 				({ node }) =>
@@ -240,25 +246,27 @@ export function chatDom(
 		for (const { node, dots: senderLabelled } of matching) {
 			if (matching.some(({ node: candidate }) => candidate !== node && node.contains(candidate)))
 				continue;
-			const group = node.closest(selectors.turn);
 			if (transcript) {
-				const key = group?.getAttribute(transcript.idAttribute);
-				const pair = node.getAttribute(transcript.pairAttribute);
-				const content = node.querySelector(role === "user" ? transcript.userText : transcript.assistantText);
-				if (!key || !pair || !content || !visible(content) || unique.has(key) || userKeys.has(key)) continue;
-				const replyTo = role === "assistant" && pair.endsWith(transcript.replySuffix)
+				const key = node.getAttribute(transcript.idAttribute);
+				if (!key || unique.has(key) || userKeys.has(key)) continue;
+				const message = role === "assistant" ? node.querySelector(transcript.assistantMessage) : null;
+				const pair = message?.getAttribute(transcript.pairAttribute);
+				const replyTo = pair?.endsWith(transcript.replySuffix)
 					? pair.slice(0, -transcript.replySuffix.length)
-					: undefined;
-				if (role === "assistant" ? !replyTo : pair !== key) continue;
+					: null;
+				const content = role === "assistant"
+					? message?.querySelector(transcript.assistantText)
+					: node.querySelector(transcript.userText);
 				unique.set(key, {
 					key,
 					position: order.get(node) ?? -1,
-					text: text(content as HTMLElement),
-					complete: Boolean(replyTo) && idleSend && node.getAttribute(transcript.streaming) === "false",
-					...(replyTo && { replyTo }),
+					text: content ? text(content as HTMLElement) : "",
+					complete: idleSend && message?.getAttribute(transcript.streaming) === "false",
+					...(role === "assistant" && { replyTo }),
 				});
 				continue;
 			}
+			const group = node.closest(selectors.turn);
 			const groupKey =
 				group?.getAttribute("data-turn-key") ??
 				group?.getAttribute("data-message-id") ??

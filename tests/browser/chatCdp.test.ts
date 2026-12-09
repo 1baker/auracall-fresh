@@ -853,3 +853,44 @@ test("Claude waits for the paired assistant to finish streaming and the idle Sen
 		turns: [{ id: assistantKey, role: "assistant", text, complete: true }],
 	});
 });
+
+test("Claude reads a two-exchange transcript and completes its second reply using visible article rows", async () => {
+	const { document, visible } = fixture("claude-two-exchanges");
+	const firstUser = "10000000-0000-4000-8000-000000000001";
+	const secondUser = "30000000-0000-4000-8000-000000000003";
+	const firstAssistant = "20000000-0000-4000-8000-000000000002";
+	const secondAssistant = "40000000-0000-4000-8000-000000000004";
+	// Layout-transparent wrappers lack a box although the article and its text render.
+	const hasBox = (node: Element) =>
+		visible(node) && !node.matches('[data-cds="AssistantMessage"], [data-cds="Prose"]');
+	const page = {
+		observe: async () => snapshotChat(document, hasBox, "document", false, "claude"),
+		type: vi.fn(),
+		dispatch: vi.fn(),
+		screenshot: vi.fn().mockResolvedValue(null),
+	};
+	let elapsed = 0;
+	const timing = {
+		now: () => elapsed,
+		pause: async () => { elapsed += 100; },
+		stableMs: 100,
+		timeoutMs: 500,
+	};
+	const lastReply = { id: secondAssistant, role: "assistant", text: "Second answer", complete: true };
+	expect.soft(await readChatTurns(page, "latest", "assistant", timing)).toEqual({
+		cursor: secondAssistant, turns: [],
+	});
+	expect.soft(await readChatTurns(page, firstAssistant, "assistant", timing)).toEqual({
+		cursor: secondAssistant, turns: [lastReply],
+	});
+	expect.soft(await readChatTurns(page, firstUser, "assistant", timing)).toEqual({
+		cursor: secondAssistant,
+		turns: [{ id: firstAssistant, role: "assistant", text: "First answer", complete: true }, lastReply],
+	});
+	expect(await waitChat(page, {
+		state: "sent", document: "document", userKey: secondUser, userText: "Second question",
+		action: "click", baselineAssistantKeys: [firstAssistant],
+	}, timing)).toEqual({
+		state: "done", userKey: secondUser, assistantKey: secondAssistant, text: "Second answer",
+	});
+});
