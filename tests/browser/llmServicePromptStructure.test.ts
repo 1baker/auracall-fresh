@@ -22,7 +22,7 @@ describe("provider prompt architecture", () => {
 			expect(beforeSend).toContain("selectedComposerMention ?? options.ecosystemMention");
 			expect(beforeSend).toContain("if (ecosystemMention)");
 			expect(beforeSend).toMatch(
-				/await assertChatgptEcosystemMentionSelected\(\s*client as ChromeClient,\s*ecosystemMention,/,
+				/await assertChatgptEcosystemMentionSelected\(\s*client as ChromeClient,\s*ecosystemMention\s*,?\s*\)/,
 			);
 			expect(beforeSend.indexOf("await assertChatgptEcosystemMentionSelected(")).toBeLessThan(
 				beforeSend.indexOf('options.onProviderEffectState?.("unknown")'),
