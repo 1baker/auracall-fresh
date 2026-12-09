@@ -122,3 +122,52 @@ test("port configuration and GPT target input are constrained", () => {
 		vi.unstubAllEnvs();
 	}
 });
+
+test("inspect reads only known turn key attributes and text-node counts", async () => {
+	const { document } = parseHTML(`
+		<main role="region" aria-label="Conversation">
+			<section data-turn-key="shared" title="PRIVATE_TITLE">
+				<div data-user-message-bubble="true">PRIVATE_PROMPT</div>
+				<div data-response-body="reply"><p>PRIVATE_REPLY</p><p>PRIVATE_TAIL</p></div>
+			</section>
+		</main>`);
+	for (const node of document.querySelectorAll("*")) {
+		Object.defineProperty(node, "getBoundingClientRect", {
+			value: () => ({ width: 10, height: 10 }),
+		});
+	}
+	const close = vi.fn().mockResolvedValue(undefined);
+	const client = {
+		close,
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Runtime: {
+			evaluate: async ({ expression }: { expression: string }) => ({
+				result: {
+					value: runInNewContext(expression, {
+						document,
+						location: new URL(tab.url),
+						performance: { timeOrigin: 123 },
+						getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+					}),
+				},
+			}),
+		},
+	};
+	cdp.attach.mockResolvedValue(client);
+	const structure = await withChatCdpPage({ port: 9333, target: "current" }, (page) =>
+		page.inspect(),
+	);
+	expect(structure).toEqual([
+		{ role: "user", keys: [{ name: "data-turn-key", value: "shared" }], textNodeCount: 1 },
+		{
+			role: "assistant",
+			keys: [
+				{ name: "data-response-body", value: "reply" },
+				{ name: "data-turn-key", value: "shared" },
+			],
+			textNodeCount: 2,
+		},
+	]);
+	expect(JSON.stringify(structure)).not.toContain("PRIVATE_");
+	expect(close).toHaveBeenCalledOnce();
+});

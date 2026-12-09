@@ -4,7 +4,14 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import CDP from "../cdp.js";
 import { withCdpCommandTimeout } from "../../../packages/browser-service/src/guardedCdp.js";
-import { CHAT_CDP_SELECTORS, chatDom, type ChatPage, type ChatSnapshot } from "./chatCdp.js";
+import {
+	CHAT_CDP_SELECTORS,
+	chatDom,
+	inspectChatTurns,
+	type ChatPage,
+	type ChatSnapshot,
+	type ChatTurnStructure,
+} from "./chatCdp.js";
 import { buildClickDispatcher, dispatchComposerEnter } from "./domEvents.js";
 
 const CHATGPT = "https://chatgpt.com";
@@ -41,7 +48,7 @@ function isChatPage(url: string): boolean {
 	}
 }
 
-function pageExpression(body: string): string {
+function pageExpression(body: string, scanner = chatDom.toString()): string {
 	return `(() => {
 		if (location.origin !== ${JSON.stringify(CHATGPT)}) throw Error("ChatGPT target changed");
 		const identity = String(performance.timeOrigin);
@@ -52,7 +59,7 @@ function pageExpression(body: string): string {
 			return rect.width > 0 && rect.height > 0 && style.visibility === "visible" &&
 				style.display !== "none" && !node.closest("[hidden], [inert], [aria-hidden=true]");
 		};
-		const dom = (${chatDom.toString()})(document, visible, ${JSON.stringify(CHAT_CDP_SELECTORS)});
+		const dom = (${scanner})(document, visible, ${JSON.stringify(CHAT_CDP_SELECTORS)});
 		${body}
 	})()`;
 }
@@ -60,7 +67,7 @@ function pageExpression(body: string): string {
 /** Attach to a single existing page. Releasing the client only disconnects its socket. */
 export async function withChatCdpPage<T>(
 	options: { port: number; target: ChatTarget; tabId?: string },
-	use: (page: ChatPage, tabId: string) => Promise<T>,
+	use: (page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> }, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const endpoint = { host: HOST, port: parseChatCdpPort(String(options.port)) };
 	const targets = (await CDP.List(endpoint)).filter(
@@ -85,10 +92,10 @@ export async function withChatCdpPage<T>(
 			{ timeoutMs: 10_000, timeoutMessage: "Chat page command timed out." },
 			effect,
 		);
-	const evaluate = async <R>(body: string): Promise<R> => {
+	const evaluate = async <R>(body: string, scanner?: string): Promise<R> => {
 		const result = await command(() =>
 			client.Runtime.evaluate({
-				expression: pageExpression(body),
+				expression: pageExpression(body, scanner),
 				returnByValue: true,
 			}),
 		);
@@ -96,7 +103,8 @@ export async function withChatCdpPage<T>(
 			throw new Error("Chat page evaluation failed.");
 		return result.result.value as R;
 	};
-	const page: ChatPage = {
+	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {
+		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: () => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };"),
 		type: async (prompt, identity) => {
 			await evaluate(`
@@ -135,7 +143,7 @@ export async function withChatCdpPage<T>(
 			}
 		},
 		screenshot: async () => {
-			await evaluate("return true;");
+			await evaluate("return true;", "() => null");
 			const { data } = await command(() => client.Page.captureScreenshot({ format: "png" }));
 			const path = join(await mkdtemp(join(tmpdir(), "chat-cdp-")), "page.png");
 			await writeFile(path, Buffer.from(data, "base64"), { mode: 0o600 });
@@ -143,7 +151,7 @@ export async function withChatCdpPage<T>(
 		},
 	};
 	try {
-		await evaluate("return true;");
+		await evaluate("return true;", "() => null");
 		if (options.target !== "current") {
 			const expected =
 				options.target === "new"
