@@ -405,3 +405,17 @@ Reply observation has a two-minute deadline and reports `uncertain` with
 `wait_timeout` if it expires. Invalid input and
 attach failures use closed reason codes such as `invalid_target`,
 `ambiguous_target`, and `connection_failed`.
+
+Use `chat-cdp turns --tab <id> --since <message-id> --role assistant` to read
+complete turns in DOM order from the exact existing tab on `127.0.0.1:9333`.
+The cursor can be a visible turn of either role. The command waits for idle
+UI and five seconds of unchanged eligible text. It stops the batch at the
+first incomplete turn of the selected role.
+
+The JSON response has a `turns` array and a `cursor`. Each returned turn has
+`id`, `role`, `text`, and `complete: true`. The cursor advances to the last
+returned ID and stays at the input ID when the array is empty. Use
+`--since latest` to start at the newest visible turn of either role with an
+empty batch. If the cursor cannot be established, the command exits nonzero
+with `{"state":"failed","reason":"cursor_unavailable"}`. Virtualized history
+can hide a cursor. Reinitializing with `latest` skips the missing history.

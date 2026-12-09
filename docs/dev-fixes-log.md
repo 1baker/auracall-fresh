@@ -1,3 +1,10 @@
+## 2026-12-08 — Bound chat turn reads by the visible cursor
+
+Virtualized history can remove the saved message from the DOM. Require the
+cursor to be visible before returning any turns. Advance it only as far as
+the last complete turn in the ordered batch. Initialization at the newest
+visible turn yields an empty batch.
+
 ## 2026-12-08 — Use Derpy turn order when history mounts and unmounts
 
 Virtualized history can add and remove DOM nodes during a send. Compare the

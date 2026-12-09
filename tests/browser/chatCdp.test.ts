@@ -1,7 +1,12 @@
 import { readFileSync } from "node:fs";
 import { parseHTML } from "linkedom";
 import { expect, test } from "vitest";
-import { snapshotChat, sendChat, waitChat } from "../../src/browser/actions/chatCdp.js";
+import {
+	snapshotChat,
+	sendChat,
+	waitChat,
+	readChatTurns,
+} from "../../src/browser/actions/chatCdp.js";
 
 function element(root: ParentNode, selector: string): Element {
 	const node = root.querySelector(selector);
@@ -503,4 +508,127 @@ test("Derpy tracks the newest exact user and permanent assistant IDs through vir
 	});
 	expect(result).toMatchObject({ state: "done", assistantKey, userKey, text: "OK" });
 	expect(elapsed).toBe(1_250);
+});
+
+test("turns returns both stable Derpy replies in DOM order after a visible user cursor", async () => {
+	const { document, visible } = fixture("derpy-turns");
+	let elapsed = 0;
+	const result = await readChatTurns(
+		{ observe: async () => snapshotChat(document, visible, "derpy", true) },
+		"cursor",
+		"assistant",
+		{
+			now: () => elapsed,
+			pause: async () => {
+				elapsed += 250;
+			},
+		},
+	);
+	expect(result).toEqual({
+		turns: [
+			{
+				id: "first",
+				role: "assistant",
+				text: "First paragraph.\nSecond paragraph.",
+				complete: true,
+			},
+			{ id: "second", role: "assistant", text: "Second reply.", complete: true },
+		],
+		cursor: "second",
+	});
+	expect(elapsed).toBe(5_000);
+});
+
+test("turns starts a full stability interval after the Derpy UI goes idle and text stops changing", async () => {
+	const { document, visible } = fixture("derpy-turns");
+	const reply = element(document, '[data-message-id="second"]');
+	const button = element(document, "button");
+	button.setAttribute("aria-label", "Stop generating");
+	reply.textContent = "Streaming";
+	let elapsed = 0;
+	const result = await readChatTurns(
+		{ observe: async () => snapshotChat(document, visible, "derpy", true) },
+		"first",
+		"assistant",
+		{
+			now: () => elapsed,
+			pause: async () => {
+				elapsed += 250;
+				if (elapsed === 6_000) button.setAttribute("aria-label", "Send");
+				if (elapsed === 8_000) reply.textContent = "Final reply";
+			},
+		},
+	);
+	expect(result).toEqual({
+		turns: [{ id: "second", role: "assistant", text: "Final reply", complete: true }],
+		cursor: "second",
+	});
+	expect(elapsed).toBe(13_000);
+});
+
+test("turns stops before an incomplete assistant turn, even if a later turn is complete", async () => {
+	const { document, visible } = fixture("current");
+	element(document, "main").innerHTML = `
+		<section data-turn-key="cursor"><div data-user-message-bubble="true">Old question</div></section>
+		<section data-talvt-turn-state="complete"><div data-response-body="first">First reply</div></section>
+		<section><div data-response-body="partial">Still typing</div></section>
+		<section data-talvt-turn-state="complete"><div data-response-body="later">Later reply</div></section>
+	`;
+	const page = { observe: async () => snapshotChat(document, visible, "chatgpt") };
+	let elapsed = 0;
+	const timing = {
+		now: () => elapsed,
+		pause: async () => {
+			elapsed += 250;
+		},
+	};
+	await expect(readChatTurns(page, "cursor", "assistant", timing)).resolves.toEqual({
+		turns: [{ id: "first", role: "assistant", text: "First reply", complete: true }],
+		cursor: "first",
+	});
+	await expect(readChatTurns(page, "first", "assistant", timing)).resolves.toEqual({
+		turns: [],
+		cursor: "first",
+	});
+});
+
+test.each(["hidden", "unmounted"])("turns fails closed if the cursor is %s", async (since) => {
+	const { document, visible } = fixture("derpy-turns");
+	await expect(
+		readChatTurns(
+			{ observe: async () => snapshotChat(document, visible, "derpy", true) },
+			since,
+			"assistant",
+		),
+	).resolves.toEqual({ state: "failed", reason: "cursor_unavailable" });
+});
+
+test("latest starts at the newest visible turn of either role without returning history", async () => {
+	const { document, visible } = fixture("derpy-turns");
+	element(document, '[data-message-id="second"]').setAttribute("hidden", "");
+	await expect(
+		readChatTurns(
+			{ observe: async () => snapshotChat(document, visible, "derpy", true) },
+			"latest",
+			"assistant",
+		),
+	).resolves.toEqual({ turns: [], cursor: "intervening" });
+});
+
+test("turns fails closed if the attached document changes during stability sampling", async () => {
+	const { document, visible } = fixture("derpy-turns");
+	let elapsed = 0;
+	await expect(
+		readChatTurns(
+			{ observe: async () => snapshotChat(document, visible, String(elapsed), true) },
+			"cursor",
+			"assistant",
+			{
+				now: () => elapsed,
+				pause: async () => {
+					elapsed += 250;
+				},
+			},
+		),
+	).resolves.toEqual({ state: "failed", reason: "target_changed" });
 });

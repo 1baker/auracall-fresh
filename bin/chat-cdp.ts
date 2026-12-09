@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { readFile } from "node:fs/promises";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { z } from "zod";
-import { readChat, sendChat, waitChat } from "../src/browser/actions/chatCdp.js";
+import { readChat, readChatTurns, sendChat, waitChat } from "../src/browser/actions/chatCdp.js";
 import { ChatCdpCommandError, parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
 const sent = z.object({
@@ -72,6 +72,30 @@ program.command("wait")
 			}));
 		console.log(JSON.stringify(result));
 		if (result.state !== "done") process.exitCode = 1;
+	});
+
+program.command("turns")
+	.description("Read stable turns after a visible message ID in an existing tab")
+	.requiredOption("--tab <id>", "existing ChatGPT page target ID")
+	.requiredOption("--since <message-id>", "visible message ID, or latest to initialize")
+	.addOption(
+		new Option("--role <role>", "role of turns to return")
+			.choices(["assistant", "user"])
+			.makeOptionMandatory(),
+	)
+	.action(async (options: { tab: string; since: string; role: "assistant" | "user" }) => {
+		if (!options.tab.trim()) {
+			throw new ChatCdpCommandError(
+				"invalid_target",
+				"Expected an existing ChatGPT page target ID.",
+			);
+		}
+		const result = await withChatCdpPage(
+			{ port: 9333, target: "current", tabId: options.tab },
+			(page) => readChatTurns(page, options.since, options.role, timing),
+		);
+		console.log(JSON.stringify(result));
+		if ("state" in result) process.exitCode = 1;
 	});
 
 program.command("read")

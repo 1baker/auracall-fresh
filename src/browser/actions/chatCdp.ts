@@ -69,6 +69,7 @@ type Failure = { state: "failed"; reason: FailureReason; screenshotPath: string 
 type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null };
 type WaitTimeout = { state: "uncertain"; reason: "wait_timeout"; screenshotPath: null };
 const WAIT_TIMEOUT_MS = 120_000;
+const TURN_STABLE_MS = 5_000;
 
 export type SentChat = {
 	state: "sent";
@@ -320,6 +321,14 @@ export async function sendChat(
 	return { state: "uncertain", reason: "send_unconfirmed", screenshotPath: await evidence(page) };
 }
 
+function isReplyText(text: string): boolean {
+	return Boolean(text.trim()) && !isAnswerNowPlaceholderText(text);
+}
+
+function canSettleReply(snapshot: ChatSnapshot, reply: Turn): boolean {
+	return !snapshot.busy && (snapshot.dots || reply.complete);
+}
+
 export async function waitChat(
 	page: ChatPage,
 	sent: SentChat,
@@ -364,14 +373,14 @@ export async function waitChat(
 					: current.assistants.filter(followsUser);
 				if (candidates.length > 1) return failure(page, "turn_changed");
 				const reply = candidates[0];
-				if (reply?.text.trim() && !isAnswerNowPlaceholderText(reply.text)) {
+				if (reply && isReplyText(reply.text)) {
 					if (!replying) options.onReplying?.(reply.key);
 					replying = true;
-					if (current.busy || (!current.dots && !reply.complete)) {
+					if (!canSettleReply(current, reply)) {
 						stable = undefined;
 					} else if (!stable || stable.key !== reply.key || stable.text !== reply.text) {
 						stable = { key: reply.key, text: reply.text, since: now };
-					} else if (now - stable.since >= (options.stableMs ?? 5_000)) {
+					} else if (now - stable.since >= (options.stableMs ?? TURN_STABLE_MS)) {
 						return {
 							state: "done",
 							userKey: sent.userKey,
@@ -386,6 +395,93 @@ export async function waitChat(
 			}
 		} catch {
 			if (!expired()) return failure(page, "page_unavailable");
+		}
+		return timeout;
+	};
+	try {
+		return await Promise.race([poll(), hardLimit]);
+	} finally {
+		stopped = true;
+		clearTimeout(timer);
+	}
+}
+
+type CompleteTurn = { id: string; role: TurnRole; text: string; complete: true };
+type ReadTurnsResult =
+	| { turns: CompleteTurn[]; cursor: string }
+	| { state: "failed"; reason: "cursor_unavailable" | "target_changed" | "wait_timeout" };
+
+/** Read a batch from one document without advancing past a partially rendered turn. */
+export async function readChatTurns(
+	page: Pick<ChatPage, "observe">,
+	since: string,
+	role: TurnRole,
+	options: Timing = defaultTiming,
+): Promise<ReadTurnsResult> {
+	const timeoutMs = options.timeoutMs ?? WAIT_TIMEOUT_MS;
+	const deadline = options.now() + timeoutMs;
+	const timeout = { state: "failed", reason: "wait_timeout" } as const;
+	let stopped = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const hardLimit = new Promise<ReadTurnsResult>((resolve) => {
+		timer = setTimeout(() => {
+			stopped = true;
+			resolve(timeout);
+		}, timeoutMs);
+	});
+	const expired = () => stopped || options.now() >= deadline;
+	const poll = async (): Promise<ReadTurnsResult> => {
+		let document: string | undefined;
+		let stable: { turns: CompleteTurn[]; since: number } | undefined;
+		while (!expired()) {
+			const current = await page.observe();
+			if (expired()) break;
+			if (document !== undefined && current.document !== document)
+				return { state: "failed", reason: "target_changed" };
+			document = current.document;
+
+			const visible = [...current.users, ...current.assistants];
+			const cursor =
+				since === "latest"
+					? visible.reduce<Turn | undefined>(
+							(latest, turn) => (!latest || turn.position > latest.position ? turn : latest),
+							undefined,
+						)
+					: visible.find(({ key }) => key === since);
+			if (!cursor) return { state: "failed", reason: "cursor_unavailable" };
+			if (since === "latest") return { turns: [], cursor: cursor.key };
+
+			if (current.busy) {
+				stable = undefined;
+			} else {
+				const turns: CompleteTurn[] = [];
+				const selected = role === "assistant" ? current.assistants : current.users;
+				for (const turn of selected) {
+					if (turn.position <= cursor.position) continue;
+					const eligible =
+						role === "assistant"
+							? isReplyText(turn.text) && canSettleReply(current, turn)
+							: Boolean(turn.text.trim());
+					if (!eligible) break;
+					turns.push({ id: turn.key, role, text: turn.text, complete: true });
+				}
+				const last = turns.at(-1);
+				if (!last) return { turns, cursor: cursor.key };
+
+				const now = options.now();
+				if (
+					!stable ||
+					stable.turns.length !== turns.length ||
+					!stable.turns.every(
+						({ id, text }, index) => id === turns[index].id && text === turns[index].text,
+					)
+				) {
+					stable = { turns, since: now };
+				} else if (now - stable.since >= (options.stableMs ?? TURN_STABLE_MS)) {
+					return { turns, cursor: last.id };
+				}
+			}
+			await options.pause();
 		}
 		return timeout;
 	};

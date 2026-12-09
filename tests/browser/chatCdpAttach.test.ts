@@ -284,3 +284,97 @@ test("accepts a dashed UUID paired with a 32-hex Derpy ID", () => {
 	expect(parseChatTarget(url)).toEqual(new URL(url));
 	expect(() => parseChatTarget(url.replace("/dots/", "/g/"))).toThrow();
 });
+
+test.each([
+	{ since: "latest", expected: { turns: [], cursor: "second" }, status: undefined },
+	{
+		since: "hidden",
+		expected: { state: "failed", reason: "cursor_unavailable" },
+		status: 1,
+	},
+])("turns CLI attaches only to the explicit tab for --since $since", async ({
+	since,
+	expected,
+	status,
+}) => {
+	const url =
+		"https://chatgpt.com/dots/0123456789abcdef0123456789abcdef~fedcba9876543210fedcba9876543210";
+	const { document } = parseHTML(
+		readFileSync(new URL("../fixtures/chat-cdp/derpy-turns.html", import.meta.url), "utf8"),
+	);
+	for (const node of document.querySelectorAll("*")) {
+		Object.defineProperty(node, "getBoundingClientRect", {
+			value: () => ({ width: 10, height: 10 }),
+		});
+	}
+	cdp.list.mockResolvedValue([
+		tab,
+		{
+			...tab,
+			id: "selected",
+			url,
+			webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/page/selected",
+		},
+	]);
+	const close = vi.fn().mockResolvedValue(undefined);
+	const evaluate = vi.fn(async ({ expression }: { expression: string }) => ({
+		result: {
+			value: runInNewContext(expression, {
+				document,
+				location: new URL(url),
+				performance: { timeOrigin: 123 },
+				getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+			}),
+		},
+	}));
+	const navigate = vi.fn();
+	const captureScreenshot = vi.fn();
+	const insertText = vi.fn();
+	const dispatchKeyEvent = vi.fn();
+	cdp.attach.mockResolvedValue({
+		close,
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Runtime: { evaluate },
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Page: { navigate, captureScreenshot },
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Input: { insertText, dispatchKeyEvent },
+	});
+	const originalArgv = process.argv;
+	const originalExitCode = process.exitCode;
+	const output = vi.spyOn(console, "log").mockImplementation(() => {});
+	try {
+		vi.resetModules();
+		process.argv = [
+			"node",
+			"chat-cdp",
+			"turns",
+			"--tab",
+			"selected",
+			"--since",
+			since,
+			"--role",
+			"assistant",
+		];
+		process.exitCode = undefined;
+		await import("../../bin/chat-cdp.js");
+		expect(output).toHaveBeenCalledExactlyOnceWith(JSON.stringify(expected));
+		expect(process.exitCode).toBe(status);
+		expect(cdp.attach).toHaveBeenCalledExactlyOnceWith({
+			host: "127.0.0.1",
+			port: 9333,
+			local: true,
+			target: "ws://127.0.0.1:9333/devtools/page/selected",
+		});
+		expect(evaluate).toHaveBeenCalled();
+		expect(close).toHaveBeenCalledOnce();
+		expect(navigate).not.toHaveBeenCalled();
+		expect(captureScreenshot).not.toHaveBeenCalled();
+		expect(insertText).not.toHaveBeenCalled();
+		expect(dispatchKeyEvent).not.toHaveBeenCalled();
+	} finally {
+		process.argv = originalArgv;
+		process.exitCode = originalExitCode;
+		output.mockRestore();
+	}
+});
