@@ -194,6 +194,7 @@ test.each([
 
 test.each([
 	{ scenario: "verified High", level: "heavy", expected: "sent" },
+	{ scenario: "echo omits the prompt file terminal newline", level: "heavy", newline: true, expected: "sent" },
 	{ scenario: "selection changes before dispatch", level: "heavy", reset: true, expected: "effort_unconfirmed" },
 	{ scenario: "Max rejected before opening the menu", level: "max", expected: "effort_unavailable" },
 ] as const)("Claude effort: $scenario", async (fixture) => {
@@ -215,7 +216,7 @@ test.each([
 	};
 	const submit = vi.fn(() => {
 		composer.textContent = "";
-		transcript.innerHTML = `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-cds="UserMessage" data-turn-key="${claudeUserId}"><div data-testid="user-message"><p>Reply OK</p></div></div></article>`;
+		transcript.innerHTML = html("claude-effort-echo");
 	});
 	send.click = submit;
 	const mouse = vi.fn(async ({ type, x }: { type: string; x: number }) => {
@@ -250,7 +251,11 @@ test.each([
 		Input: {
 			dispatchMouseEvent: mouse,
 			insertText: async ({ text }: { text: string }) => {
-				composer.textContent = text;
+				composer.replaceChildren(...text.split("\n").map(line => {
+					const paragraph = document.createElement("p");
+					paragraph.textContent = line;
+					return paragraph;
+				}));
 				send.removeAttribute("disabled");
 				if ("reset" in fixture) setLabel("Medium");
 			},
@@ -258,11 +263,11 @@ test.each([
 		},
 	});
 	const result = await withChatCdpPage({ port: 9333, target: new URL(claudeUrl) }, page =>
-		sendChat(page, "Reply OK", { now: () => performance.now(), timeoutMs: 150,
+		sendChat(page, "newline" in fixture ? "Reply OK\n" : "Reply OK", { now: () => performance.now(), timeoutMs: 150,
 			pause: async () => {}, effort: fixture.level, effortRestore: false }));
 	if (fixture.expected === "sent") {
-		expect(result.state).toBe("sent");
 		expect(submit).toHaveBeenCalledOnce();
+		expect(result).toMatchObject({ state: "sent" });
 		expect(button.textContent).toBe("Opus 5.5 High");
 	} else {
 		expect(result).toMatchObject({ state: "failed", reason: fixture.expected });
