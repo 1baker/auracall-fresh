@@ -1,0 +1,314 @@
+import { readFileSync } from "node:fs";
+import { parseHTML } from "linkedom";
+import { expect, test } from "vitest";
+import { snapshotChat, sendChat, waitChat } from "../../src/browser/actions/chatCdp.js";
+
+function element(root: ParentNode, selector: string): Element {
+	const node = root.querySelector(selector);
+	if (!node) throw Error(`Fixture element is missing: ${selector}`);
+	return node;
+}
+
+function fixture(name: string) {
+	const { document } = parseHTML(
+		readFileSync(new URL(`../fixtures/chat-cdp/${name}.html`, import.meta.url), "utf8"),
+	);
+	const visible = (node: Element) => !node.closest("[hidden]");
+	return { document, visible };
+}
+
+test("Enter is issued once and sent requires both a fresh equal turn and an empty composer", async () => {
+	const { document, visible } = fixture("current");
+	const composer = element(document, '[role="textbox"]');
+	const conversation = element(document, "main");
+	let elapsed = 0;
+	const dispatches: string[] = [];
+	const chats = await sendChat(
+		{
+			observe: async () => snapshotChat(document, visible, "document"),
+			type: async (text) => {
+				composer.textContent = text;
+			},
+			dispatch: async (action) => {
+				dispatches.push(action);
+			},
+			screenshot: async () => "unused.png",
+		},
+		"Reply OK",
+		{
+			now: () => elapsed,
+			pause: async () => {
+				elapsed += 250;
+				if (elapsed === 250) {
+					conversation.innerHTML =
+						'<section data-turn-key="new"><div data-user-message-bubble="true">Reply OK</div></section>';
+				}
+				if (elapsed === 500) composer.textContent = "";
+			},
+		},
+	);
+	expect(dispatches).toEqual(["enter"]);
+	expect(elapsed).toBe(500);
+	expect(chats).toMatchObject({ state: "sent", userKey: "new", action: "enter" });
+});
+
+test("Derpy enables Send after typing and completes a new reply only after an idle stable interval", async () => {
+	const { document, visible } = fixture("derpy");
+	const composer = element(document, '[role="textbox"]');
+	const button = element(document, "button");
+	const conversation = element(document, '[role="region"]');
+	const actions: string[] = [];
+	const replying: string[] = [];
+	let elapsed = 0;
+	const page = {
+		observe: async () => snapshotChat(document, visible, "derpy"),
+		type: async (prompt: string) => {
+			composer.textContent = prompt;
+			button.removeAttribute("disabled");
+		},
+		dispatch: async (action: "click" | "enter") => {
+			actions.push(action);
+			composer.textContent = "";
+			conversation.insertAdjacentHTML(
+				"beforeend",
+				'<article data-turn="user" data-message-id="u1">Hello</article>',
+			);
+		},
+		screenshot: async () => "derpy.png",
+	};
+	const timing = {
+		now: () => elapsed,
+		pause: async () => {
+			elapsed += 250;
+		},
+		timeoutMs: 1_000,
+	};
+	const result = await sendChat(page, "Hello", timing);
+	expect(result).toMatchObject({ state: "sent", userKey: "u1" });
+	expect(actions).toEqual(["click"]);
+	if (result.state !== "sent") throw Error("Expected confirmation");
+	button.setAttribute("aria-label", "Stop generating");
+	conversation.insertAdjacentHTML(
+		"beforeend",
+		'<article data-turn="assistant" data-message-id="a1"><div class="markdown">First</div></article>',
+	);
+	const reply = await waitChat(page, result, {
+		...timing,
+		timeoutMs: 2_000,
+		stableMs: 500,
+		onReplying: (key) => replying.push(key),
+		pause: async () => {
+			await timing.pause();
+			if (elapsed === 500) {
+				const assistant = element(conversation, '[data-message-id="a1"]');
+				element(assistant, ".markdown").textContent = "I got your message.";
+				assistant.setAttribute("data-message-status", "finished_successfully");
+				button.setAttribute("aria-label", "Send");
+			}
+		},
+	});
+	expect(reply).toEqual({
+		state: "done",
+		userKey: "u1",
+		assistantKey: "a1",
+		text: "I got your message.",
+	});
+	expect(replying).toEqual(["a1"]);
+	expect(elapsed).toBe(1_000);
+});
+
+test("hidden duplicate composer does not displace the visible editor", async () => {
+	const { document, visible } = fixture("hidden-duplicate");
+	let elapsed = 0;
+	let attempts = 0;
+	const [hidden, visibleEditor] = document.querySelectorAll('[role="textbox"]');
+	const result = await sendChat(
+		{
+			observe: async () => snapshotChat(document, visible, "duplicate"),
+			type: async (text) => {
+				visibleEditor.textContent = text;
+			},
+			dispatch: async () => {
+				attempts++;
+				visibleEditor.textContent = "";
+			},
+			screenshot: async () => "duplicate.png",
+		},
+		"Same prompt",
+		{
+			now: () => elapsed,
+			pause: async () => {
+				elapsed += 250;
+			},
+			timeoutMs: 500,
+		},
+	);
+	expect(result).toEqual({
+		state: "uncertain",
+		reason: "send_unconfirmed",
+		screenshotPath: "duplicate.png",
+	});
+	expect(hidden.textContent).toBe("Hidden draft");
+	expect(attempts).toBe(1);
+});
+
+test("stale hidden selectors never cause a write to an unrelated editor", async () => {
+	const { document, visible } = fixture("stale");
+	const unexpected = async () => {
+		throw Error("Unexpected write");
+	};
+	const result = await sendChat(
+		{
+			observe: async () => snapshotChat(document, visible, "stale"),
+			type: unexpected,
+			dispatch: unexpected,
+			screenshot: async () => "stale.png",
+		},
+		"Hello",
+	);
+	expect(result).toEqual({
+		state: "failed",
+		reason: "composer_unavailable",
+		screenshotPath: "stale.png",
+	});
+});
+
+test("a dispatch error stays uncertain and never invokes the other action", async () => {
+	const { document, visible } = fixture("derpy");
+	const button = element(document, "button");
+	button.removeAttribute("disabled");
+	const attempts: string[] = [];
+	let elapsed = 0;
+	const result = await sendChat(
+		{
+			observe: async () => snapshotChat(document, visible, "dispatch"),
+			type: async (text) => {
+				element(document, '[role="textbox"]').textContent = text;
+			},
+			dispatch: async (action) => {
+				attempts.push(action);
+				throw Error("Lost acknowledgement");
+			},
+			screenshot: async () => "dispatch.png",
+		},
+		"Hello",
+		{
+			now: () => elapsed,
+			pause: async () => {
+				elapsed += 250;
+			},
+			timeoutMs: 250,
+		},
+	);
+	expect(attempts).toEqual(["click"]);
+	expect(result).toMatchObject({ state: "uncertain", screenshotPath: "dispatch.png" });
+});
+
+test("a matching echo proves the send even when dispatch acknowledgement is lost", async () => {
+	const { document, visible } = fixture("current");
+	const composer = element(document, '[role="textbox"]');
+	const conversation = element(document, "main");
+	let attempts = 0;
+	let elapsed = 0;
+	const result = await sendChat(
+		{
+			observe: async () => snapshotChat(document, visible, "ack"),
+			type: async (text) => {
+				composer.textContent = text;
+			},
+			dispatch: async () => {
+				attempts++;
+				composer.textContent = "";
+				conversation.innerHTML =
+					'<section data-turn-key="u"><div data-user-message-bubble="true">Hello</div></section>';
+				throw Error("Lost acknowledgement");
+			},
+			screenshot: async () => "ack.png",
+		},
+		"Hello",
+		{
+			now: () => elapsed,
+			pause: async () => {
+				elapsed += 250;
+			},
+			timeoutMs: 250,
+		},
+	);
+	expect(result).toMatchObject({ state: "sent", userKey: "u" });
+	expect(attempts).toBe(1);
+});
+
+test("an old equal prompt cannot qualify as a new send after the composer clears", async () => {
+	const { document, visible } = fixture("current");
+	const composer = element(document, '[role="textbox"]');
+	element(document, "main").innerHTML =
+		'<section data-turn-key="old"><div data-user-message-bubble="true">Repeated</div></section>';
+	let elapsed = 0;
+	const result = await sendChat(
+		{
+			observe: async () => snapshotChat(document, visible, "old"),
+			type: async (text) => {
+				composer.textContent = text;
+			},
+			dispatch: async () => {
+				composer.textContent = "";
+			},
+			screenshot: async () => "old.png",
+		},
+		"Repeated",
+		{
+			now: () => elapsed,
+			pause: async () => {
+				elapsed += 250;
+			},
+			timeoutMs: 500,
+		},
+	);
+	expect(result).toEqual({
+		state: "uncertain",
+		reason: "send_unconfirmed",
+		screenshotPath: "old.png",
+	});
+});
+
+test("current turn state and response body prove done without legacy role or Stop test IDs", async () => {
+	const { document, visible } = fixture("current");
+	const composer = element(document, '[role="textbox"]');
+	const conversation = element(document, "main");
+	let elapsed = 0;
+	const timing = {
+		now: () => elapsed,
+		pause: async () => {
+			elapsed += 250;
+		},
+		timeoutMs: 1_500,
+	};
+	const page = {
+		observe: async () => snapshotChat(document, visible, "current"),
+		type: async (text: string) => {
+			composer.textContent = text;
+		},
+		dispatch: async () => {
+			composer.textContent = "";
+			conversation.innerHTML =
+				'<section data-turn-key="u"><div data-user-message-bubble="true">Reply OK</div><div data-talvt-turn-state="running"><div data-response-body="a">OK</div></div></section>';
+		},
+		screenshot: async () => "current.png",
+	};
+	const sent = await sendChat(page, "Reply OK", timing);
+	if (sent.state !== "sent") throw Error("Expected confirmation");
+	const result = await waitChat(page, sent, {
+		...timing,
+		stableMs: 500,
+		pause: async () => {
+			await timing.pause();
+			if (elapsed === 500)
+				element(conversation, "[data-talvt-turn-state]").setAttribute(
+					"data-talvt-turn-state",
+					"complete",
+				);
+		},
+	});
+	expect(result).toEqual({ state: "done", userKey: "u", assistantKey: "a", text: "OK" });
+	expect(elapsed).toBe(1_000);
+});

@@ -1,3 +1,10 @@
+- chat-cdp source fixtures ([#1948](https://github.com/1baker/work-tracker/issues/1948)):
+  `pnpm test tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
+  Run with a fresh temporary HOME. HTML fixtures cover the ChatGPT and Derpy
+  shapes, hidden duplicates, stale selectors, and lost acknowledgements. The
+  attach test evaluates the actual page expression with an in-memory fake CDP
+  client.
+
 - Backend transport handoff, native cancellation and inventory observation (provider-free, issue325):
   `pnpm vitest run tests/browser/backendRequestAdmission.test.ts tests/browser/chatgptDeveloperAppInventory.test.ts tests/browser/nativeDesktopCdp.test.ts tests/browser/desktopControlGate.test.ts`.
   Reused governor probes the owning Runtime after predecessor closure. Seven

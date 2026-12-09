@@ -364,3 +364,28 @@ This mode is ideal when you have a macOS VM (or spare Mac mini) logged into Chat
 ### Developer-app inventory and current settings
 
 `auracall --profile <runtime-profile> apps list --json` reports installed apps independently of the Developer-mode settings control. When that control is unavailable, JSON reports `developerMode: null` and text reports `Developer mode: unknown`. This does not mean disabled or enabled. Existing-app operations retain exact account/inventory guards; creating or replacing an app still requires an affirmative enabled observation. Real navigation, attachment and incomplete inventory failures remain visible.
+
+## chat-cdp
+
+The `chat-cdp` CLI attaches to a selected, existing ChatGPT tab in chromiumQ over
+loopback CDP. `CHAT_CDP_PORT` configures the port and defaults to `9333`.
+With multiple ChatGPT tabs, supply the exact target ID using `--tab`. The
+`current` target leaves the tab at its current URL. `new` opens the ChatGPT
+start page in that tab. A ChatGPT GPT URL under `/g/` or `/dots/` opens that
+GPT in the selected tab.
+
+```bash
+chat-cdp send --target current --prompt-file prompt.txt > sent.json
+chat-cdp wait --receipt sent.json > done.json
+chat-cdp read --receipt done.json
+```
+
+In plain English: send once and save its evidence, wait for a stable reply on
+the same tab, then print the reply from the completed receipt. Progress events
+go to stderr and the final JSON receipt goes to stdout.
+
+A `sent` receipt requires both an empty composer and a new user turn matching
+the prompt. Run `wait` only after receiving `sent`. If the outcome is
+`uncertain`, inspect the specified local screenshot and the tab before taking
+another action. Failure receipts include a screenshot path when capture succeeds.
+The receipt and screenshot can contain conversation text. Keep them local.

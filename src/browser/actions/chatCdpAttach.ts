@@ -1,0 +1,177 @@
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import CDP from "../cdp.js";
+import { withCdpCommandTimeout } from "../../../packages/browser-service/src/guardedCdp.js";
+import { CHAT_CDP_SELECTORS, chatDom, type ChatPage, type ChatSnapshot } from "./chatCdp.js";
+import { buildClickDispatcher, dispatchComposerEnter } from "./domEvents.js";
+
+const CHATGPT = "https://chatgpt.com";
+const HOST = "127.0.0.1";
+
+export type ChatTarget = "current" | "new" | URL;
+
+export function parseChatTarget(value: string): ChatTarget {
+	if (value === "current" || value === "new") return value;
+	const url = new URL(value);
+	if (
+		url.origin !== CHATGPT ||
+		url.username ||
+		url.password ||
+		!/^\/(?:g|dots)\/[A-Za-z0-9_-]+\/?$/.test(url.pathname)
+	) {
+		throw new Error("Expected a ChatGPT GPT URL.");
+	}
+	return new URL(url.pathname, CHATGPT);
+}
+
+export function parseChatCdpPort(value = process.env.CHAT_CDP_PORT ?? "9333"): number {
+	if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65_535) {
+		throw new Error("Expected a loopback CDP port from 1 to 65535.");
+	}
+	return Number(value);
+}
+
+function isChatPage(url: string): boolean {
+	try {
+		return new URL(url).origin === CHATGPT;
+	} catch {
+		return false;
+	}
+}
+
+function pageExpression(body: string): string {
+	return `(() => {
+		if (location.origin !== ${JSON.stringify(CHATGPT)}) throw Error("ChatGPT target changed");
+		const identity = String(performance.timeOrigin);
+		const __name = (value) => value;
+		const visible = (node) => {
+			const rect = node.getBoundingClientRect();
+			const style = getComputedStyle(node);
+			return rect.width > 0 && rect.height > 0 && style.visibility === "visible" &&
+				style.display !== "none" && !node.closest("[hidden], [inert], [aria-hidden=true]");
+		};
+		const dom = (${chatDom.toString()})(document, visible, ${JSON.stringify(CHAT_CDP_SELECTORS)});
+		${body}
+	})()`;
+}
+
+/** Attach to a single existing page. Releasing the client only disconnects its socket. */
+export async function withChatCdpPage<T>(
+	options: { port: number; target: ChatTarget; tabId?: string },
+	use: (page: ChatPage, tabId: string) => Promise<T>,
+): Promise<T> {
+	const endpoint = { host: HOST, port: parseChatCdpPort(String(options.port)) };
+	const targets = (await CDP.List(endpoint)).filter(
+		(tab) =>
+			tab.type === "page" && isChatPage(tab.url) && (!options.tabId || tab.id === options.tabId),
+	);
+	if (targets.length !== 1)
+		throw new Error("Expected exactly one ChatGPT page. Choose its ID with --tab.");
+	const tab = targets[0];
+	// Build the socket URL from the validated loopback endpoint. Never follow an advertised remote host.
+	const socket = new URL(tab.webSocketDebuggerUrl);
+	if (!/^[A-Za-z0-9_-]+$/.test(tab.id) || socket.pathname !== `/devtools/page/${tab.id}`)
+		throw new Error("Unexpected CDP page socket.");
+	const client = await CDP({
+		...endpoint,
+		local: true,
+		target: `ws://${HOST}:${endpoint.port}${socket.pathname}`,
+	});
+	const command = <R>(effect: () => Promise<R>) =>
+		withCdpCommandTimeout(
+			client,
+			{ timeoutMs: 10_000, timeoutMessage: "Chat page command timed out." },
+			effect,
+		);
+	const evaluate = async <R>(body: string): Promise<R> => {
+		const result = await command(() =>
+			client.Runtime.evaluate({
+				expression: pageExpression(body),
+				returnByValue: true,
+			}),
+		);
+		if (result.exceptionDetails || result.result.value === undefined)
+			throw new Error("Chat page evaluation failed.");
+		return result.result.value as R;
+	};
+	const page: ChatPage = {
+		observe: () => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };"),
+		type: async (prompt, identity) => {
+			await evaluate(`
+				if (identity !== ${JSON.stringify(identity)} || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
+					throw Error("Composer changed");
+				}
+				dom.composer.focus();
+				if (document.activeElement !== dom.composer) throw Error("Composer is not focused");
+				return true;
+			`);
+			await command(() => client.Input.insertText({ text: prompt }));
+		},
+		dispatch: async (action, prompt, baseline) => {
+			await evaluate(`
+				if (identity !== ${JSON.stringify(baseline.document)} || dom.action !== ${JSON.stringify(action)} ||
+					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
+					JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}) {
+					throw Error("Send evidence changed");
+				}
+				${
+					action === "click"
+						? `
+					${buildClickDispatcher()}
+					return dispatchClickSequence(dom.send);
+				`
+						: `
+					if (document.activeElement !== dom.composer) throw Error("Composer is not focused");
+					return true;
+				`
+				}
+			`);
+			if (action === "enter") {
+				await dispatchComposerEnter({
+					dispatchKeyEvent: (event) => command(() => client.Input.dispatchKeyEvent(event)),
+				});
+			}
+		},
+		screenshot: async () => {
+			await evaluate("return true;");
+			const { data } = await command(() => client.Page.captureScreenshot({ format: "png" }));
+			const path = join(await mkdtemp(join(tmpdir(), "chat-cdp-")), "page.png");
+			await writeFile(path, Buffer.from(data, "base64"), { mode: 0o600 });
+			return path;
+		},
+	};
+	try {
+		await evaluate("return true;");
+		if (options.target !== "current") {
+			const expected =
+				options.target === "new"
+					? new URL("/", CHATGPT)
+					: (parseChatTarget(options.target.href) as URL);
+			const previous = await page.observe();
+			const result = await command(() => client.Page.navigate({ url: expected.href }));
+			if (result.errorText || !result.loaderId)
+				throw new Error("Could not navigate the selected chat tab.");
+			const deadline = performance.now() + 15_000;
+			let ready = false;
+			while (performance.now() < deadline) {
+				try {
+					ready = await evaluate<boolean>(`
+						return identity !== ${JSON.stringify(previous.document)} &&
+							location.pathname.replace(/\\/$/, "") === ${JSON.stringify(expected.pathname.replace(/\/$/, ""))} &&
+							dom.snapshot.composer !== null;
+					`);
+				} catch {
+					// The old document can disappear before the new one can be observed.
+				}
+				if (ready) break;
+				await delay(250);
+			}
+			if (!ready) throw new Error("The requested ChatGPT composer did not become available.");
+		}
+		return await use(page, tab.id);
+	} finally {
+		await client.close().catch(() => undefined);
+	}
+}

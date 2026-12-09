@@ -1,3 +1,11 @@
+## 2026-12-08 — chat-cdp source and fixtures
+
+[Work-tracker #1948](https://github.com/1baker/work-tracker/issues/1948) adds the
+chat-cdp CLI and library, with an attach-only chromiumQ adapter and fixture
+proof of visible composer selection, one dispatch, fresh user-turn confirmation
+and stable reply readback. The two post-merge browser checks are a separate
+acceptance step.
+
 ## 2026-12-08 — Local runtime review index
 
 Added the [local runtime review index](../reviews/local-runtime/README.md) with
