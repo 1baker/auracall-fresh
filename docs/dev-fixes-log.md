@@ -1,3 +1,11 @@
+## 2026-12-08 — Stop Superhuman Go waits at unknown controls
+
+The `chat-cdp` Go provider treats any visible, enabled control after the
+latest user turn as an approval request unless its label matches a known
+copy or feedback action. The mode setting is checked separately. Both
+terminal failures return through the normal wait receipt without clicks
+or screenshots.
+
 ## 2026-12-08 — Match Claude transcript messages by ID and turn key
 
 Claude's transcript uses a distinct article ID for each message. Read cursors

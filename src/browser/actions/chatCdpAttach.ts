@@ -19,6 +19,8 @@ import { dispatchComposerEnter } from "./domEvents.js";
 const CHATGPT = CHAT_CDP_PROVIDERS.chatgpt.origin;
 const CLAUDE = CHAT_CDP_PROVIDERS.claude.origin;
 const CLAUDE_PATH = /^(?:\/new|\/chat\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i;
+const SUPERHUMAN = CHAT_CDP_PROVIDERS.superhuman.origin;
+const SUPERHUMAN_TASK = /^\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
 const HOST = "127.0.0.1";
 
 export type ChatTarget = "current" | "new" | URL;
@@ -44,16 +46,17 @@ export class ChatCdpCommandError extends Error {
 
 export function parseChatTarget(value: string): ChatTarget {
 	if (value === "current" || value === "new") return value;
-	const url = URL.parse(value);
+	const url = SUPERHUMAN_TASK.test(value) ? new URL(value, SUPERHUMAN) : URL.parse(value);
 	if (url && !url.username && !url.password) {
 		const chatgptPath = /^\/(?:g|dots)\/[A-Za-z0-9_-]+\/?$/.test(url.pathname) ||
 			/^\/dots\/(?:[a-f0-9-]{36}|[a-f0-9]{32})~[a-f0-9]{32}\/?$/i.test(url.pathname);
 		if ((url.origin === CHATGPT && chatgptPath) ||
-			(url.origin === CLAUDE && CLAUDE_PATH.test(url.pathname))) {
+			(url.origin === CLAUDE && CLAUDE_PATH.test(url.pathname)) ||
+			(url.origin === SUPERHUMAN && (url.pathname === "/" || SUPERHUMAN_TASK.test(url.pathname)))) {
 			return new URL(url.pathname, url.origin);
 		}
 	}
-	throw new ChatCdpCommandError("invalid_target", "Expected a ChatGPT GPT URL or a Claude new/chat URL.");
+	throw new ChatCdpCommandError("invalid_target", "Expected a ChatGPT GPT, Claude new/chat, or Superhuman root/task target.");
 }
 
 export function parseChatCdpPort(value = process.env.CHAT_CDP_PORT ?? "9333"): number {
@@ -67,12 +70,14 @@ function providerOf(value: string): ChatCdpProvider | undefined {
 	const url = URL.parse(value);
 	if (url?.origin === CHATGPT) return "chatgpt";
 	if (url?.origin === CLAUDE && CLAUDE_PATH.test(url.pathname)) return "claude";
+	if (url?.origin === SUPERHUMAN && (url.pathname === "/" || SUPERHUMAN_TASK.test(url.pathname))) return "superhuman";
 }
 
 function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatDom.toString()): string {
 	const { origin, selectors } = CHAT_CDP_PROVIDERS[provider];
 	return `(() => {
 		if (location.origin !== ${JSON.stringify(origin)}) throw Error("Chat target changed");
+		${provider === "superhuman" ? `if (location.pathname !== "/" && !${SUPERHUMAN_TASK}.test(location.pathname)) throw Error("Chat target changed");` : ""}
 		const identity = String(performance.timeOrigin);
 		const __name = (value) => value;
 		const visible = (node) => {
@@ -153,6 +158,18 @@ export async function withChatCdpPage<T>(
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: () => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };"),
 		type: async (prompt, identity, onInsert) => {
+			if (provider === "superhuman") {
+				onInsert();
+				await evaluate(`
+					const editor = dom.composer;
+					if (identity !== ${JSON.stringify(identity)} || editor?.tagName !== "TEXTAREA" ||
+						dom.snapshot.composer !== "" || dom.snapshot.busy) throw Error("Composer changed");
+					Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(editor, ${JSON.stringify(prompt)});
+					editor.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText" }));
+					return true;
+				`);
+				return;
+			}
 			await evaluate(`
 				if (identity !== ${JSON.stringify(identity)} || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
 					throw Error("Composer changed");

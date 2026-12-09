@@ -1,0 +1,17 @@
+<button aria-label="Approval mode: Ask for approval"></button>
+<div data-testid="chat-scrollport" role="log">
+  <div data-testid="chat-messages">
+    <div data-testid="UserChatMessage"><p>First question</p><button aria-label="Copy prompt"></button></div>
+    <div data-testid="AssistantChatMessage" data-message-id="10000000-0000-4000-8000-000000000001" data-message-state="final">
+      <p>First answer</p><button aria-label="Copy"></button>
+    </div>
+    <div data-testid="UserChatMessage"><p>Second question</p><button aria-label="Copy prompt"></button></div>
+    <div data-testid="AssistantChatMessage" data-message-id="20000000-0000-4000-8000-000000000002" data-message-state="final">
+      <p>Second answer</p><button aria-label="Good response"></button><button aria-label="Bad response"></button>
+    </div>
+  </div>
+</div>
+<div data-testid="go-one-chat-input">
+  <textarea placeholder="Chat with Go"></textarea>
+  <button aria-label="Send message" disabled></button>
+</div>

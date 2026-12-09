@@ -540,3 +540,112 @@ test("Claude targets accept only the official new and UUID chat routes", async (
 	}, vi.fn())).rejects.toThrow(/does not match/);
 	expect(cdp.list).not.toHaveBeenCalled();
 });
+
+const goRoot = "https://go.superhuman.com/";
+const goPath = "/tasks/30000000-0000-4000-8000-000000000003";
+const goUrl = new URL(goPath, goRoot);
+
+test("Superhuman targets accept the root and exact task routes only", () => {
+	for (const target of [goUrl.href, goPath]) expect(parseChatTarget(target)).toEqual(goUrl);
+	expect(parseChatTarget(goRoot)).toEqual(new URL(goRoot));
+	for (const target of [
+		"https://go.superhuman.com.example/",
+		"https://go.superhuman.com/tasks/invalid",
+		"https://go.superhuman.com/settings",
+		"https://name@go.superhuman.com/",
+	]) expect(() => parseChatTarget(target)).toThrow();
+});
+
+test.each(["new", "current", "task"] as const)(
+	"Superhuman uses native textarea input and only clicks Send on the %s target",
+	async (target) => {
+		let location = target === "current" ? goUrl : new URL(goRoot);
+		cdp.list.mockResolvedValue([tab, { ...tab, url: location.href }]);
+		const { document, window } = parseHTML(
+			readFileSync(new URL("../fixtures/chat-cdp/superhuman-two-exchanges.html", import.meta.url), "utf8"),
+		);
+		Object.defineProperty(document, "URL", { get: () => location.href });
+		const composer = document.querySelector<HTMLTextAreaElement>("textarea");
+		const send = document.querySelector<HTMLButtonElement>('button[aria-label="Send message"]');
+		const thread = document.querySelector('[data-testid="chat-messages"]');
+		assert(composer && send && thread);
+		if (target === "new") thread.innerHTML = "";
+		const visibleRect = () => ({ width: 10, height: 10 });
+		for (const node of document.querySelectorAll("*")) {
+			Object.defineProperty(node, "getBoundingClientRect", { value: visibleRect });
+		}
+		const clicks: string[] = [];
+		for (const button of document.querySelectorAll("button")) {
+			button.click = () => { clicks.push(button.getAttribute("aria-label") ?? ""); };
+		}
+		const inputs: string[] = [];
+		composer.addEventListener("input", () => {
+			inputs.push(composer.value);
+			send.removeAttribute("disabled");
+		});
+		send.click = () => {
+			clicks.push("Send message");
+			location = goUrl;
+			composer.value = "";
+			send.setAttribute("disabled", "");
+			const user = document.createElement("div");
+			user.setAttribute("data-testid", "UserChatMessage");
+			user.textContent = "Fixture prompt";
+			Object.defineProperty(user, "getBoundingClientRect", { value: visibleRect });
+			thread.append(user);
+		};
+		let timeOrigin = 123;
+		const navigate = vi.fn(async ({ url }: { url: string }) => {
+			location = new URL(url);
+			timeOrigin++;
+			return { loaderId: "fixture-navigation" };
+		});
+		const key = vi.fn();
+		const insert = vi.fn();
+		const screenshot = vi.fn();
+		cdp.attach.mockResolvedValue({
+			close: vi.fn().mockResolvedValue(undefined),
+			Page: { navigate, captureScreenshot: screenshot },
+			Runtime: {
+				evaluate: async ({ expression }: { expression: string }) => ({
+					result: {
+						value: runInNewContext(expression, {
+							document,
+							location,
+							performance: { timeOrigin },
+							getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+							HTMLTextAreaElement: window.HTMLTextAreaElement,
+							InputEvent: window.Event,
+						}),
+					},
+				}),
+			},
+			Input: { insertText: insert, dispatchKeyEvent: key },
+		});
+		let elapsed = 0;
+		const result = await withChatCdpPage({
+			port: 9333, provider: "superhuman", target: target === "task" ? parseChatTarget(goPath) : target,
+		}, async (page) => {
+			const sent = await sendChat(page, "Fixture prompt", {
+				now: () => elapsed, pause: async () => { elapsed += 100; }, timeoutMs: 500,
+			});
+			const inspected = await page.inspect();
+			expect(inspected.at(-1)).toEqual({
+				role: "user", keys: [{ name: "data-testid", value: "UserChatMessage" }], textNodeCount: 1,
+			});
+			return sent;
+		});
+		expect(result).toMatchObject({
+			state: "sent",
+			action: "click",
+			userKey: `${goPath.split("/").at(-1)}:${target === "new" ? 0 : 4}`,
+		});
+		expect(inputs).toEqual(["Fixture prompt"]);
+		expect(clicks).toEqual(["Send message"]);
+		expect(insert).not.toHaveBeenCalled();
+		expect(key).not.toHaveBeenCalled();
+		expect(screenshot).not.toHaveBeenCalled();
+		if (target === "current") expect(navigate).not.toHaveBeenCalled();
+		else expect(navigate).toHaveBeenCalledExactlyOnceWith({ url: target === "new" ? goRoot : goUrl.href });
+	},
+);

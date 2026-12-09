@@ -904,3 +904,116 @@ test("Claude reads a two-exchange transcript and completes its second reply usin
 	element(secondArticle, '[data-testid="assistant-message"]').removeAttribute("data-turn-key");
 	expect(await waitChat(page, receipt, timing)).toEqual(expected);
 });
+
+const goTask = "30000000-0000-4000-8000-000000000003";
+const goReceipt = {
+	state: "sent", document: "document", userKey: `${goTask}:2`, userText: "Second question",
+	action: "click", baselineAssistantKeys: ["10000000-0000-4000-8000-000000000001"],
+} as const;
+
+test("Superhuman wait fails immediately on an unknown enabled thread control", async () => {
+	const { document, visible } = fixture("superhuman-two-exchanges");
+	const thread = element(document, '[data-testid="chat-messages"]');
+	thread.insertAdjacentHTML("beforeend", '<div role="button">Confirm action</div>');
+	const page = {
+		observe: async () => snapshotChat(document, visible, "document", false, "superhuman"),
+		type: vi.fn(),
+		dispatch: vi.fn(),
+		screenshot: vi.fn(),
+	};
+	Object.defineProperty(document, "URL", { value: `https://go.superhuman.com/tasks/${goTask}` });
+	const pause = vi.fn(async () => {});
+	const verdict = await waitChat(page, { ...goReceipt, baselineAssistantKeys: [...goReceipt.baselineAssistantKeys] }, {
+		now: () => 0, pause, timeoutMs: 50,
+	});
+	expect(verdict).toEqual({
+		state: "failed", reason: "approval_requested", control_label: "Confirm action",
+		approval_mode: "Ask for approval", screenshotPath: null,
+	});
+	expect(pause).not.toHaveBeenCalled();
+	expect(page.dispatch).not.toHaveBeenCalled();
+	expect(page.screenshot).not.toHaveBeenCalled();
+});
+
+test.each([
+	'<button aria-label="Approve"></button>',
+	'<a href="/actions/example">Confirm action</a>',
+	'<input aria-label="Submit action">',
+	'<button> </button>',
+])("Superhuman fails closed on actionable thread markup %s", async (markup) => {
+	const { document, visible } = fixture("superhuman-two-exchanges");
+	Object.defineProperty(document, "URL", { value: `https://go.superhuman.com/tasks/${goTask}` });
+	element(document, '[data-testid="chat-messages"]').insertAdjacentHTML("beforeend", markup);
+	const screenshot = vi.fn();
+	const result = await waitChat({
+		observe: async () => snapshotChat(document, visible, "document", false, "superhuman"),
+		type: vi.fn(), dispatch: vi.fn(), screenshot,
+	}, { ...goReceipt, baselineAssistantKeys: [...goReceipt.baselineAssistantKeys] });
+	expect(result).toMatchObject({ state: "failed", reason: "approval_requested" });
+	expect(screenshot).not.toHaveBeenCalled();
+});
+
+test("Superhuman reads two exchanges and waits for both final state and idle Send", async () => {
+	const { document, visible } = fixture("superhuman-two-exchanges");
+	Object.defineProperty(document, "URL", { value: `https://go.superhuman.com/tasks/${goTask}` });
+	const assistantKey = "20000000-0000-4000-8000-000000000002";
+	const assistant = element(document, `[data-message-id="${assistantKey}"]`);
+	const send = element(document, '[aria-label="Send message"]');
+	assistant.setAttribute("data-message-state", "streaming");
+	send.removeAttribute("disabled");
+	element(document, '[data-testid="chat-messages"]').insertAdjacentHTML(
+		"afterbegin", '<button>Past control</button>',
+	);
+	assistant.insertAdjacentHTML("beforeend",
+		'<button hidden>Hidden action</button><button disabled>Disabled action</button>',
+	);
+	let elapsed = 0;
+	const timing = {
+		now: () => elapsed, stableMs: 100, timeoutMs: 1000,
+		pause: async () => {
+			elapsed += 100;
+			if (elapsed === 200) assistant.setAttribute("data-message-state", "final");
+			if (elapsed === 400) send.setAttribute("disabled", "");
+		},
+	};
+	const page = {
+		observe: async () => snapshotChat(document, visible, "document", false, "superhuman"),
+		type: vi.fn(), dispatch: vi.fn(), screenshot: vi.fn(),
+	};
+	const result = await waitChat(page, { ...goReceipt, baselineAssistantKeys: [...goReceipt.baselineAssistantKeys] }, timing);
+	expect(result).toEqual({
+		state: "done", assistantKey, userKey: goReceipt.userKey, text: "Second answer",
+		approval_mode: "Ask for approval",
+	});
+	expect(elapsed).toBe(500);
+	expect(await readChatTurns(page, `${goTask}:0`, "assistant", timing)).toEqual({
+		cursor: assistantKey,
+		turns: [
+			{ id: goReceipt.baselineAssistantKeys[0], role: "assistant", text: "First answer", complete: true },
+			{ id: assistantKey, role: "assistant", text: "Second answer", complete: true },
+		],
+	});
+});
+
+test("Superhuman stops if the approval mode changes during wait", async () => {
+	const { document, visible } = fixture("superhuman-two-exchanges");
+	Object.defineProperty(document, "URL", { value: `https://go.superhuman.com/tasks/${goTask}` });
+	const mode = element(document, '[aria-label="Approval mode: Ask for approval"]');
+	let elapsed = 0;
+	const page = {
+		observe: async () => snapshotChat(document, visible, "document", false, "superhuman"),
+		type: vi.fn(), dispatch: vi.fn(), screenshot: vi.fn(),
+	};
+	expect(await waitChat(page, { ...goReceipt, baselineAssistantKeys: [...goReceipt.baselineAssistantKeys] }, {
+		now: () => elapsed, stableMs: 100, timeoutMs: 500,
+		pause: async () => {
+			elapsed += 100;
+			mode.setAttribute("aria-label", "Approval mode: Always allow");
+		},
+	})).toEqual({
+		state: "failed", reason: "approval_mode_changed", approval_mode: "Always allow", screenshotPath: null,
+	});
+	expect(elapsed).toBe(100);
+	expect(page.screenshot).not.toHaveBeenCalled();
+	expect(page.dispatch).not.toHaveBeenCalled();
+});

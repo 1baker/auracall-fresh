@@ -11,6 +11,12 @@ type ChatDomSelectors = {
 	turn: string;
 	terminal: string;
 	completion: string;
+	superhuman?: {
+		thread: string;
+		controls: string;
+		allowedLabels: readonly string[];
+		modePrefix: string;
+	};
 	transcript?: {
 		idAttribute: string;
 		pairAttribute: string;
@@ -72,6 +78,24 @@ export const CHAT_CDP_PROVIDERS = {
 			},
 		},
 	},
+	superhuman: {
+		origin: "https://go.superhuman.com",
+		selectors: {
+			...CHAT_CDP_SELECTORS,
+			composer: ['[data-testid="go-one-chat-input"] textarea[placeholder="Chat with Go"]'],
+			send: ['[data-testid="go-one-chat-input"] button[aria-label="Send message"]'],
+			stop: '[data-testid="AssistantChatMessage"]:not([data-message-state="final"])',
+			region: '[data-testid="chat-scrollport"][role="log"]',
+			user: 'div[data-testid="UserChatMessage"]',
+			assistant: 'div[data-testid="AssistantChatMessage"]',
+			superhuman: {
+				thread: '[data-testid="chat-messages"]',
+				controls: 'button, [role="button"], a[href], input',
+				allowedLabels: ["Copy prompt", "Copy", "Good response", "Bad response"],
+				modePrefix: "Approval mode: ",
+			},
+		},
+	},
 } satisfies Record<string, { origin: string; selectors: ChatDomSelectors }>;
 
 export type ChatCdpProvider = keyof typeof CHAT_CDP_PROVIDERS;
@@ -88,6 +112,7 @@ export type ChatSnapshot = {
 	users: Turn[];
 	assistants: Turn[];
 	busy: boolean;
+	superhuman?: { approvalMode: string | null; unknownControl?: string };
 };
 
 export interface ChatPage {
@@ -119,6 +144,13 @@ type FailureReason =
 	| "turn_changed";
 type Failure = { state: "failed"; reason: FailureReason; screenshotPath: string | null };
 type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null };
+type ApprovalFailure = {
+	state: "failed";
+	reason: "approval_requested" | "approval_mode_changed";
+	screenshotPath: null;
+	control_label?: string;
+};
+type WaitResult = (DoneChat | Failure | ApprovalFailure | WaitTimeout) & { approval_mode?: string | null };
 type WaitTimeout = { state: "uncertain"; reason: "wait_timeout"; screenshotPath: null };
 type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
 	reason: FailureReason | "send_not_ready";
@@ -203,21 +235,27 @@ export function chatDom(
 		(node) => !node.closest('dialog, [role="dialog"]') && enabled(node),
 	);
 	const regions = Array.from(document.querySelectorAll(selectors.region)).filter(visible);
-	const region = regions.length === 1 ? regions[0] : regions.length === 0 ? document : null;
-	const composer = region && editors.length === 1 ? (editors[0] as HTMLElement) : null;
+	const superhuman = selectors.superhuman;
+	const region = regions.length === 1 ? regions[0] : regions.length === 0 && !superhuman ? document : null;
+	const composer = (region || (superhuman && regions.length === 0)) && editors.length === 1 ? (editors[0] as HTMLElement) : null;
 	const transcript = selectors.transcript;
-	const form = composer && (transcript
+	const form = composer && (transcript || superhuman
 		? document
 		: composer.closest("form, [data-chatgpt-composer], [data-testid*='composer']"));
 	const buttons = form ? choose(form, selectors.send) : [];
 	const send = buttons.length === 1 && enabled(buttons[0]) ? (buttons[0] as HTMLButtonElement) : null;
 	const hasSend = Boolean(form?.querySelector(selectors.send.join(", ")));
-	const action: Action | null = composer && (send ? "click" : hasSend || transcript ? null : "enter");
+	const action: Action | null = composer && (send ? "click" : hasSend || transcript || superhuman ? null : "enter");
 	const visibility: ChatVisibility = document.visibilityState === "hidden" ? "hidden" : "visible";
-	const observed = findTurns(document, region, visible, selectors, dots);
+	const thread = superhuman ? region?.querySelector(superhuman.thread) ?? null : region;
+	const observed = findTurns(document, thread, visible, selectors, dots);
+	const taskId = superhuman ? document.URL?.match(/^https:\/\/go\.superhuman\.com\/tasks\/([0-9a-f-]+)\/?(?:[?#]|$)/i)?.[1] : undefined;
+	const threadRows = superhuman
+		? Array.from(thread?.querySelectorAll(`${selectors.user}, ${selectors.assistant}`) ?? [])
+		: [];
 	const order = new Map(observed.map(({ node }, index) => [node, index]));
 	const busy =
-		Array.from(document.querySelectorAll(selectors.stop)).some(visible) ||
+		Array.from((superhuman ? thread : document)?.querySelectorAll(selectors.stop) ?? []).some(visible) ||
 		(transcript && observed.some(({ node, role }) =>
 			role === "assistant" &&
 			node.querySelector(transcript.assistantMessage)?.getAttribute(transcript.streaming) === "true"
@@ -244,6 +282,21 @@ export function chatDom(
 		for (const { node, dots: senderLabelled } of matching) {
 			if (matching.some(({ node: candidate }) => candidate !== node && node.contains(candidate)))
 				continue;
+			if (superhuman) {
+				const key = role === "user"
+					? taskId && `${taskId}:${threadRows.indexOf(node)}`
+					: node.getAttribute("data-message-id");
+				if (!key || unique.has(key)) continue;
+				const content = node.cloneNode(true) as HTMLElement;
+				for (const control of content.querySelectorAll(superhuman.controls)) control.remove();
+				unique.set(key, {
+					key,
+					position: order.get(node) ?? -1,
+					text: text(content),
+					complete: role === "assistant" && idleSend && node.getAttribute("data-message-state") === "final",
+				});
+				continue;
+			}
 			if (transcript) {
 				const key = node.getAttribute(transcript.idAttribute);
 				if (!key || unique.has(key) || userKeys.has(key)) continue;
@@ -299,11 +352,36 @@ export function chatDom(
 	};
 	const users = turns("user");
 	const assistants = turns("assistant", new Set(users.map(({ key }) => key)));
+	let approval: ChatSnapshot["superhuman"];
+	if (superhuman) {
+		const modes = Array.from(document.querySelectorAll(`button[aria-label^="${superhuman.modePrefix}"]`))
+			.filter((node) => visible(node) && !thread?.contains(node));
+		const mode = modes.find((node) => node.getAttribute("aria-label") !== `${superhuman.modePrefix}Ask for approval`)
+			?? modes[0];
+		const approvalMode = mode?.getAttribute("aria-label")?.slice(superhuman.modePrefix.length) ?? null;
+		const lastUser = observed.filter(({ role }) => role === "user").at(-1)?.node;
+		approval = { approvalMode };
+		if (lastUser && thread) {
+			for (const control of thread.querySelectorAll(superhuman.controls)) {
+				// DOCUMENT_POSITION_FOLLOWING is 4. Exclude controls inside the prompt itself.
+				if (lastUser.contains(control) || !(lastUser.compareDocumentPosition(control) & 4) ||
+					!visible(control) || !enabled(control) || control.matches(":disabled")) continue;
+				const label = control.getAttribute("aria-label")?.trim() || control.textContent?.trim() || "";
+				if (!superhuman.allowedLabels.includes(label)) {
+					approval.unknownControl = label;
+					break;
+				}
+			}
+		}
+	}
 	return {
 		composer,
 		send,
 		action,
-		snapshot: { dots, visibility, composer: composerText, action, users, assistants, busy },
+		snapshot: {
+			dots, visibility, composer: composerText, action, users, assistants, busy,
+			...(approval && { superhuman: approval }),
+		},
 	};
 }
 
@@ -477,7 +555,7 @@ export async function waitChat(
 	options: Timing & {
 		onReplying?: (assistantKey: string) => void;
 	} = defaultTiming,
-): Promise<DoneChat | Failure | WaitTimeout> {
+): Promise<WaitResult> {
 	const timeoutMs = options.timeoutMs ?? WAIT_TIMEOUT_MS;
 	const deadline = options.now() + timeoutMs;
 	const timeout: WaitTimeout = { state: "uncertain", reason: "wait_timeout", screenshotPath: null };
@@ -490,7 +568,8 @@ export async function waitChat(
 		}, timeoutMs);
 	});
 	const expired = () => stopped || options.now() >= deadline;
-	const poll = async (): Promise<DoneChat | Failure | WaitTimeout> => {
+	let approvalMode: string | null | undefined;
+	const poll = async (): Promise<WaitResult> => {
 		let replying = false;
 		let stable: { key: string; text: string; since: number } | undefined;
 		try {
@@ -499,6 +578,14 @@ export async function waitChat(
 				const now = options.now();
 				if (stopped || now >= deadline) break;
 				if (current.document !== sent.document) return failure(page, "target_changed");
+				if (current.superhuman) {
+					approvalMode = current.superhuman.approvalMode;
+					const controlLabel = current.superhuman.unknownControl;
+					if (controlLabel !== undefined)
+						return { state: "failed", reason: "approval_requested", control_label: controlLabel, screenshotPath: null };
+					if (approvalMode !== "Ask for approval")
+						return { state: "failed", reason: "approval_mode_changed", screenshotPath: null };
+				}
 				const user = current.users.at(-1);
 				if (current.dots && !current.users.some(({ key }) => key === sent.userKey)) {
 					// The virtualized list can temporarily unmount the confirmed user turn.
@@ -553,7 +640,8 @@ export async function waitChat(
 		return timeout;
 	};
 	try {
-		return await Promise.race([poll(), hardLimit]);
+		const result = await Promise.race([poll(), hardLimit]);
+		return approvalMode === undefined ? result : { ...result, approval_mode: approvalMode };
 	} finally {
 		stopped = true;
 		clearTimeout(timer);
@@ -667,7 +755,9 @@ export function inspectChatTurns(
 ): ChatTurnStructure[] {
 	const regions = Array.from(document.querySelectorAll(selectors.region)).filter(visible);
 	if (regions.length > 1) throw Error("Ambiguous conversation region");
-	const root = regions[0] ?? document;
+	const root = selectors.superhuman
+		? regions[0]?.querySelector(selectors.superhuman.thread) ?? null
+		: regions[0] ?? document;
 	const names = [
 		...(selectors.transcript ? [selectors.transcript.idAttribute] : []),
 		"data-turn-key",
@@ -677,6 +767,7 @@ export function inspectChatTurns(
 		"data-content-search-unit-key",
 		"data-chatgpt-search-unit-key",
 		"data-testid",
+		...(selectors.superhuman ? ["data-message-state"] : []),
 	];
 	return findTurns(document, root, visible, selectors, dots).map(({ node, role }) => {
 		const keys: ChatTurnStructure["keys"] = [];
@@ -687,7 +778,7 @@ export function inspectChatTurns(
 		) {
 			for (const name of names) {
 				const value = ancestor.getAttribute(name);
-				if (!value || (name === "data-testid" && !value.startsWith("conversation-turn"))) continue;
+				if (!value || (name === "data-testid" && !selectors.superhuman && !value.startsWith("conversation-turn"))) continue;
 				keys.push({ name, value });
 			}
 		}

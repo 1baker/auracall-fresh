@@ -408,6 +408,21 @@ trace records omit prompt and reply text. Failure receipts include a screenshot 
 when capture succeeds. The receipt and screenshot can contain conversation
 text. Keep them local.
 
+For Superhuman Go, select `--provider superhuman`. Use `current` for the
+existing page, `new` or `https://go.superhuman.com/` for the composer at the
+root, or the exact `/tasks/<uuid>` path or URL for a task. The command uses
+the textarea's native setter, emits an input event and dispatches through
+`Send message`. User turn IDs combine the task UUID and zero-based DOM
+turn index. Assistant IDs come from `data-message-id`. A reply can settle
+once its state is `final` and Send is idle.
+
+Go's `wait` records the observed `approval_mode` and stops with
+`approval_mode_changed` when it cannot verify `Ask for approval`. A visible,
+enabled control in the thread after the latest user turn also ends the wait
+with `approval_requested` and its `control_label`, unless its label is
+`Copy prompt`, `Copy`, `Good response` or `Bad response`. Both terminal
+failures leave the controls untouched and return `screenshotPath: null`.
+
 Use `chat-cdp inspect --tab <id>` to inspect the current conversation's visible
 turn roles, key attribute names and values, and text-node counts. This
 read-only command leaves the tab where it is and omits prompt and reply text.

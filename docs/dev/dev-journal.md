@@ -1,3 +1,10 @@
+## 2026-12-08 — Add the Superhuman Go chat-cdp provider
+
+[#1958 Slice A](https://github.com/1baker/work-tracker/issues/1958) adds
+root, current and task targets. Sanitized local fixtures exercise native
+textarea input, Send-only dispatch, two exchanges and terminal approval
+handling. The source validation uses fixtures and TypeScript checking.
+
 ## 2026-12-08 — Add the Claude chat-cdp provider
 
 [#1957](https://github.com/1baker/work-tracker/issues/1957) uses sanitized
