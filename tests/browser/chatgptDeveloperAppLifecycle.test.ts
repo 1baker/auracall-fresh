@@ -39,6 +39,16 @@ vi.mock("../../src/browser/chromeLifecycle.js", async (original) => ({
 	openChromeTarget: fixture.localOpen,
 	registerTerminationHooks: vi.fn(() => () => {}),
 }));
+vi.mock("../../src/browser/chatgptRateLimitReconciliation.js", async (original) => {
+	const actual = await original<typeof import("../../src/browser/chatgptRateLimitReconciliation.js")>();
+	return {
+		...actual,
+		// Target discovery is deterministic in this fixture. Keep the real reconciliation
+		// loop and remove the wall-clock wait between its reads.
+		reconcileChatgptRateLimitTargets: (options: Parameters<typeof actual.reconcileChatgptRateLimitTargets>[0]) =>
+			actual.reconcileChatgptRateLimitTargets({ ...options, wait: async () => {} }),
+	};
+});
 vi.mock("../../src/browser/pageActions.js", async (original) => ({
 	...(await original<typeof import("../../src/browser/pageActions.js")>()),
 	navigateToChatGPT: vi.fn(),
