@@ -1,0 +1,311 @@
+import { isAnswerNowPlaceholderText } from "./assistantResponse.js";
+
+export const CHAT_CDP_SELECTORS = {
+	version: 1,
+	composer: [
+		'form[data-chatgpt-composer] [role="textbox"][contenteditable="true"]',
+		'[role="textbox"][contenteditable="true"]',
+		'#prompt-textarea, textarea[name="prompt-textarea"], textarea[aria-label="Message ChatGPT"]',
+		'form [contenteditable="true"]',
+	],
+	send: [
+		'button[aria-label="Send" i]',
+		'button[data-testid="send-button"], button[data-testid*="composer-send"]',
+	],
+	stop: 'button[aria-label*="Stop" i], button[data-testid="stop-button"]',
+	region: '[role="region"][aria-label="Conversation"]',
+	user: '[data-user-message-bubble="true"], [data-message-author-role="user"], [data-turn="user"], [data-content-search-unit-key$=":user"]',
+	assistant:
+		'[data-response-body], [data-dil-response], [data-message-author-role="assistant"], [data-turn="assistant"], [data-content-search-unit-key$=":assistant"]',
+	turn: '[data-turn-key], [data-message-id], [data-testid^="conversation-turn"]',
+	terminal: '[data-talvt-turn-state="complete"], [data-message-status="finished_successfully"]',
+	completion:
+		'button[aria-label="Copy" i], button[aria-label="Copy response" i], button[data-testid="copy-turn-action-button"]',
+} as const;
+
+type Action = "click" | "enter";
+type Turn = { key: string; position: number; text: string; complete: boolean };
+export type ChatSnapshot = {
+	document: string;
+	composer: string | null;
+	action: Action | null;
+	users: Turn[];
+	assistants: Turn[];
+	busy: boolean;
+};
+
+export interface ChatPage {
+	observe(): Promise<ChatSnapshot>;
+	type(text: string, document: string): Promise<void>;
+	dispatch(action: Action, prompt: string, baseline: ChatSnapshot): Promise<void>;
+	screenshot(): Promise<string>;
+}
+
+type Timing = {
+	now: () => number;
+	pause: () => Promise<void>;
+	timeoutMs?: number;
+	stableMs?: number;
+	onTyped?: () => void;
+};
+const defaultTiming: Timing = {
+	now: () => performance.now(),
+	pause: () => new Promise((resolve) => setTimeout(resolve, 250)),
+};
+type FailureReason =
+	| "composer_unavailable"
+	| "composer_not_empty"
+	| "composer_mismatch"
+	| "target_changed"
+	| "page_unavailable"
+	| "reply_timeout"
+	| "turn_changed";
+type Failure = { state: "failed"; reason: FailureReason; screenshotPath: string | null };
+type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null };
+
+export type SentChat = {
+	state: "sent";
+	document: string;
+	userKey: string;
+	action: Action;
+	baselineAssistantKeys: string[];
+	userText: string;
+};
+export type DoneChat = { state: "done"; userKey: string; assistantKey: string; text: string };
+
+/** This function is also serialized into the owning page. Keep its dependencies explicit. */
+export function chatDom(
+	document: Document,
+	visible: (node: Element) => boolean,
+	selectors: typeof CHAT_CDP_SELECTORS,
+) {
+	const enabled = (node: Element) =>
+		!node.hasAttribute("disabled") &&
+		node.getAttribute("aria-disabled") !== "true" &&
+		node.getAttribute("data-disabled") !== "true";
+	const choose = (root: ParentNode, choices: readonly string[]) => {
+		for (const choice of choices) {
+			const nodes = Array.from(root.querySelectorAll(choice)).filter(visible);
+			if (nodes.length) return nodes;
+		}
+		return [];
+	};
+	const editors = choose(document, selectors.composer).filter(
+		(node) => !node.closest('dialog, [role="dialog"]') && enabled(node),
+	);
+	const regions = Array.from(document.querySelectorAll(selectors.region)).filter(visible);
+	const region = regions.length === 1 ? regions[0] : regions.length === 0 ? document : null;
+	const composer = region && editors.length === 1 ? (editors[0] as HTMLElement) : null;
+	const form = composer?.closest("form, [data-chatgpt-composer], [data-testid*='composer']");
+	const buttons = form ? choose(form, selectors.send) : [];
+	const send = buttons.length === 1 && enabled(buttons[0]) ? buttons[0] : null;
+	const action: Action | null =
+		composer && (buttons.length === 0 ? "enter" : send ? "click" : null);
+	const order = new Map(
+		Array.from(region?.querySelectorAll(`${selectors.user}, ${selectors.assistant}`) ?? []).map(
+			(node, index) => [node, index],
+		),
+	);
+	const text = (node: HTMLElement) => {
+		if (node.tagName === "TEXTAREA") return (node as HTMLTextAreaElement).value;
+		const paragraphs = Array.from(node.children);
+		if (paragraphs.length && paragraphs.every((child) => child.tagName === "P")) {
+			return paragraphs.map((child) => child.textContent ?? "").join("\n");
+		}
+		return node.innerText ?? node.textContent ?? "";
+	};
+	const turns = (selector: string, assistant: boolean): Turn[] => {
+		const nodes = Array.from(region?.querySelectorAll(selector) ?? []).filter(visible);
+		const unique = new Map<string, Turn>();
+		for (const node of nodes) {
+			if (nodes.some((candidate) => candidate !== node && node.contains(candidate))) continue;
+			const group = node.closest(selectors.turn);
+			const groupKey =
+				group?.getAttribute("data-turn-key") ??
+				group?.getAttribute("data-message-id") ??
+				group?.getAttribute("data-testid") ??
+				"";
+			const key =
+				node.getAttribute("data-response-body") ||
+				node.getAttribute("data-dil-message-id") ||
+				node.getAttribute("data-message-id") ||
+				groupKey;
+			if (!key || unique.has(key)) continue;
+			const content =
+				node.querySelector("[data-response-body], [data-dil-response], .markdown") ?? node;
+			unique.set(key, {
+				key,
+				position: order.get(node) ?? -1,
+				text: text(content as HTMLElement),
+				complete:
+					assistant &&
+					Boolean(
+						node.closest(selectors.terminal) ||
+							group?.querySelector(selectors.terminal) ||
+							Array.from(group?.querySelectorAll(selectors.completion) ?? []).some(visible),
+					),
+			});
+		}
+		return [...unique.values()];
+	};
+	const users = turns(selectors.user, false);
+	const assistants = turns(selectors.assistant, true);
+	const busy = Array.from(document.querySelectorAll(selectors.stop)).some(visible);
+	return {
+		composer,
+		send,
+		action,
+		snapshot: { composer: composer ? text(composer) : null, action, users, assistants, busy },
+	};
+}
+
+export function snapshotChat(
+	document: Document,
+	visible: (node: Element) => boolean,
+	identity: string,
+): ChatSnapshot {
+	return { ...chatDom(document, visible, CHAT_CDP_SELECTORS).snapshot, document: identity };
+}
+
+async function evidence(page: ChatPage): Promise<string | null> {
+	try {
+		return await page.screenshot();
+	} catch {
+		return null;
+	}
+}
+
+async function failure(page: ChatPage, reason: FailureReason): Promise<Failure> {
+	return { state: "failed", reason, screenshotPath: await evidence(page) };
+}
+
+export async function sendChat(
+	page: ChatPage,
+	prompt: string,
+	timing = defaultTiming,
+): Promise<SentChat | Failure | Uncertain> {
+	let dispatched = false;
+	try {
+		const before = await page.observe();
+		if (before.composer === null || before.busy) return failure(page, "composer_unavailable");
+		if (before.composer !== "") return failure(page, "composer_not_empty");
+		await page.type(prompt, before.document);
+		const priorUsers = before.users.map(({ key }) => key);
+		const readinessDeadline = timing.now() + 8_000;
+		let ready: ChatSnapshot | undefined;
+		while (timing.now() <= readinessDeadline) {
+			const typed = await page.observe();
+			if (typed.document !== before.document) return failure(page, "target_changed");
+			if (
+				JSON.stringify(typed.users.map(({ key }) => key)) !== JSON.stringify(priorUsers) ||
+				typed.busy
+			) {
+				return {
+					state: "uncertain",
+					reason: "send_unconfirmed",
+					screenshotPath: await evidence(page),
+				};
+			}
+			if (typed.composer !== prompt) return failure(page, "composer_mismatch");
+			if (typed.action && timing.now() <= readinessDeadline) {
+				ready = typed;
+				break;
+			}
+			await timing.pause();
+		}
+		if (!ready?.action) return failure(page, "composer_unavailable");
+		timing.onTyped?.();
+		const deadline = timing.now() + (timing.timeoutMs ?? 60_000);
+		dispatched = true;
+		try {
+			await page.dispatch(ready.action, prompt, ready);
+		} catch {
+			// A lost acknowledgement does not prove whether the page handled the action.
+		}
+		while (timing.now() <= deadline) {
+			const current = await page.observe().catch(() => null);
+			if (!current) {
+				await timing.pause();
+				continue;
+			}
+			if (timing.now() > deadline || current.document !== before.document) break;
+			const fresh = current.users.filter(({ key }) => !priorUsers.includes(key));
+			if (fresh.length > 1) break;
+			if (
+				current.composer === "" &&
+				fresh.length === 1 &&
+				fresh[0].text === prompt &&
+				current.users.at(-1)?.key === fresh[0].key
+			) {
+				return {
+					state: "sent",
+					document: before.document,
+					userKey: fresh[0].key,
+					action: ready.action,
+					userText: prompt,
+					baselineAssistantKeys: before.assistants.map(({ key }) => key),
+				};
+			}
+			await timing.pause();
+		}
+	} catch {
+		if (!dispatched) return failure(page, "page_unavailable");
+	}
+	return { state: "uncertain", reason: "send_unconfirmed", screenshotPath: await evidence(page) };
+}
+
+export async function waitChat(
+	page: ChatPage,
+	sent: SentChat,
+	options: Timing & {
+		onReplying?: (assistantKey: string) => void;
+	} = defaultTiming,
+): Promise<DoneChat | Failure> {
+	const deadline = options.now() + (options.timeoutMs ?? 30 * 60_000);
+	let replyingKey: string | undefined;
+	let stable: { text: string; since: number } | undefined;
+	try {
+		while (options.now() <= deadline) {
+			const current = await page.observe();
+			const now = options.now();
+			if (now > deadline) break;
+			if (current.document !== sent.document) return failure(page, "target_changed");
+			const user = current.users.at(-1);
+			if (!user || user.key !== sent.userKey || user.text !== sent.userText)
+				return failure(page, "turn_changed");
+			const candidates = current.assistants.filter(
+				({ key, position }) =>
+					position > user.position && !sent.baselineAssistantKeys.includes(key),
+			);
+			if (candidates.length > 1) return failure(page, "turn_changed");
+			const reply = candidates[0];
+			if (reply?.text.trim() && !isAnswerNowPlaceholderText(reply.text)) {
+				if (replyingKey && replyingKey !== reply.key) return failure(page, "turn_changed");
+				if (!replyingKey) options.onReplying?.(reply.key);
+				replyingKey = reply.key;
+				if (current.busy || !reply.complete) {
+					stable = undefined;
+				} else if (!stable || stable.text !== reply.text) {
+					stable = { text: reply.text, since: now };
+				} else if (now - stable.since >= (options.stableMs ?? 5_000)) {
+					return {
+						state: "done",
+						userKey: sent.userKey,
+						assistantKey: reply.key,
+						text: reply.text,
+					};
+				}
+			} else {
+				stable = undefined;
+			}
+			await options.pause();
+		}
+	} catch {
+		return failure(page, "page_unavailable");
+	}
+	return failure(page, "reply_timeout");
+}
+
+export function readChat(done: DoneChat): string {
+	return done.text;
+}

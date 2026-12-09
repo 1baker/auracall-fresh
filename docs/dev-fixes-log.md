@@ -1,3 +1,10 @@
+## 2026-12-08 — Confirm chat sends from page evidence
+
+chat-cdp uses a visible composer and captures the user-turn baseline before typing.
+It chooses Send or Enter once. A cleared composer and a new matching user turn
+prove submission. An ambiguous outcome stays uncertain. Reply completion uses
+a fresh assistant turn, a terminal cue and a full idle stability interval.
+
 ## 2026-10-21 — Retain owned child evidence in CDP readiness failures
 
 Integrate retained PR262 readiness repair against current main. A child exit code

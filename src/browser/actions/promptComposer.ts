@@ -12,15 +12,8 @@ import {
 import { logDomFailure } from "../domDebug.js";
 import type { BrowserLogger, ChromeClient } from "../types.js";
 import { delay } from "../utils.js";
-import { buildClickDispatcher } from "./domEvents.js";
+import { buildClickDispatcher, dispatchComposerEnter } from "./domEvents.js";
 
-const ENTER_KEY_EVENT = {
-	key: "Enter",
-	code: "Enter",
-	windowsVirtualKeyCode: 13,
-	nativeVirtualKeyCode: 13,
-} as const;
-const ENTER_KEY_TEXT = "\r";
 const PROMPT_TARGET_ATTRIBUTE = "data-auracall-prompt-target";
 const PROMPT_TARGET_SELECTOR = `[${PROMPT_TARGET_ATTRIBUTE}="true"]`;
 
@@ -511,16 +504,7 @@ export async function submitPrompt(
 	await deps.beforeSend?.();
 	const clicked = await attemptSendButton(runtime, logger, deps?.attachmentNames);
 	if (!clicked) {
-		await input.dispatchKeyEvent({
-			type: "keyDown",
-			...ENTER_KEY_EVENT,
-			text: ENTER_KEY_TEXT,
-			unmodifiedText: ENTER_KEY_TEXT,
-		});
-		await input.dispatchKeyEvent({
-			type: "keyUp",
-			...ENTER_KEY_EVENT,
-		});
+		await dispatchComposerEnter(input);
 		logger("Submitted prompt via Enter key");
 	} else {
 		logger("Clicked send button");

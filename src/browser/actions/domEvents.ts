@@ -1,3 +1,5 @@
+import type { ChromeClient } from "../types.js";
+
 const CLICK_TYPES = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'] as const;
 
 export function buildClickDispatcher(functionName = 'dispatchClickSequence'): string {
@@ -20,4 +22,10 @@ export function buildClickDispatcher(functionName = 'dispatchClickSequence'): st
     }
     return true;
   }`;
+}
+
+export async function dispatchComposerEnter(input: Pick<ChromeClient["Input"], "dispatchKeyEvent">): Promise<void> {
+  const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+  await input.dispatchKeyEvent({ type: "keyDown", ...key, text: "\r", unmodifiedText: "\r" });
+  await input.dispatchKeyEvent({ type: "keyUp", ...key });
 }

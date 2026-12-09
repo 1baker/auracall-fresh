@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+import { readFile } from "node:fs/promises";
+import { Command } from "commander";
+import { z } from "zod";
+import { readChat, sendChat, waitChat } from "../src/browser/actions/chatCdp.js";
+import { parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
+
+const sent = z.object({
+	state: z.literal("sent"),
+	document: z.string().min(1),
+	userKey: z.string().min(1),
+	action: z.enum(["click", "enter"]),
+	baselineAssistantKeys: z.array(z.string()),
+	userText: z.string().min(1),
+	tabId: z.string().min(1),
+	port: z.number().int().min(1).max(65_535),
+});
+const done = z.object({
+	state: z.literal("done"),
+	userKey: z.string().min(1),
+	assistantKey: z.string().min(1),
+	text: z.string().min(1),
+});
+const timing = {
+	now: () => performance.now(),
+	pause: () => new Promise<void>((resolve) => setTimeout(resolve, 250)),
+};
+const readJson = async (path: string) => JSON.parse(await readFile(path, "utf8")) as unknown;
+
+const program = new Command().name("chat-cdp");
+program.command("send")
+	.requiredOption("--prompt-file <file>", "UTF-8 prompt file")
+	.option("--target <target>", "current, new, or a ChatGPT GPT URL", "current")
+	.option("--tab <id>", "existing ChatGPT page target ID")
+	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
+	.action(async (options: { promptFile: string; target: string; tab?: string; port?: string }) => {
+		const prompt = await readFile(options.promptFile, "utf8");
+		if (!prompt.trim()) throw new Error("Prompt file is empty.");
+		const port = parseChatCdpPort(options.port);
+		const result = await withChatCdpPage(
+			{ port, target: parseChatTarget(options.target), tabId: options.tab },
+			async (page, tabId) => ({
+				...await sendChat(page, prompt, {
+					...timing,
+					onTyped: () => console.error(JSON.stringify({ state: "typed" })),
+				}),
+				tabId,
+				port,
+			}),
+		);
+		console.log(JSON.stringify(result));
+		if (result.state !== "sent") process.exitCode = 1;
+	});
+
+program.command("wait")
+	.requiredOption("--receipt <file>", "JSON output from a confirmed send")
+	.action(async (options: { receipt: string }) => {
+		const receipt = sent.parse(await readJson(options.receipt));
+		const result = await withChatCdpPage({ port: receipt.port, target: "current", tabId: receipt.tabId },
+			(page) => waitChat(page, receipt, {
+				...timing,
+				onReplying: (assistantKey) => console.error(JSON.stringify({ state: "replying", assistantKey })),
+			}));
+		console.log(JSON.stringify(result));
+		if (result.state !== "done") process.exitCode = 1;
+	});
+
+program.command("read")
+	.requiredOption("--receipt <file>", "JSON output from a completed wait")
+	.action(async (options: { receipt: string }) => {
+		process.stdout.write(readChat(done.parse(await readJson(options.receipt))));
+	});
+
+try {
+	await program.parseAsync();
+} catch {
+	console.log(JSON.stringify({ state: "failed", reason: "command_failed", screenshotPath: null }));
+	process.exitCode = 1;
+}
