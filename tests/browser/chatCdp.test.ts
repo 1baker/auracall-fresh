@@ -152,6 +152,8 @@ test("hidden duplicate composer does not displace the visible editor", async () 
 		state: "uncertain",
 		reason: "send_unconfirmed",
 		screenshotPath: "duplicate.png",
+		composer_left_text: false,
+		cleared: false,
 	});
 	expect(hidden.textContent).toBe("Hidden draft");
 	expect(attempts).toBe(1);
@@ -175,6 +177,8 @@ test("stale hidden selectors never cause a write to an unrelated editor", async 
 		state: "failed",
 		reason: "composer_unavailable",
 		screenshotPath: "stale.png",
+		composer_left_text: false,
+		cleared: false,
 	});
 });
 
@@ -184,6 +188,7 @@ test("a dispatch error stays uncertain and never invokes the other action", asyn
 	button.removeAttribute("disabled");
 	const attempts: string[] = [];
 	let elapsed = 0;
+	let clears = 0;
 	const result = await sendChat(
 		{
 			observe: async () => snapshotChat(document, visible, "dispatch"),
@@ -193,6 +198,10 @@ test("a dispatch error stays uncertain and never invokes the other action", asyn
 			dispatch: async (action) => {
 				attempts.push(action);
 				throw Error("Lost acknowledgement");
+			},
+			clearPrompt: async () => {
+				clears++;
+				return true;
 			},
 			screenshot: async () => "dispatch.png",
 		},
@@ -206,7 +215,13 @@ test("a dispatch error stays uncertain and never invokes the other action", asyn
 		},
 	);
 	expect(attempts).toEqual(["click"]);
-	expect(result).toMatchObject({ state: "uncertain", screenshotPath: "dispatch.png" });
+	expect(clears).toBe(0);
+	expect(result).toMatchObject({
+		state: "uncertain",
+		screenshotPath: "dispatch.png",
+		composer_left_text: true,
+		cleared: false,
+	});
 });
 
 test("a matching echo proves the send even when dispatch acknowledgement is lost", async () => {
@@ -273,6 +288,8 @@ test("an old equal prompt cannot qualify as a new send after the composer clears
 		state: "uncertain",
 		reason: "send_unconfirmed",
 		screenshotPath: "old.png",
+		composer_left_text: false,
+		cleared: false,
 	});
 });
 
@@ -631,4 +648,126 @@ test("turns fails closed if the attached document changes during stability sampl
 			},
 		),
 	).resolves.toEqual({ state: "failed", reason: "target_changed" });
+});
+
+test("Derpy readiness times out at 30 seconds and clears its own unattempted prompt", async () => {
+	const { document, visible } = fixture("derpy-sender");
+	const composer = element(document, '[role="textbox"]');
+	element(document, "button").setAttribute("disabled", "");
+	let elapsed = 0;
+	let dispatches = 0;
+	const result = await sendChat(
+		{
+			observe: async () => snapshotChat(document, visible, "derpy", true),
+			type: async (text) => {
+				composer.textContent = text;
+			},
+			clearPrompt: async (prompt: string) => {
+				if (composer.textContent !== prompt) return false;
+				composer.textContent = "";
+				return true;
+			},
+			dispatch: async () => {
+				dispatches++;
+			},
+			screenshot: async () => "fixture.png",
+		},
+		"Reply OK",
+		{
+			now: () => elapsed,
+			pause: async () => {
+				elapsed += 250;
+			},
+		},
+	);
+	expect(result).toMatchObject({
+		state: "failed",
+		reason: "send_not_ready",
+		composer_left_text: false,
+		cleared: true,
+	});
+	expect(elapsed).toBe(30_000);
+	expect(dispatches).toBe(0);
+	expect(composer.textContent).toBe("");
+});
+
+test.each([
+	3_000, 29_750,
+])("send after a completed Derpy reply waits %i ms for the enabled control", async (delay) => {
+	const { document, visible } = fixture("derpy-sender");
+	const composer = element(document, '[role="textbox"]');
+	const button = element(document, "button");
+	const priorUser = element(document, '[aria-describedby="fixture-user-sender"]');
+	const priorAssistant = element(document, '[aria-describedby="fixture-assistant-sender"]');
+	priorUser.removeAttribute("hidden");
+	priorAssistant.removeAttribute("hidden");
+	button.setAttribute("disabled", "");
+	const observe = async () => snapshotChat(document, visible, "derpy", true);
+	const prior = await observe();
+	let elapsed = 0;
+	const timing = {
+		now: () => elapsed,
+		pause: async () => {
+			elapsed += 250;
+		},
+		stableMs: 500,
+	};
+	const actions: string[] = [];
+	const stages: string[] = [];
+	const page = {
+		observe,
+		type: async (text: string) => {
+			composer.textContent = text;
+		},
+		dispatch: async (action: "click" | "enter") => {
+			actions.push(action);
+			composer.textContent = "";
+			const next = priorUser.cloneNode(true) as Element;
+			next.setAttribute("data-message-id", "new-user-id");
+			element(next, "[data-fit-line]").textContent = "Follow-up";
+			priorAssistant.after(next);
+		},
+		screenshot: async () => "fixture.png",
+	};
+	const previous = await waitChat(
+		page,
+		{
+			state: "sent",
+			document: prior.document,
+			userKey: prior.users[0].key,
+			action: "click",
+			userText: "Reply OK",
+			baselineAssistantKeys: [],
+		},
+		timing,
+	);
+	expect(previous.state).toBe("done");
+
+	const doneAt = elapsed;
+	const sent = await sendChat(page, "Follow-up", {
+		...timing,
+		pause: async () => {
+			await timing.pause();
+			if (delay > 8_000 && elapsed - doneAt === 1_000) button.remove();
+			if (elapsed - doneAt === delay) {
+				button.removeAttribute("disabled");
+				composer.parentElement?.append(button);
+			}
+		},
+		trace: (stage) => stages.push(stage),
+	});
+	expect(sent).toMatchObject({ state: "sent", action: "click" });
+	expect(actions).toEqual(["click"]);
+	expect(elapsed - doneAt).toBe(delay);
+	expect(stages).toEqual([
+		"observing",
+		"typing",
+		"typed",
+		"waiting_for_send",
+		"send_ready",
+		"dispatch_started",
+		"dispatch_acknowledged",
+		"confirming",
+		"sent",
+	]);
 });

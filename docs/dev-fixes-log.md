@@ -1,3 +1,11 @@
+## 2026-12-08 — Report chat-cdp send readiness and composer state
+
+Derpy can report a completed reply before enabling the next Send control.
+Allow 30 seconds for readiness and return the final composer observation on
+failed or uncertain sends. The cleanup mutation checks the same document and
+exact visible prompt before editing, and the dispatch latch bars cleanup
+after the first attempt begins. Send traces record text-free stages.
+
 ## 2026-12-08 — Bound chat turn reads by the visible cursor
 
 Virtualized history can remove the saved message from the DOM. Require the

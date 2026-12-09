@@ -55684,3 +55684,12 @@ Canonical acceptance note closes scoped Plan0386; issue165closure follows the
 acceptance PR. Wider P92/Plan0411 changed-frontier and scheduler continuation stay
 open; scheduler/all17subscriptions paused,0queued/running/warnings. Memory
 disposition forbidden.
+
+
+## 2026-12-08 — chat-cdp send readiness and cleanup
+
+[Work item #1948](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7539201730)
+covers the 30-second pre-dispatch readiness window, exact-prompt cleanup and
+timestamped tracing. Local fixture validation exercises completion of the
+previous reply and a disabled Send, timeout cleanup, a concurrent draft edit
+and a lost dispatch acknowledgement. Review remains with the PM.
