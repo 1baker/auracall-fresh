@@ -112,7 +112,7 @@ export type ChatSnapshot = {
 	users: Turn[];
 	assistants: Turn[];
 	busy: boolean;
-	superhuman?: { approvalMode: string | null; unknownControl?: string };
+	superhuman?: { approvalMode: string | null; unknownControl?: string; taskId: string | null };
 };
 
 export interface ChatPage {
@@ -143,7 +143,16 @@ type FailureReason =
 	| "page_unavailable"
 	| "turn_changed";
 type Failure = { state: "failed"; reason: FailureReason; screenshotPath: string | null };
-type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null };
+type SuperhumanSendBaseline = {
+	provider: "superhuman";
+	document: string;
+	taskId: string | null;
+	userText: string;
+	baselineUserCount: number;
+	baselineLastAssistantKey: string | null;
+};
+type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null } &
+	Partial<SuperhumanSendBaseline>;
 type ApprovalFailure = {
 	state: "failed";
 	reason: "approval_requested" | "approval_mode_changed";
@@ -168,6 +177,9 @@ export type SentChat = {
 	baselineAssistantKeys: string[];
 	userText: string;
 };
+type WaitReceipt = Omit<SentChat, "visibility"> | (
+	{ state: "uncertain"; reason: "send_unconfirmed" } & SuperhumanSendBaseline
+);
 export type DoneChat = { state: "done"; userKey: string; assistantKey: string; text: string };
 
 type TurnRole = "user" | "assistant";
@@ -360,7 +372,7 @@ export function chatDom(
 			?? modes[0];
 		const approvalMode = mode?.getAttribute("aria-label")?.slice(superhuman.modePrefix.length) ?? null;
 		const lastUser = observed.filter(({ role }) => role === "user").at(-1)?.node;
-		approval = { approvalMode };
+		approval = { approvalMode, taskId: taskId ?? null };
 		if (lastUser && thread) {
 			for (const control of thread.querySelectorAll(superhuman.controls)) {
 				// DOCUMENT_POSITION_FOLLOWING is 4. Exclude controls inside the prompt itself.
@@ -407,6 +419,10 @@ async function failure(page: ChatPage, reason: FailureReason): Promise<Failure> 
 	return { state: "failed", reason, screenshotPath: await evidence(page) };
 }
 
+function normalizePrompt(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
 export async function sendChat(
 	page: ChatPage,
 	prompt: string,
@@ -415,6 +431,7 @@ export async function sendChat(
 	let dispatchedVisibility: ChatVisibility | undefined;
 	let typedIn: string | undefined;
 	let lastSnapshot: ChatSnapshot | undefined;
+	let goBaseline: SuperhumanSendBaseline | undefined;
 	const observe = async () => {
 		lastSnapshot = await page.observe();
 		return lastSnapshot;
@@ -438,7 +455,7 @@ export async function sendChat(
 		};
 		if (reason === "send_unconfirmed") {
 			timing.trace?.("uncertain", receipt.visibility ?? undefined);
-			return { state: "uncertain", reason, ...receipt };
+			return { state: "uncertain", reason, ...receipt, ...goBaseline };
 		}
 		timing.trace?.(reason);
 		timing.trace?.("failed", receipt.visibility ?? undefined);
@@ -498,6 +515,16 @@ export async function sendChat(
 		const deadline = timing.now() + (timing.timeoutMs ?? 60_000);
 		timing.trace?.("dispatch_started");
 		dispatchedVisibility = ready.visibility;
+		if (ready.superhuman) {
+			goBaseline = {
+				provider: "superhuman",
+				document: ready.document,
+				taskId: ready.superhuman.taskId,
+				userText: prompt,
+				baselineUserCount: ready.users.length,
+				baselineLastAssistantKey: ready.assistants.at(-1)?.key ?? null,
+			};
+		}
 		try {
 			await page.dispatch(ready.action, prompt, ready);
 			timing.trace?.("dispatch_acknowledged");
@@ -519,9 +546,17 @@ export async function sendChat(
 			)
 				break;
 			const newest = current.users.at(-1);
-			if (!before.dots && current.users.filter(({ key }) => !priorUsers.includes(key)).length > 1)
+			if (goBaseline) {
+				if (!current.superhuman || (goBaseline.taskId && current.superhuman.taskId !== goBaseline.taskId) ||
+					current.users.length > goBaseline.baselineUserCount + 1) break;
+			} else if (!before.dots && current.users.filter(({ key }) => !priorUsers.includes(key)).length > 1) {
 				break;
-			if (current.composer === "" && newest?.text === prompt && !priorUsers.includes(newest.key)) {
+			}
+			const hasEcho = newest && (goBaseline
+				? current.users.length === goBaseline.baselineUserCount + 1 &&
+					normalizePrompt(newest.text) === normalizePrompt(prompt)
+				: newest.text === prompt && !priorUsers.includes(newest.key));
+			if (current.composer === "" && newest && hasEcho) {
 				timing.trace?.("sent");
 				return {
 					state: "sent",
@@ -551,7 +586,7 @@ function canSettleReply(snapshot: ChatSnapshot, reply: Turn): boolean {
 
 export async function waitChat(
 	page: ChatPage,
-	sent: Omit<SentChat, "visibility">,
+	sent: WaitReceipt,
 	options: Timing & {
 		onReplying?: (assistantKey: string) => void;
 	} = defaultTiming,
@@ -571,6 +606,7 @@ export async function waitChat(
 	let approvalMode: string | null | undefined;
 	const poll = async (): Promise<WaitResult> => {
 		let replying = false;
+		let userKey = sent.state === "sent" ? sent.userKey : undefined;
 		let stable: { key: string; text: string; since: number } | undefined;
 		try {
 			while (!expired()) {
@@ -587,16 +623,37 @@ export async function waitChat(
 						return { state: "failed", reason: "approval_mode_changed", screenshotPath: null };
 				}
 				const user = current.users.at(-1);
-				if (current.dots && !current.users.some(({ key }) => key === sent.userKey)) {
+				if (sent.state === "uncertain") {
+					if (!current.superhuman || (sent.taskId && current.superhuman.taskId !== sent.taskId))
+						return failure(page, "target_changed");
+					if (!userKey && current.users.length <= sent.baselineUserCount) {
+						await options.pause();
+						continue;
+					}
+					if (current.users.length !== sent.baselineUserCount + 1 || !user)
+						return failure(page, "turn_changed");
+					const predecessor = current.assistants.filter(({ position }) => position < user.position).at(-1);
+					if ((predecessor?.key ?? null) !== sent.baselineLastAssistantKey)
+						return failure(page, "turn_changed");
+					if (!userKey && current.composer !== "") {
+						await options.pause();
+						continue;
+					}
+					userKey ??= user.key;
+				}
+				if (current.dots && !current.users.some(({ key }) => key === userKey)) {
 					// The virtualized list can temporarily unmount the confirmed user turn.
 					stable = undefined;
 					await options.pause();
 					continue;
 				}
-				if (!user || user.key !== sent.userKey || user.text !== sent.userText)
+				const matchesPrompt = user && (current.superhuman
+					? normalizePrompt(user.text) === normalizePrompt(sent.userText)
+					: user.text === sent.userText);
+				if (!user || user.key !== userKey || !matchesPrompt)
 					return failure(page, "turn_changed");
-				const followsUser = ({ key, position }: Turn) =>
-					position > user.position && !sent.baselineAssistantKeys.includes(key);
+				const followsUser = ({ key, position }: Turn) => position > user.position &&
+					(sent.state === "sent" ? !sent.baselineAssistantKeys.includes(key) : key !== sent.baselineLastAssistantKey);
 				const following = current.dots
 					? current.assistants.slice(-1)
 					: current.assistants.filter(({ position }) => position > user.position);
@@ -624,7 +681,7 @@ export async function waitChat(
 					} else if (now - stable.since >= (options.stableMs ?? TURN_STABLE_MS)) {
 						return {
 							state: "done",
-							userKey: sent.userKey,
+							userKey: user.key,
 							assistantKey: reply.key,
 							text: reply.text,
 						};

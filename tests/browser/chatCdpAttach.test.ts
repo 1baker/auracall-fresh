@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { assert, beforeEach, expect, test, vi } from "vitest";
@@ -556,11 +558,41 @@ test("Superhuman targets accept the root and exact task routes only", () => {
 	]) expect(() => parseChatTarget(target)).toThrow();
 });
 
-test.each(["new", "current", "task"] as const)(
+async function goFixtureCli(action: "send" | "wait", content: string) {
+	const dir = mkdtempSync(join(tmpdir(), "chat-cdp-go-test-"));
+	const file = join(dir, "input");
+	const argv = process.argv;
+	const exitCode = process.exitCode;
+	const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
+	const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+	try {
+		writeFileSync(file, content);
+		vi.resetModules();
+		process.exitCode = undefined;
+		process.argv = ["node", "chat-cdp", action, ...(action === "send"
+			? ["--trace", "--provider", "superhuman", "--target", "current", "--prompt-file", file]
+			: ["--receipt", file])];
+		await import("../../bin/chat-cdp.js");
+		expect(stdout).toHaveBeenCalledOnce();
+		return {
+			verdict: JSON.parse(stdout.mock.calls[0][0]),
+			trace: stderr.mock.calls.map(([line]) => JSON.parse(line).stage).filter(Boolean),
+		};
+	} finally {
+		process.argv = argv;
+		process.exitCode = exitCode;
+		stdout.mockRestore();
+		stderr.mockRestore();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test.each(["new", "current", "task", "uncertain"] as const)(
 	"Superhuman uses native textarea input and only clicks Send on the %s target",
 	async (target) => {
-		let location = target === "current" ? goUrl : new URL(goRoot);
-		cdp.list.mockResolvedValue([tab, { ...tab, url: location.href }]);
+		const existing = target === "current" || target === "uncertain";
+		let location = existing ? goUrl : new URL(goRoot);
+		cdp.list.mockResolvedValue([{ ...tab, id: "other" }, { ...tab, url: location.href }]);
 		const { document, window } = parseHTML(
 			readFileSync(new URL("../fixtures/chat-cdp/superhuman-two-exchanges.html", import.meta.url), "utf8"),
 		);
@@ -570,6 +602,11 @@ test.each(["new", "current", "task"] as const)(
 		const thread = document.querySelector('[data-testid="chat-messages"]');
 		assert(composer && send && thread);
 		if (target === "new") thread.innerHTML = "";
+		if (existing) {
+			thread.querySelector('[data-message-id="20000000-0000-4000-8000-000000000002"]')?.remove();
+			thread.querySelectorAll('[data-testid="UserChatMessage"]')[1]?.remove();
+			Object.defineProperty(document, "visibilityState", { value: "hidden" });
+		}
 		const visibleRect = () => ({ width: 10, height: 10 });
 		for (const node of document.querySelectorAll("*")) {
 			Object.defineProperty(node, "getBoundingClientRect", { value: visibleRect });
@@ -583,6 +620,7 @@ test.each(["new", "current", "task"] as const)(
 			inputs.push(composer.value);
 			send.removeAttribute("disabled");
 		});
+		let appendLateEcho: (() => void) | undefined;
 		send.click = () => {
 			clicks.push("Send message");
 			location = goUrl;
@@ -590,9 +628,22 @@ test.each(["new", "current", "task"] as const)(
 			send.setAttribute("disabled", "");
 			const user = document.createElement("div");
 			user.setAttribute("data-testid", "UserChatMessage");
-			user.textContent = "Fixture prompt";
+			user.textContent = existing ? "  Fixture\n   prompt  " : "Fixture prompt";
 			Object.defineProperty(user, "getBoundingClientRect", { value: visibleRect });
-			thread.append(user);
+			if (existing) {
+				const appendEcho = () => {
+					thread.innerHTML += `<div data-testid="UserChatMessage">${user.textContent}</div>
+					<div data-testid="AssistantChatMessage" data-message-id="20000000-0000-4000-8000-000000000002"
+						data-message-state="final"><p>Second answer</p></div>`;
+					for (const node of thread.querySelectorAll("*")) {
+						Object.defineProperty(node, "getBoundingClientRect", { value: visibleRect });
+					}
+				};
+				if (target === "uncertain") appendLateEcho = appendEcho;
+				else appendEcho();
+			} else {
+				thread.append(user);
+			}
 		};
 		let timeOrigin = 123;
 		const navigate = vi.fn(async ({ url }: { url: string }) => {
@@ -602,7 +653,7 @@ test.each(["new", "current", "task"] as const)(
 		});
 		const key = vi.fn();
 		const insert = vi.fn();
-		const screenshot = vi.fn();
+		const screenshot = vi.fn().mockRejectedValue(new Error("Fixture does not take screenshots"));
 		cdp.attach.mockResolvedValue({
 			close: vi.fn().mockResolvedValue(undefined),
 			Page: { navigate, captureScreenshot: screenshot },
@@ -622,30 +673,76 @@ test.each(["new", "current", "task"] as const)(
 			},
 			Input: { insertText: insert, dispatchKeyEvent: key },
 		});
-		let elapsed = 0;
-		const result = await withChatCdpPage({
-			port: 9333, provider: "superhuman", target: target === "task" ? parseChatTarget(goPath) : target,
-		}, async (page) => {
-			const sent = await sendChat(page, "Fixture prompt", {
-				now: () => elapsed, pause: async () => { elapsed += 100; }, timeoutMs: 500,
+		if (target === "current") {
+			const { verdict, trace } = await goFixtureCli("send", "Fixture prompt");
+			expect(trace).toEqual([
+				"validating", "attaching", "observing", "typing", "typed", "waiting_for_send",
+				"send_ready", "dispatch_started", "dispatch_acknowledged", "confirming", "sent",
+			]);
+			expect(verdict).toMatchObject({ state: "sent", action: "click", userKey: `${goPath.split("/").at(-1)}:2` });
+			const clock = vi.spyOn(performance, "now");
+			let elapsed = 0;
+			clock.mockImplementation(() => { elapsed += 5000; return elapsed; });
+			try {
+				expect((await goFixtureCli("wait", JSON.stringify(verdict))).verdict).toMatchObject({
+					state: "done", text: "Second answer", approval_mode: "Ask for approval",
+				});
+			} finally {
+				clock.mockRestore();
+			}
+		} else {
+			let elapsed = 0;
+			const result = await withChatCdpPage({
+				port: 9333,
+				provider: "superhuman",
+				target: target === "task" ? parseChatTarget(goPath) : target === "uncertain" ? "current" : target,
+			}, async (page) => {
+				const sent = await sendChat(page, "Fixture prompt", {
+					now: () => elapsed, pause: async () => { elapsed += 100; }, timeoutMs: 500,
+				});
+				const inspected = await page.inspect();
+				expect(inspected.filter(({ role }) => role === "user").at(-1)).toEqual({
+					role: "user", keys: [{ name: "data-testid", value: "UserChatMessage" }], textNodeCount: 1,
+				});
+				return sent;
 			});
-			const inspected = await page.inspect();
-			expect(inspected.at(-1)).toEqual({
-				role: "user", keys: [{ name: "data-testid", value: "UserChatMessage" }], textNodeCount: 1,
-			});
-			return sent;
-		});
-		expect(result).toMatchObject({
-			state: "sent",
-			action: "click",
-			userKey: `${goPath.split("/").at(-1)}:${target === "new" ? 0 : 4}`,
-		});
+			if (target === "uncertain") {
+				expect(result).toMatchObject({
+					state: "uncertain", reason: "send_unconfirmed", baselineUserCount: 1,
+					baselineLastAssistantKey: "10000000-0000-4000-8000-000000000001",
+				});
+				const { baselineLastAssistantKey: _missing, ...incomplete } = result as {
+					baselineLastAssistantKey: string;
+				};
+				const attaches = cdp.attach.mock.calls.length;
+				expect((await goFixtureCli("wait", JSON.stringify({ ...incomplete, tabId: tab.id, port: 9333 }))).verdict)
+					.toMatchObject({ state: "failed", reason: "invalid_receipt" });
+				expect(cdp.attach.mock.calls).toHaveLength(attaches);
+				assert(appendLateEcho);
+				appendLateEcho();
+				const clock = vi.spyOn(performance, "now");
+				clock.mockImplementation(() => { elapsed += 5000; return elapsed; });
+				try {
+					expect((await goFixtureCli("wait", JSON.stringify({ ...result, tabId: tab.id, port: 9333 }))).verdict)
+						.toMatchObject({ state: "done", text: "Second answer", approval_mode: "Ask for approval" });
+				} finally {
+					clock.mockRestore();
+				}
+			} else {
+				expect(result).toMatchObject({
+					state: "sent",
+					action: "click",
+					userKey: `${goPath.split("/").at(-1)}:${target === "new" ? 0 : 4}`,
+				});
+			}
+		}
 		expect(inputs).toEqual(["Fixture prompt"]);
 		expect(clicks).toEqual(["Send message"]);
 		expect(insert).not.toHaveBeenCalled();
 		expect(key).not.toHaveBeenCalled();
-		expect(screenshot).not.toHaveBeenCalled();
-		if (target === "current") expect(navigate).not.toHaveBeenCalled();
+		if (target === "uncertain") expect(screenshot).toHaveBeenCalledOnce();
+		else expect(screenshot).not.toHaveBeenCalled();
+		if (existing) expect(navigate).not.toHaveBeenCalled();
 		else expect(navigate).toHaveBeenCalledExactlyOnceWith({ url: target === "new" ? goRoot : goUrl.href });
 	},
 );

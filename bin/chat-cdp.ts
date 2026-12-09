@@ -15,6 +15,21 @@ const sent = z.object({
 	tabId: z.string().min(1),
 	port: z.number().int().min(1).max(65_535),
 });
+const waitReceipt = z.discriminatedUnion("state", [
+	sent,
+	z.object({
+		state: z.literal("uncertain"),
+		reason: z.literal("send_unconfirmed"),
+		provider: z.literal("superhuman"),
+		document: z.string().min(1),
+		taskId: z.string().uuid().nullable(),
+		userText: z.string().min(1),
+		baselineUserCount: z.number().int().nonnegative(),
+		baselineLastAssistantKey: z.string().min(1).nullable(),
+		tabId: z.string().min(1),
+		port: z.number().int().min(1).max(65_535),
+	}),
+]);
 const done = z.object({
 	state: z.literal("done"),
 	userKey: z.string().min(1),
@@ -73,10 +88,13 @@ const sendCommand = program.command("send")
 	});
 
 program.command("wait")
-	.requiredOption("--receipt <file>", "JSON output from a confirmed send")
+	.requiredOption("--receipt <file>", "JSON receipt from send")
 	.action(async (options: { receipt: string }) => {
-		const receipt = sent.parse(await readJson(options.receipt));
-		const result = await withChatCdpPage({ port: receipt.port, target: "current", tabId: receipt.tabId },
+		const receipt = waitReceipt.parse(await readJson(options.receipt));
+		const result = await withChatCdpPage({
+			port: receipt.port, target: "current", tabId: receipt.tabId,
+			provider: receipt.state === "uncertain" ? receipt.provider : undefined,
+		},
 			(page) => waitChat(page, receipt, {
 				...timing,
 				onReplying: (assistantKey) => console.error(JSON.stringify({ state: "replying", assistantKey })),

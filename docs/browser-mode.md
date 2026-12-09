@@ -388,9 +388,9 @@ the same tab, then print the reply from the completed receipt. Progress events
 go to stderr and the final JSON receipt goes to stdout.
 
 A `sent` receipt requires both an empty composer and a new user turn matching
-the prompt. Run `wait` only after receiving `sent`. If the outcome is
-`uncertain`, inspect the specified local screenshot and the tab before taking
-another action. After typing, the command allows up to 30 seconds for Send
+the prompt. Use a `sent` receipt or a Superhuman Go receipt with the baseline
+described below to run `wait`. If the outcome is `uncertain`, review the
+available evidence before taking another action. After typing, the command allows up to 30 seconds for Send
 readiness. It clicks an enabled Send button once even when the selected tab is
 hidden. Enter is a fallback for a visible tab with no Send button. If readiness
 expires before dispatch, it reports `failed` with
@@ -414,7 +414,12 @@ root, or the exact `/tasks/<uuid>` path or URL for a task. The command uses
 the textarea's native setter, emits an input event and dispatches through
 `Send message`. User turn IDs combine the task UUID and zero-based DOM
 turn index. Assistant IDs come from `data-message-id`. A reply can settle
-once its state is `final` and Send is idle.
+once its state is `final` and Send is idle. Go confirms dispatch when the
+composer clears and the user-turn count grows by one with a matching prompt
+after whitespace normalization. If confirmation times out after dispatch,
+the Go receipt carries the document, task when known, prompt, baseline user
+count and last assistant ID. `wait` can use that receipt to observe the late
+echo and pair its reply without dispatching again.
 
 Go's `wait` records the observed `approval_mode` and stops with
 `approval_mode_changed` when it cannot verify `Ask for approval`. A visible,

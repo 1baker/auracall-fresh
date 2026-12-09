@@ -1017,3 +1017,26 @@ test("Superhuman stops if the approval mode changes during wait", async () => {
 	expect(page.screenshot).not.toHaveBeenCalled();
 	expect(page.dispatch).not.toHaveBeenCalled();
 });
+
+test.each([
+	{ userText: "Different question", baselineUserCount: 1, baselineLastAssistantKey: goReceipt.baselineAssistantKeys[0] },
+	{ userText: "Second question", baselineUserCount: 1, baselineLastAssistantKey: "different-assistant" },
+	{ userText: "Second question", baselineUserCount: 0, baselineLastAssistantKey: null },
+])("Superhuman refuses to pair an uncertain receipt with a mismatched echo or baseline", async (baseline) => {
+	const { document, visible } = fixture("superhuman-two-exchanges");
+	Object.defineProperty(document, "URL", { value: `https://go.superhuman.com/tasks/${goTask}` });
+	const dispatch = vi.fn();
+	const result = await waitChat({
+		observe: async () => snapshotChat(document, visible, "document", false, "superhuman"),
+		type: vi.fn(), dispatch, screenshot: vi.fn().mockResolvedValue(null),
+	}, {
+		state: "uncertain",
+		reason: "send_unconfirmed",
+		provider: "superhuman",
+		document: "document",
+		taskId: goTask,
+		...baseline,
+	});
+	expect(result).toMatchObject({ state: "failed", reason: "turn_changed" });
+	expect(dispatch).not.toHaveBeenCalled();
+});

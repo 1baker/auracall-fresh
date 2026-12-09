@@ -1,3 +1,10 @@
+## 2026-12-08 — Confirm Superhuman sends across transcript re-renders
+
+Go can render prompt whitespace differently after clearing the composer. The
+send receipt checks for exactly one new user turn with matching normalized
+text. A dispatched but unconfirmed send retains the baseline so wait can
+validate a late echo and pair a reply without issuing another send.
+
 ## 2026-12-08 — Stop Superhuman Go waits at unknown controls
 
 The `chat-cdp` Go provider treats any visible, enabled control after the
