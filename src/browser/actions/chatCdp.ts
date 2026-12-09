@@ -189,6 +189,8 @@ const GO_POLL_MS = 250;
 const HIDDEN_FRAME_INTERVAL_MS = 1000;
 const WAIT_TIMEOUT_MS = 120_000;
 const TURN_STABLE_MS = 5_000;
+const HIDDEN_GO_TURNS_STABLE_MS = 3_000;
+const READ_TURNS_TIMEOUT_MS = 30_000;
 
 export type SentChat = {
 	state: "sent";
@@ -466,7 +468,7 @@ async function failure(page: ChatPage, reason: FailureReason): Promise<Failure> 
 	return { state: "failed", reason, screenshotPath: await evidence(page) };
 }
 
-function hiddenFramePoll(page: ChatPage, timing: Timing, deadline: number) {
+function hiddenFramePoll(page: Pick<ChatPage, "forceFrame">, timing: Timing, deadline: number) {
 	let nextFrameAt = timing.now() + HIDDEN_FRAME_INTERVAL_MS;
 	let count = 0;
 	return async (visibility: ChatVisibility) => {
@@ -810,12 +812,12 @@ type ReadTurnsResult =
 
 /** Read a batch from one document without advancing past a partially rendered turn. */
 export async function readChatTurns(
-	page: Pick<ChatPage, "observe">,
+	page: Pick<ChatPage, "observe" | "forceFrame">,
 	since: string,
 	role: TurnRole,
 	options: Timing = defaultTiming,
 ): Promise<ReadTurnsResult> {
-	const timeoutMs = options.timeoutMs ?? WAIT_TIMEOUT_MS;
+	const timeoutMs = Math.min(options.timeoutMs ?? READ_TURNS_TIMEOUT_MS, READ_TURNS_TIMEOUT_MS);
 	const deadline = options.now() + timeoutMs;
 	const timeout = { state: "failed", reason: "wait_timeout" } as const;
 	let stopped = false;
@@ -827,6 +829,7 @@ export async function readChatTurns(
 		}, timeoutMs);
 	});
 	const expired = () => stopped || options.now() >= deadline;
+	const forceHiddenFrame = hiddenFramePoll(page, options, deadline);
 	const poll = async (): Promise<ReadTurnsResult> => {
 		let document: string | undefined;
 		let stable: { turns: CompleteTurn[]; since: number } | undefined;
@@ -866,6 +869,10 @@ export async function readChatTurns(
 				if (!last) return { turns, cursor: cursor.key };
 
 				const now = options.now();
+				// Leave time for a frame and resampling within the hidden Go CLI target.
+				const stableMs = options.stableMs ?? (
+					current.superhuman && current.visibility === "hidden" ? HIDDEN_GO_TURNS_STABLE_MS : TURN_STABLE_MS
+				);
 				if (
 					!stable ||
 					stable.turns.length !== turns.length ||
@@ -874,11 +881,13 @@ export async function readChatTurns(
 					)
 				) {
 					stable = { turns, since: now };
-				} else if (now - stable.since >= (options.stableMs ?? TURN_STABLE_MS)) {
+				} else if (now - stable.since >= stableMs) {
 					return { turns, cursor: last.id };
 				}
 			}
-			await options.pause();
+			await forceHiddenFrame(current.visibility);
+			if (expired()) break;
+			await options.pause(deadline - options.now());
 		}
 		return timeout;
 	};

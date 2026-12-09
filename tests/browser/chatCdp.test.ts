@@ -613,6 +613,30 @@ test("turns stops before an incomplete assistant turn, even if a later turn is c
 	});
 });
 
+test("turns fails at 30 seconds even while an observation is stalled", async () => {
+	vi.useFakeTimers();
+	try {
+		const observe = vi.fn(() => new Promise<never>(() => {}));
+		const finished = vi.fn();
+		const result = readChatTurns({ observe }, "cursor", "assistant", {
+			now: () => Date.now(),
+			pause: async () => {},
+			timeoutMs: 60_000,
+		}).then(finished);
+
+		await vi.advanceTimersByTimeAsync(29_999);
+		expect(observe).toHaveBeenCalledOnce();
+		expect(finished).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(finished).toHaveBeenCalledExactlyOnceWith({
+			state: "failed", reason: "wait_timeout",
+		});
+		await result;
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
 test.each(["hidden", "unmounted"])("turns fails closed if the cursor is %s", async (since) => {
 	const { document, visible } = fixture("derpy-turns");
 	await expect(
