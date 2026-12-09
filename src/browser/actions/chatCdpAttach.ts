@@ -230,11 +230,12 @@ export async function withChatCdpPage<T>(
 				const popovers = controlledId ? [document.getElementById(controlledId)].filter(Boolean) :
 					[...document.querySelectorAll(popupSelector)].filter(node => !node.parentElement?.closest(popupSelector));
 				const expanded = button?.getAttribute("aria-expanded") === "true";
-				// A focusable Radix slider thumb can have no layout box. Use the
-				// button's open state and the slider's own DOM visibility.
+				// The owned Radix thumb can have no layout box and can be
+				// excluded from the accessibility tree while still accepting focus.
 				const sliders = expanded
 					? popovers.flatMap(popup => [...popup.querySelectorAll('[role="slider"]')].filter(node =>
-						!node.closest("[hidden], [inert], [aria-hidden=true]") &&
+						!node.closest("[hidden], [inert]") &&
+						(controlledId || !node.closest("[aria-hidden=true]")) &&
 						getComputedStyle(node).visibility === "visible" && getComputedStyle(node).display !== "none"))
 					: [];
 				const slider = sliders.length === 1 ? sliders[0] : null;

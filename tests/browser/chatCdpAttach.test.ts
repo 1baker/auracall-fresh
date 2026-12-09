@@ -884,6 +884,9 @@ test.each([
 	{ scenario: "already at requested effort", start: 2, moves: [], final: 2 },
 	{ scenario: "live sentence and persistent quota banner", live: true, quota: true, moves: [-1, -1, 1, 1], final: 4 },
 	{ scenario: "quota banner alone cannot explain an immobile slider", quota: true, blocked: true, reason: "effort_unconfirmed", moves: [-1], final: 4 },
+	{ scenario: "hidden slider inside the controlled popover", suppressed: "hidden", reason: "effort_unavailable", moves: [], final: 4 },
+	{ scenario: "inert slider inside the controlled popover", suppressed: "inert", reason: "effort_unavailable", moves: [], final: 4 },
+	{ scenario: "aria-hidden fallback slider without aria-controls", suppressed: "aria-hidden", reason: "effort_unavailable", moves: [], final: 4 },
 	{ scenario: "missing level", missing: true, reason: "effort_unavailable", moves: [], final: 4 },
 	{ scenario: "quota blocks requested position", quota: true, blocked: true, locked: true, reason: "effort_unavailable", moves: [-1], final: 4 },
 	{ scenario: "stale visible label", stale: true, reason: "effort_unconfirmed", moves: [-1], final: 3 },
@@ -918,7 +921,15 @@ test.each([
 		button.removeAttribute("aria-controls");
 		slider.parentElement!.setAttribute("data-model-picker-view", "simple");
 	}
-	if (fixture.live) popup.append(status);
+	if (fixture.live) {
+		popup.append(status);
+		slider.setAttribute("aria-hidden", "true");
+		slider.setAttribute("tabindex", "-1");
+		slider.setAttribute("aria-orientation", "horizontal");
+		slider.setAttribute("data-orientation", "horizontal");
+		slider.setAttribute("data-radix-collection-item", "");
+		slider.setAttribute("style", "transform: translateX(-50%)");
+	}
 	show(fixture.start ?? 4);
 	if (fixture.quota) popup.querySelector("p")!.textContent = "Usage limit reached";
 	if (fixture.locked) {
@@ -926,6 +937,10 @@ test.each([
 		tick.setAttribute("data-value", "2");
 		tick.setAttribute("aria-disabled", "true");
 		popup.querySelector('[role="menu"]')!.append(tick);
+	}
+	if (fixture.suppressed) {
+		slider.parentElement!.setAttribute(fixture.suppressed, "true");
+		if (fixture.suppressed === "aria-hidden") button.removeAttribute("aria-controls");
 	}
 	if (fixture.missing) slider.remove();
 	let opensAt = 0;
