@@ -1,3 +1,12 @@
+## 2026-12-09 · #1967 composer selection
+
+ChatGPT Pro is available with explicit max for the final iteration. Claude
+model selection uses mouse input and checks the selected model before effort.
+Source fixtures cover selection and refusal. At the first frozen head the PM
+verified Pro live and found Fable under More models. The adapter now checks
+that submenu and normalizes the trailing icon glyph seen in the live menu.
+The PM will inspect normalized controls before rechecking the Claude send.
+
 ## 2026-12-09 — Verify live ChatGPT drag and repair Claude.ai send confirmation
 
 [#1950](https://github.com/1baker/work-tracker/issues/1950) exercised the

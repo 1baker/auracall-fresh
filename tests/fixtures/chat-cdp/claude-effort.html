@@ -1,7 +1,19 @@
 <button aria-label="Model: Opus 5.5 Medium">Opus 5.5 Medium</button>
-<div role="menu" hidden>
-  <div role="menuitemradio" aria-checked="true">Opus 5.5</div>
-  <div role="menuitem" aria-haspopup="menu">Effort / Medium ›</div>
+<div id="base-ui-model-menu" role="menu" hidden>
+  <div role="menuitemradio" aria-checked="true">Opus 5.5
+</div>
+  <div role="menuitem" aria-haspopup="menu">Effort
+High
+</div>
+  <div role="menuitem" aria-haspopup="menu" aria-controls="more-models">More models
+</div>
+</div>
+<div id="more-models" role="menu" hidden>
+  <div role="menuitemradio" aria-checked="false">Fable​ 5.2
+</div>
+  <div role="menuitemradio" aria-checked="false">Sonnet 5.5</div>
+  <div role="menuitemradio" aria-checked="false">Haiku 5.5</div>
+  <div role="menuitemradio" aria-checked="false">Opus 4.8</div>
 </div>
 <div role="menu" hidden>
   <div role="menuitemradio" aria-checked="false">Low</div>

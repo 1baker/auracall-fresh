@@ -6,8 +6,10 @@ import CDP from "../cdp.js";
 import { withCdpCommandTimeout } from "../../../packages/browser-service/src/guardedCdp.js";
 import {
 	CHAT_CDP_PROVIDERS,
+	CLAUDE_MODELS,
 	type ChatCdpProvider,
 	type EffortResult,
+	type ModelStep,
 	chatDom,
 	findChatTurns,
 	inspectChatTurns,
@@ -23,6 +25,12 @@ const CLAUDE_PATH = /^(?:\/new|\/chat\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{1
 const SUPERHUMAN = CHAT_CDP_PROVIDERS.superhuman.origin;
 const SUPERHUMAN_TASK = /^\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
 const HOST = "127.0.0.1";
+
+type ClaudeMenuItem = { role: "menuitem" | "menuitemradio"; text: string };
+type AttachedChatPage = ChatPage & {
+	inspect(): Promise<ChatTurnStructure[]>;
+	inspectMenu(): Promise<ClaudeMenuItem[]>;
+};
 
 export type ChatTarget = "current" | "new" | URL;
 
@@ -96,7 +104,7 @@ function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatD
 /** Attach to a single existing page. Releasing the client only disconnects its socket. */
 export async function withChatCdpPage<T>(
 	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider },
-	use: (page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> }, tabId: string) => Promise<T>,
+	use: (page: AttachedChatPage, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const target = typeof options.target === "string" ? options.target : parseChatTarget(options.target.href);
 	const targetProvider = typeof target === "string" ? undefined : providerOf(target.href);
@@ -122,7 +130,7 @@ export async function withChatCdpPage<T>(
 	if (targets.length !== 1)
 		throw new ChatCdpCommandError(
 			targets.length ? "ambiguous_target" : "target_not_found",
-			"Expected exactly one matching chat page. Choose its ID with --tab.",
+			"Expected exactly one matching chat page. Supply the full CDP page ID with --tab.",
 		);
 	const tab = targets[0];
 	const provider = providerOf(tab.url)!;
@@ -159,8 +167,9 @@ export async function withChatCdpPage<T>(
 	};
 	type Point = { x: number; y: number };
 	const mouseMove = (point: Point) => command(() => client.Input.dispatchMouseEvent({ type: "mouseMoved", ...point }));
-	const mouseGesture = async (start: Point, end?: Point) => {
+	const mouseGesture = async (start: Point, end?: Point, hoverMs = 0) => {
 		await mouseMove(start);
+		if (hoverMs) await delay(hoverMs);
 		await command(() => client.Input.dispatchMouseEvent({
 			type: "mousePressed", ...start, button: "left", buttons: 1, clickCount: 1,
 		}));
@@ -210,7 +219,7 @@ export async function withChatCdpPage<T>(
 		let buttonEnabled = false;
 		let snapshot = {
 			expanded: false, sliderFound: false, value: null as number | null,
-			proven: false, locked: false, start: null as Point | null, end: null as Point | null,
+			proven: false, locked: false, limited: false, start: null as Point | null, end: null as Point | null,
 		};
 		const report = () => probe?.({
 			mode, sessionFound, buttonVisible, buttonEnabled,
@@ -272,6 +281,8 @@ export async function withChatCdpPage<T>(
 					slider.getAttribute("aria-valuemax") === "4" ? Number(raw) : null;
 				const labels = [...popup?.querySelectorAll("*") ?? []].filter(node =>
 					visible(node) && (node.getAttribute("role") === "status" || !node.children.length));
+				const limited = ${target === 4} && labels.some(node =>
+					/^Usage limit reached\\b/i.test((node.textContent ?? "").trim()));
 				const positions = new Set(labels.flatMap(node => {
 					const match = (node.textContent ?? "").trim().match(/(?:^|[,\\s])([1-5])\\s+of\\s+5(?:$|[.!?](?:\\s|$))/i);
 					return match ? [Number(match[1])] : [];
@@ -289,7 +300,7 @@ export async function withChatCdpPage<T>(
 					end = { x: xAt(${target}), y };
 				}
 				return { expanded, sliderFound: Boolean(slider), value, proven: value !== null && positions.size === 1 && positions.has(value + 1),
-					locked, start, end };
+					locked, limited, start, end };
 			`, "() => null");
 				return snapshot;
 			};
@@ -313,11 +324,14 @@ export async function withChatCdpPage<T>(
 					if (mode === "set") previous = current.value;
 					await mouseGesture(current.start, current.end);
 					const next = await sample(target);
-					if (next.value === current.value && next.locked) return fail("target_locked", "effort_unavailable");
+					if (next.value === current.value && next.locked) {
+						return next.limited ? fail("usage_limit", "effort_limited") : fail("target_locked", "effort_unavailable");
+					}
 					if (!next.proven || next.value !== target) return fail("drag_unconfirmed");
 					current = next;
 				}
 				if (current.value !== target) return fail("target_unconfirmed");
+				if (current.limited && (mode === "set" || mode === "verify")) return fail("usage_limit", "effort_limited");
 				branch = "confirmed";
 				return {};
 			};
@@ -350,27 +364,147 @@ export async function withChatCdpPage<T>(
 		report();
 		return { ...result, previous };
 	};
+	const claudeControls = `
+		const only = nodes => nodes.length === 1 ? nodes[0] : null;
+		const eligible = node => visible(node) && !node.matches('[disabled], [aria-disabled="true"], [data-disabled]');
+		const button = only([...document.querySelectorAll('button[aria-label^="Model: "]')].filter(eligible));
+		const rawText = node => node.innerText ?? node.textContent ?? "";
+		const normalize = value => value.replace(/[\\uE000-\\uF8FF\\u200B-\\u200D\\uFEFF]/g, "").replace(/\\s+/g, " ").trim();
+		const text = node => normalize(rawText(node));
+		const modelName = node => normalize(rawText(node).trimStart().split(/\\r?\\n/, 1)[0]);
+		const label = button?.getAttribute("aria-label").slice("Model: ".length);
+		const suffix = label?.match(/(?:\\s*[·|]\\s*|\\s+)(Extra|Low|Medium|High|Max)$/);
+		const effortLabel = suffix?.[1] ?? "";
+		const current = suffix ? label.slice(0, suffix.index).trim() : label;
+	`;
+	const scanClaudeMenu = (name?: string, originalDocument?: string, expectedUrl?: string) => evaluate<{ url: string; document: string; current: string | null; button: Point | null;
+			menuOpen: boolean; menuCount: number; item: Point | null; more: Point | null; checked: boolean; items: ClaudeMenuItem[] }>(`
+			if ((${JSON.stringify(originalDocument)} !== undefined && identity !== ${JSON.stringify(originalDocument)}) ||
+				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
+				throw Error("Model target changed");
+			${pointHelper}
+			${claudeControls}
+			const menus = [...document.querySelectorAll('[role="menu"]')].filter(visible);
+			const entries = [...document.querySelectorAll('[role="menu"] :is([role="menuitem"], [role="menuitemradio"])')].filter(visible);
+			const item = only(entries.filter(node => node.getAttribute("role") === "menuitemradio")
+				.filter(node => eligible(node) && modelName(node) === ${JSON.stringify(name)}));
+			const more = only([...document.querySelectorAll('[role="menu"] [role="menuitem"]')]
+				.filter(node => eligible(node) && text(node) === "More models"));
+			return { url: location.href, document: identity, current: current ?? null, button: center(button),
+				menuOpen: menus.length > 0, menuCount: menus.length, item: center(item), more: center(more),
+				checked: item?.getAttribute("aria-checked") === "true",
+				items: ${name === undefined} ? entries.map(node => ({ role: node.getAttribute("role"), text: text(node) })) : [] };
+		`, "() => null");
+	type ClaudeMenu = Awaited<ReturnType<typeof scanClaudeMenu>>;
+	const waitForClaudeMenu = async (
+		scan: () => Promise<ClaudeMenu>, url: string, predicate: (state: ClaudeMenu) => boolean,
+	) => {
+		const deadline = performance.now() + 3_000;
+		for (;;) {
+			const state = await scan();
+			if (state.url !== url) throw Error("Model menu moved");
+			if (predicate(state)) return state;
+			const remaining = deadline - performance.now();
+			if (remaining <= 0) return;
+			await delay(Math.min(100, remaining));
+		}
+	};
+	const moreModelsOpened = (state: ClaudeMenu, top: ClaudeMenu) =>
+		state.menuCount > top.menuCount || (state.menuOpen && !state.more);
+	const inspectClaudeMenu = async (): Promise<ClaudeMenuItem[]> => {
+		const unavailable = () => new ChatCdpCommandError("target_unavailable", "Claude model menu unavailable.");
+		if (provider !== "claude") throw unavailable();
+		const first = await scanClaudeMenu();
+		if (!first.button || first.menuOpen) throw unavailable();
+		const scan = () => scanClaudeMenu(undefined, first.document, first.url);
+		const waitFor = (predicate: (state: ClaudeMenu) => boolean) =>
+			waitForClaudeMenu(scan, first.url, predicate);
+		await mouseGesture(first.button);
+		try {
+			const top = await waitFor(state => state.menuOpen && state.items.length > 0);
+			if (!top) throw unavailable();
+			if (!top.more) return top.items;
+			await mouseGesture(top.more, undefined, 100);
+			const extraItems = (state: ClaudeMenu) =>
+				state.items.filter(item => !top.items.some(entry => entry.role === item.role && entry.text === item.text));
+			const opened = await waitFor(state => moreModelsOpened(state, top) && extraItems(state).length > 0);
+			if (!opened) throw unavailable();
+			return [...top.items, ...extraItems(opened)];
+		} finally {
+			const state = await scan();
+			if (state.menuOpen) {
+				if (!state.button) throw unavailable();
+				await mouseGesture(state.button);
+				if (!(await waitFor(current => !current.menuOpen))) throw unavailable();
+			}
+		}
+	};
+	let modelUrl: string | undefined;
+	const claudeModel: NonNullable<ChatPage["model"]> = async (target, originalDocument, mode) => {
+		const name = Object.hasOwn(CLAUDE_MODELS, target)
+			? CLAUDE_MODELS[target as keyof typeof CLAUDE_MODELS] : target;
+		const expectedUrl = mode === "verify" || mode === "rollback" ? modelUrl : undefined;
+		let previous: string | undefined;
+		try {
+			const first = await scanClaudeMenu(name, originalDocument, expectedUrl);
+			if (mode === "set") modelUrl = first.url;
+			if (first.button && first.current === name && !first.menuOpen) return {};
+			const scan = () => scanClaudeMenu(name, originalDocument, first.url);
+			const waitFor = (predicate: (state: ClaudeMenu) => boolean) =>
+				waitForClaudeMenu(scan, first.url, predicate);
+			try {
+				if (!first.button) return { reason: "model_unavailable", step: "button" };
+				if (mode === "verify") return { reason: "model_unconfirmed" };
+				if (!first.menuOpen) await mouseGesture(first.button);
+				const opened = await waitFor(state => state.menuOpen);
+				if (!opened) return { reason: "model_unavailable", step: "menu_open" };
+				const top = opened.item || opened.more ? opened :
+					await waitFor(state => Boolean(state.item || state.more));
+				let item = top?.item;
+				if (!item) {
+					if (!top?.more) return { reason: "model_unavailable", step: "more" };
+					await mouseGesture(top.more, undefined, 100);
+					const submenu = await waitFor(state => Boolean(state.item) || moreModelsOpened(state, top));
+					if (!submenu) return { reason: "model_unavailable", step: "more" };
+					item = submenu.item ?? (await waitFor(state => Boolean(state.item)))?.item;
+					if (!item) return { reason: "model_unavailable", step: "item" };
+				}
+				if (mode === "set" && first.current && first.current !== name) previous = first.current;
+				await mouseGesture(item, undefined, 100);
+				const closed = await waitFor(state => state.current === name && !state.menuOpen);
+				if (!closed?.button) return { previous, reason: "model_unconfirmed" };
+				await mouseGesture(closed.button);
+				const proof = await waitFor(state => state.menuCount === 1 && state.checked && state.current === name);
+				return proof ? { previous } : { previous, reason: "model_unconfirmed" };
+			} finally {
+				const state = await scan();
+				if (state.menuOpen) {
+					if (!state.button) throw Error("Claude model button unavailable during close");
+					await mouseGesture(state.button);
+					if (!(await waitFor(current => !current.menuOpen))) throw Error("Claude model menu remains open");
+				}
+			}
+		} catch {
+			return { previous, reason: "model_unconfirmed" };
+		}
+	};
 	// Keep the same effort index contract as chat-cdp. Claude's Extra is
 	// observable for restoration, while Max is never selected here.
 	const claudeLevels = ["Extra", "Low", "Medium", "High", "Max"] as const;
 	const claudeEffort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode) => {
 		const targetLabel = claudeLevels[target];
 		if (!targetLabel || targetLabel === "Max") return { reason: "effort_unavailable" };
-		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : undefined;
+		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : mode === "set" ? modelUrl : undefined;
 		const scan = () => evaluate<{ url: string; value: number; button: Point | null;
 			submenu: Point | null; option: Point | null }>(`
 			if (identity !== ${JSON.stringify(originalDocument)} ||
 				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
 				throw Error("Effort target changed");
 			${pointHelper}
-			const only = nodes => nodes.length === 1 ? nodes[0] : null;
-			const eligible = node => visible(node) && !node.matches('[disabled], [aria-disabled="true"], [data-disabled]');
-			const button = only([...document.querySelectorAll('button[aria-label^="Model: Opus 5.5 "]')].filter(eligible));
-			const label = button?.getAttribute("aria-label").slice("Model: Opus 5.5 ".length);
-			const value = ${JSON.stringify(claudeLevels)}.indexOf(label);
-			const text = node => (node.innerText ?? node.textContent ?? "").trim().replace(/\\s+/g, " ");
+			${claudeControls}
+			const value = ${JSON.stringify(claudeLevels)}.indexOf(effortLabel);
 			const submenu = only([...document.querySelectorAll('[role="menu"] [role="menuitem"]')].filter(node =>
-				eligible(node) && /^Effort(?:[\\s/]|$)/.test(text(node))));
+				eligible(node) && /^Effort(?:[\\s/|]|$)/.test(text(node))));
 			const option = only([...document.querySelectorAll('[role="menu"] [role="menuitemradio"]')].filter(node =>
 				eligible(node) && (text(node) === ${JSON.stringify(targetLabel)} ||
 					text(node) === ${JSON.stringify(targetLabel + " Recommended")})));
@@ -408,8 +542,10 @@ export async function withChatCdpPage<T>(
 			return { previous, reason: "effort_unconfirmed" };
 		}
 	};
-	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {
+	const page: AttachedChatPage = {
+		model: provider === "claude" ? claudeModel : undefined,
 		effort: provider === "chatgpt" ? effort : provider === "claude" ? claudeEffort : undefined,
+		inspectMenu: inspectClaudeMenu,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: (signal) => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };", undefined, signal),
 		type: async (prompt, identity, onInsert) => {
@@ -427,7 +563,7 @@ export async function withChatCdpPage<T>(
 			}
 			await evaluate(`
 				if (identity !== ${JSON.stringify(identity)} ||
-					(${JSON.stringify(effortUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
+					(${JSON.stringify(effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
 					throw Error("Composer changed");
 				}
 				dom.composer.focus();
@@ -460,7 +596,7 @@ export async function withChatCdpPage<T>(
 				: `JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}`;
 			await evaluate(`
 				if (identity !== ${JSON.stringify(baseline.document)} ||
-					(${JSON.stringify(effortUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl)}) || dom.action !== ${JSON.stringify(action)} ||
+					(${JSON.stringify(effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl ?? modelUrl)}) || dom.action !== ${JSON.stringify(action)} ||
 					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
 					dom.snapshot.dots !== ${baseline.dots} ||
 					dom.snapshot.superhuman?.userCount !== ${JSON.stringify(baseline.superhuman?.userCount)} ||

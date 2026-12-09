@@ -1,3 +1,13 @@
+- #1967 chat-cdp source fixtures. With a throwaway HOME, run
+  `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
+  The cases exercise mouse drag to Pro, the Pro usage limit, omitted effort,
+  Claude model radios across two menu levels, exact names, full tab ID errors,
+  delayed opening after click and hover, unavailable model steps, disabled
+  and missing models, normalized icon-bearing labels, the read-only menu
+  inspection command, promoted-model proof, cleanup after proof failure,
+  already-selected model without mouse input, model-before-effort,
+  reopen proof, and opt-in model restore. The PM owns CDP 9333 live acceptance.
+
 - Claude chat-cdp source fixtures ([#1957](https://github.com/1baker/work-tracker/issues/1957)):
   Run the chat-cdp suites below with a fresh throwaway HOME. Fixtures cover the
   Claude new and UUID chat targets, current tab selection by ID, hidden Send,
