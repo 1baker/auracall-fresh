@@ -192,6 +192,86 @@ test.each([
 	expect(bringToFront).not.toHaveBeenCalled();
 });
 
+test.each([
+	{ scenario: "verified High", level: "heavy", expected: "sent" },
+	{ scenario: "selection changes before dispatch", level: "heavy", reset: true, expected: "effort_unconfirmed" },
+	{ scenario: "Max rejected before opening the menu", level: "max", expected: "effort_unavailable" },
+] as const)("Claude effort: $scenario", async (fixture) => {
+	const html = (name: string) =>
+		readFileSync(new URL(`../fixtures/chat-cdp/${name}.html`, import.meta.url), "utf8");
+	const { document, window } = parseHTML(html("claude-composer") + html("claude-effort"));
+	const button = document.querySelector('button[aria-label^="Model:"]')!;
+	const composer = document.querySelector<HTMLElement>('[data-testid="chat-input"]')!;
+	const send = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]')!;
+	const transcript = document.querySelector('[data-testid="pane-scroller"]')!;
+	const [menu, options] = document.querySelectorAll('[role="menu"]');
+	const effortItem = menu.querySelector('[role="menuitem"]')!;
+	const high = options.querySelector('[role="menuitemradio"]:nth-child(3)')!;
+	Object.defineProperty(document, "visibilityState", { value: "visible" });
+	composer.focus = () => Object.defineProperty(document, "activeElement", { value: composer, configurable: true });
+	const setLabel = (value: string) => {
+		button.setAttribute("aria-label", `Model: Opus 5.5 ${value}`);
+		button.textContent = `Opus 5.5 ${value}`;
+	};
+	const submit = vi.fn(() => {
+		composer.textContent = "";
+		transcript.innerHTML = `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-cds="UserMessage" data-turn-key="${claudeUserId}"><div data-testid="user-message"><p>Reply OK</p></div></div></article>`;
+	});
+	send.click = submit;
+	const mouse = vi.fn(async ({ type, x }: { type: string; x: number }) => {
+		if (type === "mouseReleased" && x === 15) menu.removeAttribute("hidden");
+		if (type === "mouseMoved" && x === 35) options.removeAttribute("hidden");
+		if (type === "mouseReleased" && x === 55) {
+			setLabel("High");
+			menu.setAttribute("hidden", "");
+			options.setAttribute("hidden", "");
+		}
+	});
+	const location = new URL(claudeUrl);
+	cdp.list.mockResolvedValue([{ ...tab, url: claudeUrl }]);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Runtime: {
+			evaluate: async ({ expression }: { expression: string }) => {
+				for (const node of document.querySelectorAll("*")) {
+					Object.defineProperty(node, "getBoundingClientRect", {
+						configurable: true,
+						value: () => ({ width: 10, height: 10, top: 0,
+							left: node === button ? 10 : node === effortItem ? 30 : node === high ? 50 : 0 }),
+					});
+				}
+				return { result: { value: runInNewContext(expression, {
+					document, window, location, performance: { timeOrigin: 123 }, Element: window.Element,
+					EventTarget: window.EventTarget, InputEvent: window.Event,
+					getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+				}) } };
+			},
+		},
+		Input: {
+			dispatchMouseEvent: mouse,
+			insertText: async ({ text }: { text: string }) => {
+				composer.textContent = text;
+				send.removeAttribute("disabled");
+				if ("reset" in fixture) setLabel("Medium");
+			},
+			dispatchKeyEvent: () => { throw Error("Claude effort and Send use mouse actions"); },
+		},
+	});
+	const result = await withChatCdpPage({ port: 9333, target: new URL(claudeUrl) }, page =>
+		sendChat(page, "Reply OK", { now: () => performance.now(), timeoutMs: 150,
+			pause: async () => {}, effort: fixture.level, effortRestore: false }));
+	if (fixture.expected === "sent") {
+		expect(result.state).toBe("sent");
+		expect(submit).toHaveBeenCalledOnce();
+		expect(button.textContent).toBe("Opus 5.5 High");
+	} else {
+		expect(result).toMatchObject({ state: "failed", reason: fixture.expected });
+		expect(submit).not.toHaveBeenCalled();
+	}
+	expect(mouse.mock.calls.filter(([event]) => event.type === "mouseReleased").map(([event]) => event.x))
+		.toEqual(fixture.level === "max" ? [] : [15, 55]);
+});
+
 test("port configuration and GPT target input are constrained", () => {
 	vi.stubEnv("CHAT_CDP_PORT", "9433");
 	try {
@@ -878,21 +958,21 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 );
 
 test.each([
-	{ scenario: "standard and default restore", moves: [-1, -1, 1, 1], final: 4, sentRoute: true },
-	{ scenario: "opt out of restore", restore: false, moves: [-1, -1], final: 2 },
-	{ scenario: "simple view restores index zero", simple: true, start: 0, moves: [1, 1, -1, -1], final: 0 },
+	{ scenario: "standard and default restore", moves: [-2, 2], final: 4, sentRoute: true },
+	{ scenario: "opt out of restore", restore: false, moves: [-2], final: 2 },
+	{ scenario: "simple view restores index zero", simple: true, start: 0, moves: [2, -2], final: 0 },
 	{ scenario: "already at requested effort", start: 2, moves: [], final: 2 },
-	{ scenario: "live sentence and persistent quota banner", live: true, quota: true, moves: [-1, -1, 1, 1], final: 4 },
-	{ scenario: "quota banner alone cannot explain an immobile slider", quota: true, blocked: true, reason: "effort_unconfirmed", moves: [-1], final: 4 },
+	{ scenario: "live sentence and persistent quota banner", live: true, quota: true, moves: [-2, 2], final: 4 },
+	{ scenario: "quota banner alone cannot explain an immobile slider", quota: true, blocked: true, reason: "effort_unconfirmed", moves: [-2], final: 4 },
 	{ scenario: "hidden slider inside the controlled popover", suppressed: "hidden", reason: "effort_unavailable", moves: [], final: 4 },
 	{ scenario: "inert slider inside the controlled popover", suppressed: "inert", reason: "effort_unavailable", moves: [], final: 4 },
 	{ scenario: "aria-hidden fallback slider without aria-controls", suppressed: "aria-hidden", reason: "effort_unavailable", moves: [], final: 4 },
 	{ scenario: "missing level", missing: true, reason: "effort_unavailable", moves: [], final: 4 },
-	{ scenario: "quota blocks requested position", quota: true, blocked: true, locked: true, reason: "effort_unavailable", moves: [-1], final: 4 },
-	{ scenario: "stale visible label", stale: true, reason: "effort_unconfirmed", moves: [-1], final: 3 },
-	{ scenario: "reset after typing", reset: true, reason: "effort_unconfirmed", moves: [-1, -1], final: 4 },
-	{ scenario: "SPA navigation before dispatch", navigate: true, reason: "effort_unconfirmed", moves: [-1, -1], final: 4 },
-	{ scenario: "restore fails after verified send", restoreFails: true, moves: [-1, -1, 1], final: 2 },
+	{ scenario: "quota blocks requested position", quota: true, blocked: true, locked: true, reason: "effort_unavailable", moves: [-2], final: 4 },
+	{ scenario: "stale visible label", stale: true, reason: "effort_unconfirmed", moves: [-2], final: 2 },
+	{ scenario: "reset after typing", reset: true, reason: "effort_unconfirmed", moves: [-2], final: 4 },
+	{ scenario: "SPA navigation before dispatch", navigate: true, reason: "effort_unconfirmed", moves: [-2], final: 4 },
+	{ scenario: "restore fails after verified send", restoreFails: true, moves: [-2, 2], final: 2 },
 	{ scenario: "current leaves effort alone", current: true, moves: [], final: 4 },
 ])("ChatGPT effort fixture: $scenario", async (fixture) => {
 	const { document, window } = parseHTML(readFileSync(
@@ -917,10 +997,7 @@ test.each([
 		slider.setAttribute("aria-valuenow", String(value));
 		if (refreshLabel) status.textContent = `${labels[value]}, ${value + 1} of 5${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
 	};
-	if (fixture.simple) {
-		button.removeAttribute("aria-controls");
-		slider.parentElement!.setAttribute("data-model-picker-view", "simple");
-	}
+	if (fixture.simple) button.removeAttribute("aria-controls");
 	if (fixture.live) {
 		popup.append(status);
 		slider.setAttribute("aria-hidden", "true");
@@ -944,16 +1021,12 @@ test.each([
 	}
 	if (fixture.missing) slider.remove();
 	let opensAt = 0;
-	button.addEventListener("pointerdown", () => {
-		toggle(true);
-		if (fixture.live) {
-			slider.setAttribute("hidden", "");
-			opensAt = performance.now() + 57;
-		}
-	});
+
 	const typed = vi.fn();
 	const submitted = vi.fn();
 	const moves: number[] = [];
+	let pressedAt: number | undefined;
+	let movedTo: number | undefined;
 	const trace: string[] = [];
 	const probes: ChatTraceDetail[] = [];
 	let location = new URL(tab.url);
@@ -969,7 +1042,12 @@ test.each([
 				for (const node of document.querySelectorAll("*")) {
 					Object.defineProperty(node, "getBoundingClientRect", {
 						configurable: true,
-						value: () => ({ width: fixture.live && node === slider ? 0 : 10, height: 10, left: 0, top: 0 }),
+						value: () => {
+							const width = node === slider.parentElement ? 100 : fixture.live && node === slider ? 0 : 10;
+							const left = node === slider
+								? Number(slider.getAttribute("aria-valuenow")) * 25 - width / 2 : 0;
+							return { width, height: 10, left, top: 0 };
+						},
 					});
 				}
 				return { result: { value: runInNewContext(expression, {
@@ -986,26 +1064,42 @@ test.each([
 				if (fixture.reset || fixture.navigate) show(4);
 				if (fixture.navigate) location = new URL("/c/fixture-other", tab.url);
 			},
+			dispatchMouseEvent: async ({ type, x, buttons }: { type: string; x: number; buttons?: number }) => {
+				if (type === "mousePressed") {
+					expect(pressedAt).toBeUndefined();
+					pressedAt = x;
+				} else if (type === "mouseMoved" && pressedAt !== undefined) {
+					expect(buttons).toBe(1);
+					movedTo = x;
+				} else if (type === "mouseReleased") {
+					expect(pressedAt).toBeDefined();
+					const start = pressedAt as number;
+					pressedAt = undefined;
+					if (movedTo === undefined) {
+						toggle(button.getAttribute("aria-expanded") !== "true");
+						if (fixture.live && button.getAttribute("aria-expanded") === "true") {
+							slider.setAttribute("hidden", "");
+							opensAt = performance.now() + 57;
+						}
+						return;
+					}
+					expect(x).toBe(movedTo);
+					movedTo = undefined;
+					expect(Math.round(start / 25)).toBe(Number(slider.getAttribute("aria-valuenow")));
+					const target = Math.round(x / 25);
+					moves.push(target - Number(slider.getAttribute("aria-valuenow")));
+					if (!fixture.blocked && !(fixture.restoreFails && submitted.mock.calls.length)) show(target, !fixture.stale);
+				}
+			},
 			dispatchKeyEvent: async ({ key, type }: { key: string; type: string }) => {
 				if (type !== "keyDown") return;
-				if (key === "Escape") {
-					toggle(false);
-					active(button);
-				} else if (key === "Enter") {
-					submitted();
-					if (fixture.sentRoute) location = new URL("/c/fixture-sent", tab.url);
-					expect(document.activeElement).toBe(composer);
-					expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? "4" : "2");
-					composer.textContent = "";
-					conversation.innerHTML = '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
-				} else {
-					expect(document.activeElement).toBe(slider);
-					const move = key === "ArrowRight" ? 1 : -1;
-					moves.push(move);
-					if (!fixture.blocked && !(fixture.restoreFails && submitted.mock.calls.length)) {
-						show(Number(slider.getAttribute("aria-valuenow")) + move, !fixture.stale);
-					}
-				}
+				expect(key).toBe("Enter");
+				submitted();
+				if (fixture.sentRoute) location = new URL("/c/fixture-sent", tab.url);
+				expect(document.activeElement).toBe(composer);
+				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? "4" : "2");
+				composer.textContent = "";
+				conversation.innerHTML = '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
 			},
 		},
 	});
@@ -1047,7 +1141,7 @@ test.each([
 	if (fixture.blocked) {
 		expect(probes[0]).toMatchObject(fixture.locked
 			? { value: 4, locked: true, branch: "target_locked" }
-			: { value: 4, locked: false, branch: "key_step_unconfirmed" });
+			: { value: 4, locked: false, branch: "drag_unconfirmed" });
 	}
 	expect(moves).toEqual(fixture.moves);
 	expect(slider.getAttribute("aria-valuenow")).toBe(String(fixture.final));

@@ -1,3 +1,10 @@
+## 2026-12-09 — Select chat-cdp effort with mouse input
+
+ChatGPT uses a CDP mouse drag from the slider thumb to the requested
+position. Claude.ai opens the Opus 5.5 Effort submenu and clicks the
+requested radio item. Both providers confirm effort before typing and
+again before dispatch.
+
 ## 2026-12-08 — Verify ChatGPT effort before typing and dispatch
 
 chat-cdp checks the ChatGPT slider value against the visible position before
