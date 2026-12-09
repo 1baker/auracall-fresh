@@ -195,10 +195,11 @@ test.each([
 test.each([
 	{ scenario: "absent model refuses before typing", level: "current", model: "fable-5.2", absent: true, expected: "model_unavailable" },
 	{ scenario: "disabled model refuses before typing", level: "current", model: "fable-5.2", disabled: true, expected: "model_unavailable" },
-	{ scenario: "Fable selected before High, with reopen proof", level: "heavy", model: "fable-5.2", label: "Fable 5.2 · High", moves: [15, 75, 15, 15, 15, 55], expected: "sent" },
+	{ scenario: "Fable selected before High, with reopen proof", level: "heavy", model: "fable-5.2", label: "Fable 5.2 · High", moves: [15, 65, 75, 15, 65, 15, 15, 55], expected: "sent" },
+	{ scenario: "exact legacy name is selectable", level: "current", model: "Opus 4.8", label: "Opus 4.8 · Medium", moves: [15, 65, 115, 15, 65, 15], expected: "sent" },
 	{ scenario: "Opus already selected", level: "current", model: "opus-5.5", label: "Opus 5.5 Medium", moves: [15, 15], expected: "sent" },
-	{ scenario: "Sonnet retained by default", level: "current", model: "sonnet-5.5", label: "Sonnet 5.5 · Medium", moves: [15, 95, 15, 15], expected: "sent" },
-	{ scenario: "Haiku restores prior model only on request", level: "current", model: "haiku-5.5", restore: true, label: "Haiku 5.5 · Medium", moves: [15, 105, 15, 15, 15, 85, 15, 15], expected: "sent" },
+	{ scenario: "Sonnet retained by default", level: "current", model: "sonnet-5.5", label: "Sonnet 5.5 · Medium", moves: [15, 65, 95, 15, 65, 15], expected: "sent" },
+	{ scenario: "Haiku restores prior model only on request", level: "current", model: "haiku-5.5", restore: true, label: "Haiku 5.5 · Medium", moves: [15, 65, 105, 15, 65, 15, 15, 85, 15, 15], expected: "sent" },
 	{ scenario: "verified High", level: "heavy", expected: "sent" },
 	{ scenario: "echo omits the prompt file terminal newline", level: "heavy", newline: true, expected: "sent" },
 	{ scenario: "selection changes before dispatch", level: "heavy", reset: true, expected: "effort_unconfirmed" },
@@ -211,10 +212,12 @@ test.each([
 	const composer = document.querySelector<HTMLElement>('[data-testid="chat-input"]')!;
 	const send = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]')!;
 	const transcript = document.querySelector('[data-testid="pane-scroller"]')!;
-	const [menu, options] = document.querySelectorAll('[role="menu"]');
+	const [menu, moreModels, options] = document.querySelectorAll('[role="menu"]');
+	const moreItem = menu.querySelector('[aria-controls="more-models"]')!;
 	const effortItem = menu.querySelector('[role="menuitem"]')!;
 	const high = options.querySelector('[role="menuitemradio"]:nth-child(3)')!;
-	const radios = [...menu.querySelectorAll('[role="menuitemradio"]')];
+	const [fable, sonnet, haiku, legacy] = moreModels.querySelectorAll('[role="menuitemradio"]');
+	const radios = [fable, menu.querySelector('[role="menuitemradio"]')!, sonnet, haiku, legacy];
 	if ("absent" in fixture) radios[0].remove();
 	if ("disabled" in fixture) radios[0].setAttribute("aria-disabled", "true");
 	let model = "Opus 5.5";
@@ -232,14 +235,20 @@ test.each([
 	});
 	send.click = submit;
 	const mouse = vi.fn(async ({ type, x }: { type: string; x: number }) => {
-		if (type === "mouseReleased" && x === 15) menu.toggleAttribute("hidden");
+		if (type === "mouseReleased" && x === 15) {
+			menu.toggleAttribute("hidden");
+			moreModels.setAttribute("hidden", "");
+		}
+		if (type === "mouseReleased" && x === 65) moreModels.removeAttribute("hidden");
 		if (type === "mouseReleased" && x >= 75) {
 			const selected = radios[(x - 75) / 10];
+			expect(selected.closest("[hidden]")).toBeNull();
 			expect(selected.getAttribute("aria-disabled")).not.toBe("true");
 			model = selected.textContent!;
 			for (const radio of radios) radio.setAttribute("aria-checked", String(radio === selected));
 			setLabel("Medium");
 			menu.setAttribute("hidden", "");
+			moreModels.setAttribute("hidden", "");
 		}
 		if (type === "mouseMoved" && x === 35) {
 			if ("model" in fixture) expect(model).toBe("Fable 5.2");
@@ -261,7 +270,7 @@ test.each([
 					Object.defineProperty(node, "getBoundingClientRect", {
 						configurable: true,
 						value: () => ({ width: 10, height: 10, top: 0,
-							left: node === button ? 10 : node === effortItem ? 30 : node === high ? 50 :
+							left: node === button ? 10 : node === effortItem ? 30 : node === high ? 50 : node === moreItem ? 60 :
 								radios.includes(node) ? 70 + radios.indexOf(node) * 10 : 0 }),
 					});
 				}
@@ -308,7 +317,7 @@ test.each([
 		if (fixture.expected === "model_unavailable") expect(typedLabel).toBeNull();
 	}
 	expect(mouse.mock.calls.filter(([event]) => event.type === "mouseReleased").map(([event]) => event.x))
-		.toEqual("moves" in fixture ? fixture.moves : fixture.level === "max" ? [] : "model" in fixture ? [15, 15] : [15, 55]);
+		.toEqual("moves" in fixture ? fixture.moves : fixture.level === "max" ? [] : "model" in fixture ? [15, 65, 15] : [15, 55]);
 });
 
 test("port configuration and GPT target input are constrained", () => {
@@ -460,6 +469,29 @@ test("invalid target yields a closed CLI failure and a text-free trace before at
 	for (const event of trace) {
 		expect(Object.keys(event).sort()).toEqual(["stage", "timestamp"]);
 		expect(new Date(event.timestamp).toISOString()).toBe(event.timestamp);
+	}
+});
+
+test("the CLI requests a full tab ID when given only a prefix", async () => {
+	const fullId = "123456789abcdef0";
+	cdp.list.mockResolvedValue([{ ...tab, id: fullId }]);
+	const originalArgv = process.argv;
+	const originalExitCode = process.exitCode;
+	const output = vi.spyOn(console, "log").mockImplementation(() => {});
+	try {
+		vi.resetModules();
+		process.argv = ["node", "chat-cdp", "inspect", "--tab", fullId.slice(0, 8)];
+		await import("../../bin/chat-cdp.js");
+		expect(process.exitCode).toBe(1);
+		expect(JSON.parse(output.mock.calls[0][0])).toMatchObject({
+			reason: "target_not_found",
+			message: expect.stringContaining("full CDP page ID"),
+		});
+		expect(cdp.attach).not.toHaveBeenCalled();
+	} finally {
+		process.argv = originalArgv;
+		process.exitCode = originalExitCode;
+		output.mockRestore();
 	}
 });
 
@@ -1192,15 +1224,12 @@ test.each([
 	expect(slider.getAttribute("aria-valuenow")).toBe(String(fixture.final));
 });
 
-test.each([
-	["--effort", "ultra", "current, light, standard, heavy, max"],
-	["--model", "fable-5.1", "fable-5.2, opus-5.5, sonnet-5.5, haiku-5.5"],
-])("the CLI rejects an invalid %s before inspecting the prompt or attaching", (flag, value, choices) => {
+test("the CLI rejects an invalid effort before inspecting the prompt or attaching", () => {
 	const result = spawnSync(process.execPath, [
 		"--import", "tsx", "bin/chat-cdp.ts", "send", "--trace",
-		flag, value, "--prompt-file", "missing-fixture.txt",
+		"--effort", "ultra", "--prompt-file", "missing-fixture.txt",
 	], { encoding: "utf8" });
 	expect(result.status).toBe(1);
-	expect(result.stderr).toContain(`Allowed choices are ${choices}`);
+	expect(result.stderr).toContain("Allowed choices are current, light, standard, heavy, max");
 	expect(result.stderr).not.toContain('"stage":"attaching"');
 });

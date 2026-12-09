@@ -2,8 +2,9 @@
 
 ChatGPT Pro is available with explicit max for the final iteration. Claude
 model selection uses mouse input and checks the selected model before effort.
-Source fixtures cover selection and refusal. CDP 9333 acceptance is with the PM
-after review heads are frozen.
+Source fixtures cover selection and refusal. At the first frozen head the PM
+verified Pro live and found Fable under More models. The adapter now checks
+that submenu. The PM will recheck the Claude send at the revised head.
 
 ## 2026-12-09 — Verify live ChatGPT drag and repair Claude.ai send confirmation
 

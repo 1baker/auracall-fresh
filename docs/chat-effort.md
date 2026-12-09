@@ -1,6 +1,6 @@
 # Thinking effort in chat-cdp
 
-Use `chat-cdp send --effort <level>` with the selected ChatGPT or Claude.ai tab and prompt file.
+Use `chat-cdp send --effort <level>` with the selected ChatGPT or Claude.ai tab and prompt file. Pass the full CDP page ID to `--tab`.
 The effort default, `current`, keeps the current effort. Explicit
 levels use the normal ChatGPT composer's five-position slider. Project and dots
 composers may have no effort control.
@@ -19,10 +19,12 @@ Use Pro only for the final iteration of a deliverable. Use Extra High or
 lower for drafts.
 
 For Claude.ai, CLI `--model` and MCP `chat_send` field `model` accept
-`fable-5.2`, `opus-5.5`, `sonnet-5.5`, or `haiku-5.5`. The launcher clicks
-the Model button and its matching radio item with CDP mouse input. It
+the aliases `fable-5.2`, `opus-5.5`, `sonnet-5.5`, and `haiku-5.5`, or any
+exact visible menu name, such as `--model "Opus 4.8"`. The launcher clicks
+the Model button and searches the top menu, then opens **More models** with
+the mouse if needed. It selects the matching radio with a mouse click and
 reopens the menu to confirm the checked item and checks the composer label.
-A missing or disabled item returns `model_unavailable` before typing.
+A model missing or disabled across those menus returns `model_unavailable` before typing.
 A selection that cannot be verified returns `model_unconfirmed`.
 
 When you request both controls, the launcher selects the Claude model

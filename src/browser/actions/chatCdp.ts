@@ -131,7 +131,6 @@ export const CLAUDE_MODELS = {
 	"sonnet-5.5": "Sonnet 5.5",
 	"haiku-5.5": "Haiku 5.5",
 } as const;
-export type ClaudeModel = keyof typeof CLAUDE_MODELS;
 export type EffortFailure = "effort_unavailable" | "effort_unconfirmed" | "effort_limited";
 type ModelFailure = "model_unavailable" | "model_unconfirmed";
 export type EffortResult = { reason?: EffortFailure; previous?: number };
@@ -150,8 +149,8 @@ export type EffortProbe = {
 };
 
 export interface ChatPage {
-	model?(target: ClaudeModel, document: string, mode: EffortMode):
-		Promise<{ reason?: ModelFailure; previous?: ClaudeModel }>;
+	model?(target: string, document: string, mode: EffortMode):
+		Promise<{ reason?: ModelFailure; previous?: string }>;
 	effort?(target: number, document: string, mode: EffortMode,
 		probe?: (detail: EffortProbe) => void): Promise<EffortResult>;
 	observe(signal?: AbortSignal): Promise<ChatSnapshot>;
@@ -181,7 +180,7 @@ type Timing = {
 	stableMs?: number;
 	onTyped?: () => void;
 	onEffortSet?: () => void;
-	model?: ClaudeModel;
+	model?: string;
 	modelRestore?: boolean;
 	effort?: ChatEffort;
 	effortRestore?: boolean;

@@ -7,7 +7,6 @@ import { withCdpCommandTimeout } from "../../../packages/browser-service/src/gua
 import {
 	CHAT_CDP_PROVIDERS,
 	CLAUDE_MODELS,
-	type ClaudeModel,
 	type ChatCdpProvider,
 	type EffortResult,
 	chatDom,
@@ -124,7 +123,7 @@ export async function withChatCdpPage<T>(
 	if (targets.length !== 1)
 		throw new ChatCdpCommandError(
 			targets.length ? "ambiguous_target" : "target_not_found",
-			"Expected exactly one matching chat page. Choose its ID with --tab.",
+			"Expected exactly one matching chat page. Supply the full CDP page ID with --tab.",
 		);
 	const tab = targets[0];
 	const provider = providerOf(tab.url)!;
@@ -363,34 +362,37 @@ export async function withChatCdpPage<T>(
 		const button = only([...document.querySelectorAll('button[aria-label^="Model: "]')].filter(eligible));
 		const text = node => (node.innerText ?? node.textContent ?? "").trim().replace(/\\s+/g, " ");
 		const label = button?.getAttribute("aria-label").slice("Model: ".length);
-		const models = ${JSON.stringify(Object.entries(CLAUDE_MODELS))};
-		const entry = models.find(([, name]) => label === name ||
-			label?.startsWith(name + " ") || label?.startsWith(name + " ·"));
-		const effortLabel = entry ? label.slice(entry[1].length).replace(/^\\s*(?:·\\s*)?/, "") : "";
+		const suffix = label?.match(/(?:\\s*[·|]\\s*|\\s+)(Extra|Low|Medium|High|Max)$/);
+		const effortLabel = suffix?.[1] ?? "";
+		const current = suffix ? label.slice(0, suffix.index).trim() : label;
 	`;
 	let modelUrl: string | undefined;
 	const claudeModel: NonNullable<ChatPage["model"]> = async (target, originalDocument, mode) => {
-		const name = CLAUDE_MODELS[target];
+		const name = Object.hasOwn(CLAUDE_MODELS, target)
+			? CLAUDE_MODELS[target as keyof typeof CLAUDE_MODELS] : target;
 		const expectedUrl = mode === "verify" || mode === "rollback" ? modelUrl : undefined;
-		const scan = () => evaluate<{ url: string; current: ClaudeModel | null; button: Point | null;
-			menuOpen: boolean; item: Point | null; checked: boolean }>(`
+		const scan = () => evaluate<{ url: string; current: string | null; button: Point | null;
+			menuOpen: boolean; item: Point | null; more: Point | null; checked: boolean }>(`
 			if (identity !== ${JSON.stringify(originalDocument)} ||
 				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
 				throw Error("Model target changed");
 			${pointHelper}
 			${claudeControls}
 			const menus = [...document.querySelectorAll('[role="menu"]')].filter(visible);
-			const item = only(menus.flatMap(menu => [...menu.querySelectorAll('[role="menuitemradio"]')])
+			const item = only([...document.querySelectorAll('[role="menu"] [role="menuitemradio"]')]
 				.filter(node => eligible(node) && text(node) === ${JSON.stringify(name)}));
-			return { url: location.href, current: entry?.[0] ?? null, button: center(button),
-				menuOpen: menus.length > 0, item: center(item), checked: item?.getAttribute("aria-checked") === "true" };
+			const more = only([...document.querySelectorAll('[role="menu"] [role="menuitem"]')]
+				.filter(node => eligible(node) && text(node) === "More models"));
+			return { url: location.href, current: current ?? null, button: center(button),
+				menuOpen: menus.length > 0, item: center(item), more: center(more),
+				checked: item?.getAttribute("aria-checked") === "true" };
 		`, "() => null");
-		let previous: ClaudeModel | undefined;
+		let previous: string | undefined;
 		try {
 			const first = await scan();
 			if (!first.button) return { reason: "model_unavailable" };
 			if (mode === "verify") {
-				return first.current === target && !first.menuOpen ? {} : { reason: "model_unconfirmed" };
+				return first.current === name && !first.menuOpen ? {} : { reason: "model_unconfirmed" };
 			}
 			if (mode === "set") modelUrl = first.url;
 			const waitFor = async (predicate: (state: Awaited<ReturnType<typeof scan>>) => boolean) => {
@@ -401,24 +403,30 @@ export async function withChatCdpPage<T>(
 					if (attempt < 5) await delay(50);
 				}
 			};
+			const findModel = async () => {
+				const top = await waitFor(state => Boolean(state.item || state.more));
+				if (top?.item || !top?.more) return top;
+				await mouseGesture(top.more);
+				return waitFor(state => Boolean(state.item));
+			};
 			if (!first.menuOpen) await mouseGesture(first.button);
-			const open = await waitFor(state => Boolean(state.item));
+			const open = await findModel();
 			if (!open?.item) {
 				const state = await scan();
 				if (state.url === first.url && state.menuOpen && state.button) await mouseGesture(state.button);
 				return { reason: "model_unavailable" };
 			}
-			if (first.current !== target || !open.checked) {
+			if (first.current !== name || !open.checked) {
 				if (mode === "set" && first.current) previous = first.current;
 				await mouseGesture(open.item);
-				const closed = await waitFor(state => state.current === target && !state.menuOpen);
+				const closed = await waitFor(state => state.current === name && !state.menuOpen);
 				if (!closed?.button) return { previous, reason: "model_unconfirmed" };
 				await mouseGesture(closed.button);
 			}
-			const proof = await waitFor(state => state.checked && state.current === target);
-			if (!proof?.button) return { previous, reason: "model_unconfirmed" };
+			const proof = await findModel();
+			if (!proof?.button || !proof.checked || proof.current !== name) return { previous, reason: "model_unconfirmed" };
 			await mouseGesture(proof.button);
-			return await waitFor(state => state.current === target && !state.menuOpen)
+			return await waitFor(state => state.current === name && !state.menuOpen)
 				? { previous } : { previous, reason: "model_unconfirmed" };
 		} catch {
 			return { previous, reason: "model_unconfirmed" };
@@ -440,7 +448,7 @@ export async function withChatCdpPage<T>(
 			${claudeControls}
 			const value = ${JSON.stringify(claudeLevels)}.indexOf(effortLabel);
 			const submenu = only([...document.querySelectorAll('[role="menu"] [role="menuitem"]')].filter(node =>
-				eligible(node) && /^Effort(?:[\\s/]|$)/.test(text(node))));
+				eligible(node) && /^Effort(?:[\\s/|]|$)/.test(text(node))));
 			const option = only([...document.querySelectorAll('[role="menu"] [role="menuitemradio"]')].filter(node =>
 				eligible(node) && (text(node) === ${JSON.stringify(targetLabel)} ||
 					text(node) === ${JSON.stringify(targetLabel + " Recommended")})));
