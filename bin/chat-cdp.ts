@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { Command } from "commander";
 import { z } from "zod";
 import { readChat, sendChat, waitChat } from "../src/browser/actions/chatCdp.js";
-import { parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
+import { ChatCdpCommandError, parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
 const sent = z.object({
 	state: z.literal("sent"),
@@ -25,7 +25,13 @@ const timing = {
 	now: () => performance.now(),
 	pause: () => new Promise<void>((resolve) => setTimeout(resolve, 250)),
 };
-const readJson = async (path: string) => JSON.parse(await readFile(path, "utf8")) as unknown;
+async function readJson(path: string): Promise<unknown> {
+	try {
+		return JSON.parse(await readFile(path, "utf8"));
+	} catch {
+		throw new ChatCdpCommandError("invalid_receipt", "Expected a readable JSON receipt.");
+	}
+}
 
 const program = new Command().name("chat-cdp");
 program.command("send")
@@ -34,11 +40,14 @@ program.command("send")
 	.option("--tab <id>", "existing ChatGPT page target ID")
 	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
 	.action(async (options: { promptFile: string; target: string; tab?: string; port?: string }) => {
-		const prompt = await readFile(options.promptFile, "utf8");
-		if (!prompt.trim()) throw new Error("Prompt file is empty.");
+		const target = parseChatTarget(options.target);
 		const port = parseChatCdpPort(options.port);
+		const prompt = await readFile(options.promptFile, "utf8").catch(() => {
+			throw new ChatCdpCommandError("invalid_prompt", "Expected a readable prompt file.");
+		});
+		if (!prompt.trim()) throw new ChatCdpCommandError("invalid_prompt", "Prompt file is empty.");
 		const result = await withChatCdpPage(
-			{ port, target: parseChatTarget(options.target), tabId: options.tab },
+			{ port, target, tabId: options.tab },
 			async (page, tabId) => ({
 				...await sendChat(page, prompt, {
 					...timing,
@@ -85,7 +94,9 @@ program.command("inspect")
 
 try {
 	await program.parseAsync();
-} catch {
-	console.log(JSON.stringify({ state: "failed", reason: "command_failed", screenshotPath: null }));
+} catch (error) {
+	const reason = error instanceof ChatCdpCommandError ? error.reason :
+		error instanceof z.ZodError ? "invalid_receipt" : "operation_failed";
+	console.log(JSON.stringify({ state: "failed", reason, screenshotPath: null }));
 	process.exitCode = 1;
 }

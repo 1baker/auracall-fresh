@@ -372,7 +372,8 @@ loopback CDP. `CHAT_CDP_PORT` configures the port and defaults to `9333`.
 With multiple ChatGPT tabs, supply the exact target ID using `--tab`. The
 `current` target leaves the tab at its current URL. `new` opens the ChatGPT
 start page in that tab. A ChatGPT GPT URL under `/g/` or `/dots/` opens that
-GPT in the selected tab.
+GPT in the selected tab. Derpy URLs accept two 32-character hexadecimal IDs
+separated by `~`.
 
 ```bash
 chat-cdp send --target current --prompt-file prompt.txt > sent.json
@@ -393,3 +394,8 @@ The receipt and screenshot can contain conversation text. Keep them local.
 Use `chat-cdp inspect --tab <id>` to inspect the current conversation's visible
 turn roles, key attribute names and values, and text-node counts. This
 read-only command leaves the tab where it is and omits prompt and reply text.
+On Derpy it resolves the role from the message's sender label. A Derpy reply
+needs a visible Send control back in the composer, no visible generation
+indicator, and stable text before it qualifies as done. Invalid input and
+attach failures use closed reason codes such as `invalid_target`,
+`ambiguous_target`, and `connection_failed`.

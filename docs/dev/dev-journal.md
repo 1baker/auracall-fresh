@@ -1,3 +1,11 @@
+## 2026-12-08 — Derpy sender-labelled turns
+
+The [Derpy live diagnosis](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538316682)
+showed a paired `/dots/` ID and message wrappers without conventional role
+attributes. A fixture exercises sender-label resolution, the shared message
+ID, and the return of the Send control after generation. The next live verdict
+belongs to the PM.
+
 ## 2026-12-08 — chat-cdp shared turn keys
 
 A [live acceptance run](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538143660)

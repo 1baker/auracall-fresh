@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
@@ -170,4 +171,79 @@ test("inspect reads only known turn key attributes and text-node counts", async 
 	]);
 	expect(JSON.stringify(structure)).not.toContain("PRIVATE_");
 	expect(close).toHaveBeenCalledOnce();
+});
+
+test("accepts the exact paired 32-hex Derpy URL shape", () => {
+	const url =
+		"https://chatgpt.com/dots/0123456789abcdef0123456789abcdef~fedcba9876543210fedcba9876543210";
+	expect(parseChatTarget(url)).toEqual(new URL(url));
+	expect(() => parseChatTarget(url.replace("/dots/", "/g/"))).toThrow();
+});
+
+test("inspect recognizes Derpy's sender-labelled message wrappers without outputting their text", async () => {
+	const url =
+		"https://chatgpt.com/dots/0123456789abcdef0123456789abcdef~fedcba9876543210fedcba9876543210";
+	const { document } = parseHTML(
+		readFileSync(new URL("../fixtures/chat-cdp/derpy-sender.html", import.meta.url), "utf8"),
+	);
+	for (const node of document.querySelectorAll("*")) {
+		node.removeAttribute("hidden");
+		Object.defineProperty(node, "getBoundingClientRect", {
+			value: () => ({ width: 10, height: 10 }),
+		});
+	}
+	cdp.list.mockResolvedValue([{ ...tab, url }]);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Runtime: {
+			evaluate: async ({ expression }: { expression: string }) => ({
+				result: {
+					value: runInNewContext(expression, {
+						document,
+						location: new URL(url),
+						performance: { timeOrigin: 123 },
+						getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+					}),
+				},
+			}),
+		},
+	});
+	const structure = await withChatCdpPage({ port: 9333, target: "current" }, (page) =>
+		page.inspect(),
+	);
+	expect(structure.map(({ role, keys }) => ({ role, keys }))).toEqual([
+		{
+			role: "user",
+			keys: [{ name: "data-message-id", value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbb" }],
+		},
+		{
+			role: "assistant",
+			keys: [{ name: "data-message-id", value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbb" }],
+		},
+	]);
+	expect(JSON.stringify(structure)).not.toMatch(/Reply OK|Derpy/);
+});
+
+test("invalid target yields a closed CLI failure before reading the prompt or attaching", () => {
+	const result = spawnSync(
+		process.execPath,
+		[
+			"--import",
+			"tsx",
+			"bin/chat-cdp.ts",
+			"send",
+			"--target",
+			"not-a-gpt-url",
+			"--prompt-file",
+			"missing-fixture.txt",
+		],
+		{ encoding: "utf8" },
+	);
+	expect(result.status).toBe(1);
+	expect(JSON.parse(result.stdout)).toEqual({
+		state: "failed",
+		reason: "invalid_target",
+		screenshotPath: null,
+	});
 });

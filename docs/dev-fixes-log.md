@@ -1,3 +1,11 @@
+## 2026-12-08 — Resolve Derpy turns from sender labels
+
+On paired `/dots/` routes, Derpy can render sender-labelled wrappers with
+the same message ID for both roles. Use the sender reference to distinguish
+the roles and read the fitted message body. Keep the regular ChatGPT role
+selectors for standard chat pages. Reject malformed targets with a typed
+failure reason before attempting to attach.
+
 ## 2026-12-08 — Allow a chat reply key to settle
 
 ChatGPT can expose the shared user/assistant container key before the

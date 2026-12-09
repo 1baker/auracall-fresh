@@ -373,3 +373,50 @@ test("a streaming assistant with the user's shared key can settle with its own m
 	expect(replying[0]).not.toBe("shared");
 	expect(elapsed).toBe(1_250);
 });
+
+test("Derpy confirms the send and completes the sender-labelled reply even when both share an ID", async () => {
+	const { document, visible } = fixture("derpy-sender");
+	const composer = element(document, '[role="textbox"]');
+	const button = element(document, "button");
+	let elapsed = 0;
+	let dispatches = 0;
+	const timing = {
+		now: () => elapsed,
+		pause: async () => {
+			elapsed += 250;
+		},
+		timeoutMs: 1_500,
+	};
+	const page = {
+		observe: async () => snapshotChat(document, visible, "derpy-sender", true),
+		type: async (text: string) => {
+			composer.textContent = text;
+		},
+		dispatch: async () => {
+			dispatches++;
+			composer.textContent = "";
+			button.setAttribute("aria-label", "Stop generating");
+			element(document, '[aria-describedby="fixture-user-sender"]').removeAttribute("hidden");
+		},
+		screenshot: async () => "derpy-sender.png",
+	};
+	const sent = await sendChat(page, "Reply OK", timing);
+	expect(sent.state).toBe("sent");
+	expect(dispatches).toBe(1);
+	if (sent.state !== "sent") throw Error("Expected confirmation");
+	const result = await waitChat(page, sent, {
+		...timing,
+		stableMs: 500,
+		pause: async () => {
+			await timing.pause();
+			if (elapsed === 250)
+				element(document, '[aria-describedby="fixture-assistant-sender"]').removeAttribute(
+					"hidden",
+				);
+			if (elapsed === 750) button.setAttribute("aria-label", "Send");
+		},
+	});
+	expect(result).toMatchObject({ state: "done", userKey: sent.userKey, text: "OK" });
+	expect(result).toHaveProperty("assistantKey", `assistant:${sent.userKey}`);
+	expect(elapsed).toBe(1_250);
+});
