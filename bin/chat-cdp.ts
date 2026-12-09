@@ -106,6 +106,7 @@ program.command("wait")
 	});
 
 program.command("turns")
+	.option("--trace", "write timestamped turns stages to stderr")
 	.description("Read stable turns after a visible message ID in an existing tab")
 	.requiredOption("--tab <id>", "existing chat page target ID")
 	.requiredOption("--since <message-id>", "visible message ID, or latest to initialize")
@@ -114,7 +115,7 @@ program.command("turns")
 			.choices(["assistant", "user"])
 			.makeOptionMandatory(),
 	)
-	.action(async (options: { tab: string; since: string; role: "assistant" | "user" }) => {
+	.action(async (options: { tab: string; since: string; role: "assistant" | "user"; trace?: boolean }) => {
 		if (!options.tab.trim()) {
 			throw new ChatCdpCommandError(
 				"invalid_target",
@@ -123,7 +124,10 @@ program.command("turns")
 		}
 		const result = await withChatCdpPage(
 			{ port: 9333, target: "current", tabId: options.tab },
-			(page) => readChatTurns(page, options.since, options.role, timing),
+			(page) => readChatTurns(page, options.since, options.role, {
+				...timing,
+				trace: options.trace ? traceSend : undefined,
+			}),
 		);
 		console.log(JSON.stringify(result));
 		if ("state" in result) process.exitCode = 1;

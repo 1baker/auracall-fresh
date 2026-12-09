@@ -358,16 +358,36 @@ test.each([
 		expected: { state: "failed", reason: "cursor_unavailable" },
 		status: 1,
 	},
+	{
+		since: "10000000-0000-4000-8000-000000000001",
+		expected: {
+			turns: [{
+				id: "20000000-0000-4000-8000-000000000002",
+				role: "assistant", text: "Second answer", complete: true,
+			}],
+			cursor: "20000000-0000-4000-8000-000000000002",
+		},
+		status: undefined,
+		hiddenGo: true,
+	},
 ])("turns CLI attaches only to the explicit tab for --since $since", async ({
 	since,
 	expected,
 	status,
+	hiddenGo,
 }) => {
-	const url =
+	const url = hiddenGo ? goUrl.href :
 		"https://chatgpt.com/dots/0123456789abcdef0123456789abcdef~fedcba9876543210fedcba9876543210";
+	const fixture = hiddenGo ? "superhuman-two-exchanges" : "derpy-turns";
 	const { document } = parseHTML(
-		readFileSync(new URL("../fixtures/chat-cdp/derpy-turns.html", import.meta.url), "utf8"),
+		readFileSync(new URL(`../fixtures/chat-cdp/${fixture}.html`, import.meta.url), "utf8"),
 	);
+	const pendingReply = hiddenGo ? document.querySelector('[data-message-id="20000000-0000-4000-8000-000000000002"]') : null;
+	if (hiddenGo) {
+		assert(pendingReply);
+		pendingReply.setAttribute("data-message-state", "thinking");
+		Object.defineProperty(document, "visibilityState", { value: "hidden" });
+	}
 	for (const node of document.querySelectorAll("*")) {
 		Object.defineProperty(node, "getBoundingClientRect", {
 			value: () => ({ width: 10, height: 10 }),
@@ -394,7 +414,12 @@ test.each([
 		},
 	}));
 	const navigate = vi.fn();
-	const captureScreenshot = vi.fn();
+	const frameTimes: number[] = [];
+	const captureScreenshot = vi.fn(async (_params: unknown) => {
+		frameTimes.push(performance.now());
+		pendingReply?.setAttribute("data-message-state", "final");
+		return { data: "fixture-frame-bytes" };
+	});
 	const insertText = vi.fn();
 	const dispatchKeyEvent = vi.fn();
 	cdp.attach.mockResolvedValue({
@@ -409,6 +434,7 @@ test.each([
 	const originalArgv = process.argv;
 	const originalExitCode = process.exitCode;
 	const output = vi.spyOn(console, "log").mockImplementation(() => {});
+	const trace = vi.spyOn(console, "error").mockImplementation(() => {});
 	try {
 		vi.resetModules();
 		process.argv = [
@@ -421,9 +447,25 @@ test.each([
 			since,
 			"--role",
 			"assistant",
+			...(hiddenGo ? ["--trace"] : []),
 		];
 		process.exitCode = undefined;
-		await import("../../bin/chat-cdp.js");
+		if (hiddenGo) {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+			const started = performance.now();
+			const command = import("../../bin/chat-cdp.js");
+			try {
+				await vi.waitFor(() => expect(evaluate).toHaveBeenCalledTimes(2));
+				await vi.advanceTimersByTimeAsync(4500);
+				expect(performance.now() - started).toBeLessThan(5000);
+				expect(output).toHaveBeenCalledExactlyOnceWith(JSON.stringify(expected));
+			} finally {
+				await vi.runAllTimersAsync();
+				await command;
+			}
+		} else {
+			await import("../../bin/chat-cdp.js");
+		}
 		expect(output).toHaveBeenCalledExactlyOnceWith(JSON.stringify(expected));
 		expect(process.exitCode).toBe(status);
 		expect(cdp.attach).toHaveBeenCalledExactlyOnceWith({
@@ -435,13 +477,31 @@ test.each([
 		expect(evaluate).toHaveBeenCalled();
 		expect(close).toHaveBeenCalledOnce();
 		expect(navigate).not.toHaveBeenCalled();
-		expect(captureScreenshot).not.toHaveBeenCalled();
+		if (hiddenGo) {
+			expect(frameTimes.length).toBeGreaterThan(0);
+			expect(frameTimes[0]).toBeGreaterThanOrEqual(1000);
+			for (const [index, timestamp] of frameTimes.entries()) {
+				if (index > 0) expect(timestamp - frameTimes[index - 1]).toBe(1000);
+				expect(captureScreenshot).toHaveBeenNthCalledWith(index + 1, {
+					format: "png", fromSurface: true, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
+				});
+			}
+			expect(trace.mock.calls.map(([line]) => JSON.parse(line))).toEqual(
+				frameTimes.map((_, index) => ({
+					stage: "frame_forced", timestamp: expect.any(String), count: index + 1,
+				})),
+			);
+		} else {
+			expect(captureScreenshot).not.toHaveBeenCalled();
+		}
 		expect(insertText).not.toHaveBeenCalled();
 		expect(dispatchKeyEvent).not.toHaveBeenCalled();
 	} finally {
+		if (hiddenGo) vi.useRealTimers();
 		process.argv = originalArgv;
 		process.exitCode = originalExitCode;
 		output.mockRestore();
+		trace.mockRestore();
 	}
 });
 
