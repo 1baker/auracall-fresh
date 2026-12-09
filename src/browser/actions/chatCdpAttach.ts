@@ -7,6 +7,7 @@ import { withCdpCommandTimeout } from "../../../packages/browser-service/src/gua
 import {
 	CHAT_CDP_PROVIDERS,
 	type ChatCdpProvider,
+	type EffortResult,
 	chatDom,
 	findChatTurns,
 	inspectChatTurns,
@@ -14,7 +15,7 @@ import {
 	type ChatSnapshot,
 	type ChatTurnStructure,
 } from "./chatCdp.js";
-import { dispatchComposerEnter } from "./domEvents.js";
+import { buildClickDispatcher, dispatchComposerEnter } from "./domEvents.js";
 
 const CHATGPT = CHAT_CDP_PROVIDERS.chatgpt.origin;
 const CLAUDE = CHAT_CDP_PROVIDERS.claude.origin;
@@ -156,7 +157,129 @@ export async function withChatCdpPage<T>(
 			throw new ChatCdpCommandError("target_unavailable", "Chat page evaluation failed.");
 		return result.result.value as R;
 	};
+	const effortKey = async (key: "ArrowLeft" | "ArrowRight" | "Escape") => {
+		const virtualKey = { ArrowLeft: 37, ArrowRight: 39, Escape: 27 }[key];
+		const event = { key, code: key, windowsVirtualKeyCode: virtualKey, nativeVirtualKeyCode: virtualKey };
+		await command(() => client.Input.dispatchKeyEvent({ ...event, type: "keyDown" }));
+		await command(() => client.Input.dispatchKeyEvent({ ...event, type: "keyUp" }));
+	};
+	let effortUrl: string | undefined;
+	// Bind effort proof to the URL as well as the document. ChatGPT changes
+	// conversation routes without replacing the document.
+	const effort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode) => {
+		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : undefined;
+		const guard = `
+			if (identity !== ${JSON.stringify(originalDocument)} ||
+				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
+				throw Error("Effort target changed");
+		`;
+		const controls = `
+			const buttons = [...document.querySelectorAll('button[aria-label="Select ChatGPT model"][aria-haspopup="menu"]')].filter(visible);
+			const button = buttons.length === 1 ? buttons[0] : null;
+		`;
+		let previous: number | undefined;
+		let session: { url: string; composerFocused: boolean } | null = null;
+		let result: EffortResult;
+		try {
+			session = await evaluate(`
+				${guard}
+				${controls}
+				if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") return null;
+				const composerFocused = Boolean(dom.composer && document.activeElement === dom.composer);
+				if (button.getAttribute("aria-expanded") !== "true") {
+					${buildClickDispatcher()}
+					dispatchClickSequence(button);
+				}
+				return { url: location.href, composerFocused };
+			`);
+			if (!session) return { reason: "effort_unavailable" };
+			if (mode === "set") effortUrl = session.url;
+			const scan = (focus = false) => evaluate<{
+				value: number | null; proven: boolean; locked: boolean; focused: boolean;
+			}>(`
+				${guard}
+				if (location.href !== ${JSON.stringify(session?.url)}) throw Error("Effort menu moved");
+				${controls}
+				const popupSelector = '[data-radix-popper-content-wrapper], [role="menu"]';
+				const controlledId = button?.getAttribute("aria-controls");
+				const popovers = controlledId ? [document.getElementById(controlledId)].filter(Boolean) :
+					[...document.querySelectorAll(popupSelector)].filter(node => !node.parentElement?.closest(popupSelector));
+				const sliders = button?.getAttribute("aria-expanded") === "true"
+					? popovers.flatMap(popup => [...popup.querySelectorAll('[role="slider"]')].filter(visible))
+					: [];
+				const slider = sliders.length === 1 ? sliders[0] : null;
+				const popup = popovers.find(node => slider && node.contains(slider));
+				const locked = slider?.getAttribute("aria-disabled") === "true" ||
+					[...popup?.querySelectorAll("*") ?? []].some(node =>
+						!node.children.length && visible(node) && /Usage limit reached/i.test(node.textContent ?? ""));
+				const raw = slider?.getAttribute("aria-valuenow") ?? "";
+				const value = /^[0-4]$/.test(raw) && slider.getAttribute("aria-valuemin") === "0" &&
+					slider.getAttribute("aria-valuemax") === "4" ? Number(raw) : null;
+				const panel = slider?.closest('[data-model-picker-view="simple"], [data-testid="composer-model-picker-slider-simple-view"]') ?? popup;
+				const labels = [...panel?.querySelectorAll("*") ?? []].filter(node =>
+					visible(node) && (node.getAttribute("role") === "status" || !node.children.length));
+				const positions = new Set(labels.flatMap(node => {
+					const match = (node.textContent ?? "").trim().match(/(?:^|[,\\s])([1-5])\\s+of\\s+5$/i);
+					return match ? [Number(match[1])] : [];
+				}));
+				if (${focus} && value !== null) slider.focus();
+				return { value, proven: value !== null && positions.size === 1 && positions.has(value + 1),
+					locked, focused: Boolean(slider && document.activeElement === slider) };
+			`, "() => null");
+			const sample = async (expected?: number) => {
+				let current = await scan();
+				for (let tries = 0; tries < 5 && (!current.proven || (expected !== undefined && current.value !== expected)); tries++) {
+					await delay(50);
+					current = await scan();
+				}
+				return current;
+			};
+			const apply = async (): Promise<EffortResult> => {
+				let current = await sample(mode === "verify" ? target : undefined);
+				if (current.value === null) return { reason: mode === "set" ? "effort_unavailable" : "effort_unconfirmed" };
+				if (!current.proven || (mode === "verify" && current.value !== target)) return { reason: "effort_unconfirmed" };
+				for (let step = 0; step < 4 && current.value !== null && current.value !== target; step++) {
+					const focused = await scan(true);
+					if (!focused.focused || !focused.proven || focused.value !== current.value) return { reason: "effort_unconfirmed" };
+					if (mode === "set") previous ??= current.value;
+					const increment = current.value < target ? 1 : -1;
+					await effortKey(increment > 0 ? "ArrowRight" : "ArrowLeft");
+					const next = await sample(current.value + increment);
+					if (next.value === current.value && next.locked) return { reason: "effort_unavailable" };
+					if (!next.proven || next.value !== current.value + increment) return { reason: "effort_unconfirmed" };
+					current = next;
+				}
+				return current.value === target ? {} : { reason: "effort_unconfirmed" };
+			};
+			result = await apply();
+		} catch {
+			result = { reason: "effort_unconfirmed" };
+		}
+		if (session) {
+			try {
+				const isOpen = await evaluate<boolean>(`
+					${guard}
+					${controls}
+					if (location.href !== ${JSON.stringify(session.url)} || !button) throw Error("Effort menu moved");
+					return button.getAttribute("aria-expanded") === "true";
+				`, "() => null");
+				if (isOpen) await effortKey("Escape");
+				await evaluate(`
+					${guard}
+					${controls}
+					if (location.href !== ${JSON.stringify(session.url)} || !button ||
+						button.getAttribute("aria-expanded") === "true") throw Error("Effort menu remains open");
+					if (${session.composerFocused}) dom.composer?.focus();
+					return true;
+				`);
+			} catch {
+				result.reason ??= "effort_unconfirmed";
+			}
+		}
+		return { ...result, previous };
+	};
 	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {
+		effort: provider === "chatgpt" ? effort : undefined,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: (signal) => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };", undefined, signal),
 		type: async (prompt, identity, onInsert) => {
@@ -173,7 +296,8 @@ export async function withChatCdpPage<T>(
 				return;
 			}
 			await evaluate(`
-				if (identity !== ${JSON.stringify(identity)} || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
+				if (identity !== ${JSON.stringify(identity)} ||
+					(${JSON.stringify(effortUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
 					throw Error("Composer changed");
 				}
 				dom.composer.focus();
@@ -205,7 +329,8 @@ export async function withChatCdpPage<T>(
 					dom.snapshot.users.at(-1)?.text !== ${JSON.stringify(newest?.text)}`
 				: `JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}`;
 			await evaluate(`
-				if (identity !== ${JSON.stringify(baseline.document)} || dom.action !== ${JSON.stringify(action)} ||
+				if (identity !== ${JSON.stringify(baseline.document)} ||
+					(${JSON.stringify(effortUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl)}) || dom.action !== ${JSON.stringify(action)} ||
 					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
 					dom.snapshot.dots !== ${baseline.dots} ||
 					dom.snapshot.superhuman?.userCount !== ${JSON.stringify(baseline.superhuman?.userCount)} ||

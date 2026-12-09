@@ -2,7 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { Command, CommanderError, Option } from "commander";
 import { z } from "zod";
-import { readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatTraceDetail, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
+import { CHAT_EFFORTS, type ChatEffort, readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatTraceDetail, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
 import { ChatCdpCommandError, parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
 const sent = z.object({
@@ -56,12 +56,15 @@ const program = new Command().name("chat-cdp");
 const sendCommand = program.command("send")
 	.exitOverride()
 	.option("--trace", "write timestamped send stages to stderr")
+	.addOption(new Option("--effort <level>", "ChatGPT thinking effort").choices([...CHAT_EFFORTS]).default("current"))
+	.option("--effort-restore", "restore the prior ChatGPT thinking effort", true)
+	.option("--no-effort-restore", "keep the requested ChatGPT thinking effort")
 	.requiredOption("--prompt-file <file>", "UTF-8 prompt file")
 	.addOption(new Option("--provider <provider>", "provider for current or new").choices(["chatgpt", "claude", "superhuman"]))
 	.option("--target <target>", "current, new, a ChatGPT GPT URL, a Claude new/chat URL, or a Superhuman root/task target", "current")
 	.option("--tab <id>", "existing chat page target ID")
 	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
-	.action(async (options: { promptFile: string; target: string; tab?: string; port?: string; trace?: boolean; provider?: ChatCdpProvider }) => {
+	.action(async (options: { promptFile: string; effort: ChatEffort; effortRestore: boolean; target: string; tab?: string; port?: string; trace?: boolean; provider?: ChatCdpProvider }) => {
 		const trace = options.trace ? traceSend : undefined;
 		trace?.("validating");
 		const target = parseChatTarget(options.target);
@@ -77,6 +80,9 @@ const sendCommand = program.command("send")
 				...await sendChat(page, prompt, {
 					...timing,
 					trace,
+					effort: options.effort,
+					effortRestore: options.effortRestore,
+					onEffortSet: trace ? undefined : () => console.error(JSON.stringify({ state: "effort_set" })),
 					onTyped: trace ? undefined : () => console.error(JSON.stringify({ state: "typed" })),
 				}),
 				tabId,

@@ -400,7 +400,8 @@ and only if its visible text still exactly matches the prompt it entered.
 Failed and uncertain send receipts include `composer_left_text` and `cleared`.
 The first field reflects the last available composer observation. A preflight
 failure with no composer observation reports false. The second field records
-whether the exact-prompt cleanup succeeded. Use `chat-cdp send --trace` with the
+whether the exact-prompt cleanup succeeded. For normal ChatGPT chats, see the
+[effort levels and restoration options](chat-effort.md). Use `chat-cdp send --trace` with the
 usual send arguments to emit timestamped stage names to stderr. Send verdicts
 and relevant trace stages include observed `visibility` (`visible` or `hidden`).
 A verdict before the first page observation reports `visibility: null`. These

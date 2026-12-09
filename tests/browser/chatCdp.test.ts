@@ -1064,3 +1064,18 @@ test.each([
 	expect(result).toMatchObject({ state: "failed", reason: "turn_changed" });
 	expect(dispatch).not.toHaveBeenCalled();
 });
+
+test("stale effort proof prevents typing and dispatch", async () => {
+	const { document, visible } = fixture("current");
+	const type = vi.fn();
+	const dispatch = vi.fn();
+	const result = await sendChat({
+		observe: async () => snapshotChat(document, visible, "document"),
+		type, dispatch,
+		effort: async () => ({ reason: "effort_unconfirmed" }),
+		screenshot: async () => "unused.png",
+	}, "Reply OK", { now: () => 0, pause: async () => {}, effort: "standard" });
+	expect(result).toMatchObject({ state: "failed", reason: "effort_unconfirmed" });
+	expect(type).not.toHaveBeenCalled();
+	expect(dispatch).not.toHaveBeenCalled();
+});
