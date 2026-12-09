@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from "node:fs/promises";
-import { Command, Option } from "commander";
+import { Command, CommanderError, Option } from "commander";
 import { z } from "zod";
 import { readChat, readChatTurns, sendChat, waitChat } from "../src/browser/actions/chatCdp.js";
 import { ChatCdpCommandError, parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
@@ -23,7 +23,7 @@ const done = z.object({
 });
 const timing = {
 	now: () => performance.now(),
-	pause: () => new Promise<void>((resolve) => setTimeout(resolve, 250)),
+	pause: (maxMs = 250) => new Promise<void>((resolve) => setTimeout(resolve, Math.min(250, maxMs))),
 };
 async function readJson(path: string): Promise<unknown> {
 	try {
@@ -33,25 +33,35 @@ async function readJson(path: string): Promise<unknown> {
 	}
 }
 
+function traceSend(stage: string): void {
+	console.error(JSON.stringify({ stage, timestamp: new Date().toISOString() }));
+}
+
 const program = new Command().name("chat-cdp");
-program.command("send")
+const sendCommand = program.command("send")
+	.exitOverride()
+	.option("--trace", "write timestamped send stages to stderr")
 	.requiredOption("--prompt-file <file>", "UTF-8 prompt file")
 	.option("--target <target>", "current, new, or a ChatGPT GPT URL", "current")
 	.option("--tab <id>", "existing ChatGPT page target ID")
 	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
-	.action(async (options: { promptFile: string; target: string; tab?: string; port?: string }) => {
+	.action(async (options: { promptFile: string; target: string; tab?: string; port?: string; trace?: boolean }) => {
+		const trace = options.trace ? traceSend : undefined;
+		trace?.("validating");
 		const target = parseChatTarget(options.target);
 		const port = parseChatCdpPort(options.port);
 		const prompt = await readFile(options.promptFile, "utf8").catch(() => {
 			throw new ChatCdpCommandError("invalid_prompt", "Expected a readable prompt file.");
 		});
 		if (!prompt.trim()) throw new ChatCdpCommandError("invalid_prompt", "Prompt file is empty.");
+		trace?.("attaching");
 		const result = await withChatCdpPage(
 			{ port, target, tabId: options.tab },
 			async (page, tabId) => ({
 				...await sendChat(page, prompt, {
 					...timing,
-					onTyped: () => console.error(JSON.stringify({ state: "typed" })),
+					trace,
+					onTyped: trace ? undefined : () => console.error(JSON.stringify({ state: "typed" })),
 				}),
 				tabId,
 				port,
@@ -119,8 +129,20 @@ program.command("inspect")
 try {
 	await program.parseAsync();
 } catch (error) {
-	const reason = error instanceof ChatCdpCommandError ? error.reason :
-		error instanceof z.ZodError ? "invalid_receipt" : "operation_failed";
-	console.log(JSON.stringify({ state: "failed", reason, screenshotPath: null }));
-	process.exitCode = 1;
+	if (!(error instanceof CommanderError && error.exitCode === 0)) {
+		const reason = error instanceof ChatCdpCommandError ? error.reason :
+			error instanceof z.ZodError ? "invalid_receipt" : "operation_failed";
+		const sendFailure = process.argv[2] === "send";
+		if (sendFailure && sendCommand.opts().trace) {
+			traceSend(reason);
+			traceSend("failed");
+		}
+		console.log(JSON.stringify({
+			state: "failed",
+			reason,
+			screenshotPath: null,
+			...(sendFailure && { composer_left_text: false, cleared: false }),
+		}));
+		process.exitCode = 1;
+	}
 }

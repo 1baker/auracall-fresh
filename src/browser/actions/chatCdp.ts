@@ -42,21 +42,23 @@ export type ChatSnapshot = {
 
 export interface ChatPage {
 	observe(): Promise<ChatSnapshot>;
-	type(text: string, document: string): Promise<void>;
+	type(text: string, document: string, onInsert: () => void): Promise<void>;
+	clearPrompt?(prompt: string, document: string): Promise<boolean>;
 	dispatch(action: Action, prompt: string, baseline: ChatSnapshot): Promise<void>;
 	screenshot(): Promise<string>;
 }
 
 type Timing = {
 	now: () => number;
-	pause: () => Promise<void>;
+	pause: (maxMs?: number) => Promise<void>;
 	timeoutMs?: number;
 	stableMs?: number;
 	onTyped?: () => void;
+	trace?: (stage: string) => void;
 };
 const defaultTiming: Timing = {
 	now: () => performance.now(),
-	pause: () => new Promise((resolve) => setTimeout(resolve, 250)),
+	pause: (maxMs = 250) => new Promise((resolve) => setTimeout(resolve, Math.min(250, maxMs))),
 };
 type FailureReason =
 	| "composer_unavailable"
@@ -68,6 +70,10 @@ type FailureReason =
 type Failure = { state: "failed"; reason: FailureReason; screenshotPath: string | null };
 type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null };
 type WaitTimeout = { state: "uncertain"; reason: "wait_timeout"; screenshotPath: null };
+type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
+	reason: FailureReason | "send_not_ready";
+})) & { composer_left_text: boolean; cleared: boolean };
+const SEND_READINESS_MS = 30_000;
 const WAIT_TIMEOUT_MS = 120_000;
 const TURN_STABLE_MS = 5_000;
 
@@ -247,49 +253,99 @@ export async function sendChat(
 	page: ChatPage,
 	prompt: string,
 	timing = defaultTiming,
-): Promise<SentChat | Failure | Uncertain> {
+): Promise<SentChat | SendFailure> {
 	let dispatched = false;
+	let typedIn: string | undefined;
+	let lastSnapshot: ChatSnapshot | undefined;
+	const observe = async () => {
+		lastSnapshot = await page.observe();
+		return lastSnapshot;
+	};
+	const finish = async (reason: SendFailure["reason"]): Promise<SendFailure> => {
+		let cleared = false;
+		if (!dispatched && typedIn !== undefined && page.clearPrompt) {
+			timing.trace?.("cleanup_started");
+			cleared = await page.clearPrompt(prompt, typedIn).catch(() => false);
+			if (cleared && lastSnapshot?.document === typedIn) {
+				lastSnapshot = { ...lastSnapshot, composer: "" };
+			}
+			timing.trace?.(cleared ? "composer_cleared" : "composer_preserved");
+		}
+		await observe().catch(() => undefined);
+		const receipt = {
+			composer_left_text: Boolean(lastSnapshot?.composer),
+			cleared,
+			screenshotPath: await evidence(page),
+		};
+		if (reason === "send_unconfirmed") {
+			timing.trace?.("uncertain");
+			return { state: "uncertain", reason, ...receipt };
+		}
+		timing.trace?.(reason);
+		timing.trace?.("failed");
+		return { state: "failed", reason, ...receipt };
+	};
 	try {
-		const before = await page.observe();
-		if (before.composer === null || before.busy) return failure(page, "composer_unavailable");
-		if (before.composer !== "") return failure(page, "composer_not_empty");
-		await page.type(prompt, before.document);
+		timing.trace?.("observing");
+		const before = await observe();
+		if (before.composer === null || before.busy) return finish("composer_unavailable");
+		if (before.composer !== "") return finish("composer_not_empty");
+		timing.trace?.("typing");
+		await page.type(prompt, before.document, () => {
+			typedIn = before.document;
+		});
+		typedIn = before.document;
+		timing.onTyped?.();
+		timing.trace?.("typed");
+		timing.trace?.("waiting_for_send");
 		const priorUsers = before.users.map(({ key }) => key);
-		const readinessDeadline = timing.now() + 8_000;
+		const readinessDeadline = timing.now() + SEND_READINESS_MS;
 		let ready: ChatSnapshot | undefined;
-		while (timing.now() <= readinessDeadline) {
-			const typed = await page.observe();
+		let needsButton = before.action !== "enter";
+		while (timing.now() < readinessDeadline) {
+			// An in-flight read must not extend the readiness window.
+			const remaining = readinessDeadline - timing.now();
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const typed = await Promise.race([
+				page.observe(),
+				new Promise<null>((resolve) => {
+					timer = setTimeout(() => resolve(null), remaining);
+				}),
+			]).finally(() => clearTimeout(timer));
+			if (!typed || timing.now() >= readinessDeadline) break;
+			lastSnapshot = typed;
 			if (typed.document !== before.document || typed.dots !== before.dots)
-				return failure(page, "target_changed");
+				return finish("target_changed");
 			// On a virtualized list, only the newest visible user turn is relevant.
 			const userChanged = before.dots
 				? typed.users.at(-1)?.key !== before.users.at(-1)?.key
 				: JSON.stringify(typed.users.map(({ key }) => key)) !== JSON.stringify(priorUsers);
-			if (userChanged || typed.busy) {
-				return {
-					state: "uncertain",
-					reason: "send_unconfirmed",
-					screenshotPath: await evidence(page),
-				};
-			}
-			if (typed.composer !== prompt) return failure(page, "composer_mismatch");
-			if (typed.action && timing.now() <= readinessDeadline) {
+			if (userChanged || typed.busy) return finish("send_unconfirmed");
+			if (typed.composer !== prompt) return finish("composer_mismatch");
+			// A temporarily unmounted Send button does not authorize Enter.
+			if (typed.action !== "enter") needsButton = true;
+			if (typed.action === "click" || (typed.action === "enter" && !needsButton)) {
 				ready = typed;
 				break;
 			}
-			await timing.pause();
+			const left = readinessDeadline - timing.now();
+			if (left > 0) await timing.pause(left);
 		}
-		if (!ready?.action) return failure(page, "composer_unavailable");
-		timing.onTyped?.();
+		if (!ready?.action) return finish("send_not_ready");
+		timing.trace?.("send_ready");
 		const deadline = timing.now() + (timing.timeoutMs ?? 60_000);
+		timing.trace?.("dispatch_started");
 		dispatched = true;
 		try {
 			await page.dispatch(ready.action, prompt, ready);
+			timing.trace?.("dispatch_acknowledged");
 		} catch {
 			// A lost acknowledgement does not prove whether the page handled the action.
+			timing.trace?.("dispatch_unacknowledged");
 		}
+		timing.trace?.("confirming");
 		while (timing.now() <= deadline) {
-			const current = await page.observe().catch(() => null);
+			const current = await observe().catch(() => null);
 			if (!current) {
 				await timing.pause();
 				continue;
@@ -304,6 +360,7 @@ export async function sendChat(
 			if (!before.dots && current.users.filter(({ key }) => !priorUsers.includes(key)).length > 1)
 				break;
 			if (current.composer === "" && newest?.text === prompt && !priorUsers.includes(newest.key)) {
+				timing.trace?.("sent");
 				return {
 					state: "sent",
 					document: before.document,
@@ -316,9 +373,9 @@ export async function sendChat(
 			await timing.pause();
 		}
 	} catch {
-		if (!dispatched) return failure(page, "page_unavailable");
+		if (!dispatched) return finish("page_unavailable");
 	}
-	return { state: "uncertain", reason: "send_unconfirmed", screenshotPath: await evidence(page) };
+	return finish("send_unconfirmed");
 }
 
 function isReplyText(text: string): boolean {

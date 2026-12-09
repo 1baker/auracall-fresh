@@ -255,7 +255,7 @@ test("inspect recognizes Derpy's sender-labelled message wrappers without output
 	expect(JSON.stringify(structure)).not.toMatch(/Reply OK|Derpy/);
 });
 
-test("invalid target yields a closed CLI failure before reading the prompt or attaching", () => {
+test("invalid target yields a closed CLI failure and a text-free trace before attaching", () => {
 	const result = spawnSync(
 		process.execPath,
 		[
@@ -263,6 +263,7 @@ test("invalid target yields a closed CLI failure before reading the prompt or at
 			"tsx",
 			"bin/chat-cdp.ts",
 			"send",
+			"--trace",
 			"--target",
 			"not-a-gpt-url",
 			"--prompt-file",
@@ -275,7 +276,15 @@ test("invalid target yields a closed CLI failure before reading the prompt or at
 		state: "failed",
 		reason: "invalid_target",
 		screenshotPath: null,
+		composer_left_text: false,
+		cleared: false,
 	});
+	const trace = result.stderr.trim().split("\n").map((line) => JSON.parse(line));
+	expect(trace.map(({ stage }) => stage)).toEqual(["validating", "invalid_target", "failed"]);
+	for (const event of trace) {
+		expect(Object.keys(event).sort()).toEqual(["stage", "timestamp"]);
+		expect(new Date(event.timestamp).toISOString()).toBe(event.timestamp);
+	}
 });
 
 test("accepts a dashed UUID paired with a 32-hex Derpy ID", () => {
@@ -377,4 +386,85 @@ test.each([
 		process.exitCode = originalExitCode;
 		output.mockRestore();
 	}
+});
+
+test.each([
+	"unchanged",
+	"edited",
+	"new document",
+])("cleanup checks the visible draft at mutation time (%s)", async (change) => {
+	const { document, window } = parseHTML(
+		readFileSync(new URL("../fixtures/chat-cdp/derpy-sender.html", import.meta.url), "utf8"),
+	);
+	const composer = document.querySelector<HTMLElement>('[role="textbox"]');
+	const button = document.querySelector("button");
+	assert(composer && button);
+	button.setAttribute("disabled", "");
+	composer.focus = () => {
+		Object.defineProperty(document, "activeElement", { value: composer, configurable: true });
+	};
+	for (const node of document.querySelectorAll("*")) {
+		Object.defineProperty(node, "getBoundingClientRect", {
+			value: () => ({ width: 10, height: 10 }),
+		});
+	}
+	const onInput = vi.fn();
+	composer.addEventListener("input", onInput);
+	let elapsed = 0;
+	let changePending = change !== "unchanged";
+	let timeOrigin = 123;
+	const evaluate = vi.fn(({ expression }: { expression: string }) => {
+		// The first page command after the deadline is the conditional mutation.
+		if (changePending && elapsed >= 30_000) {
+			if (change === "edited") composer.textContent = "Changed draft";
+			if (change === "new document") timeOrigin++;
+			changePending = false;
+		}
+		return {
+			result: {
+				value: runInNewContext(expression, {
+					document,
+					window,
+					location: new URL(tab.url),
+					performance: { timeOrigin },
+					getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+					// biome-ignore lint/style/useNamingConvention: Browser global in the fixture context.
+					InputEvent: window.Event,
+				}),
+			},
+		};
+	});
+	const dispatchKeyEvent = vi.fn();
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Runtime: { evaluate },
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Input: {
+			insertText: async ({ text }: { text: string }) => {
+				composer.textContent = text;
+			},
+			dispatchKeyEvent,
+		},
+	});
+	const result = await withChatCdpPage({ port: 9333, target: "current" }, (page) =>
+		sendChat(page, "Reply OK", {
+			now: () => elapsed,
+			pause: async () => {
+				elapsed += 250;
+			},
+		}),
+	);
+
+	expect(result).toMatchObject({
+		state: "failed",
+		reason: "send_not_ready",
+		composer_left_text: change !== "unchanged",
+		cleared: change === "unchanged",
+	});
+	expect(composer.textContent).toBe(
+		{ unchanged: "", edited: "Changed draft", "new document": "Reply OK" }[change],
+	);
+	expect(onInput).toHaveBeenCalledTimes(change === "unchanged" ? 1 : 0);
+	expect(dispatchKeyEvent).not.toHaveBeenCalled();
 });

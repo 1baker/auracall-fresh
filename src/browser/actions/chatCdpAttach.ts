@@ -137,7 +137,7 @@ export async function withChatCdpPage<T>(
 	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: () => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };"),
-		type: async (prompt, identity) => {
+		type: async (prompt, identity, onInsert) => {
 			await evaluate(`
 				if (identity !== ${JSON.stringify(identity)} || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
 					throw Error("Composer changed");
@@ -146,8 +146,24 @@ export async function withChatCdpPage<T>(
 				if (document.activeElement !== dom.composer) throw Error("Composer is not focused");
 				return true;
 			`);
-			await command(() => client.Input.insertText({ text: prompt }));
+			await command(() => {
+				onInsert();
+				return client.Input.insertText({ text: prompt });
+			});
 		},
+		clearPrompt: (prompt, originalDocument) => evaluate<boolean>(`
+			const editor = dom.composer;
+			if (identity !== ${JSON.stringify(originalDocument)} || !editor ||
+				dom.snapshot.composer !== ${JSON.stringify(prompt)}) return false;
+			if (editor.tagName === "TEXTAREA") {
+				Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(editor, "");
+			} else {
+				if (!editor.isContentEditable && editor.getAttribute("contenteditable") !== "true") return false;
+				editor.textContent = "";
+			}
+			editor.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward" }));
+			return editor.tagName === "TEXTAREA" ? editor.value === "" : editor.textContent === "";
+		`),
 		dispatch: async (action, prompt, baseline) => {
 			const newest = baseline.users.at(-1);
 			const userChanged = baseline.dots

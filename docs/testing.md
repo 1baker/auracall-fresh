@@ -7,6 +7,8 @@
   `pnpm test tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
   Run with a fresh temporary HOME. HTML fixtures cover the ChatGPT and Derpy
   shapes, hidden duplicates, stale selectors, and lost acknowledgements. The
+  Derpy fixtures cover a delayed Send after reply completion, a readiness
+  timeout, and exact-prompt cleanup with a concurrent draft change. The
   attach test evaluates the actual page expression with an in-memory fake CDP
   client.
 

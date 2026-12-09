@@ -390,8 +390,19 @@ go to stderr and the final JSON receipt goes to stdout.
 A `sent` receipt requires both an empty composer and a new user turn matching
 the prompt. Run `wait` only after receiving `sent`. If the outcome is
 `uncertain`, inspect the specified local screenshot and the tab before taking
-another action. Failure receipts include a screenshot path when capture succeeds.
-The receipt and screenshot can contain conversation text. Keep them local.
+another action. After typing, the command allows up to 30 seconds for Send
+readiness. If readiness expires before dispatch, it reports `failed` with
+`send_not_ready`. The command clears the composer only before dispatch begins
+and only if its visible text still exactly matches the prompt it entered.
+
+Failed and uncertain send receipts include `composer_left_text` and `cleared`.
+The first field reflects the last available composer observation. A preflight
+failure with no composer observation reports false. The second field records
+whether the exact-prompt cleanup succeeded. Use `chat-cdp send --trace` with the
+usual send arguments to emit timestamped stage names to stderr. These trace
+records omit prompt and reply text. Failure receipts include a screenshot path
+when capture succeeds. The receipt and screenshot can contain conversation
+text. Keep them local.
 
 Use `chat-cdp inspect --tab <id>` to inspect the current conversation's visible
 turn roles, key attribute names and values, and text-node counts. This
