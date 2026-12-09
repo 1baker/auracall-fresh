@@ -193,6 +193,7 @@ test.each([
 });
 
 test.each([
+	{ scenario: "inspect-menu lists normalized controls only", level: "current", inspect: true, expected: "inspected" },
 	{ scenario: "missing model button identifies its stage", level: "current", model: "fable-5.2", step: "button", moves: [], expected: "model_unavailable" },
 	{ scenario: "model menu never opens", level: "current", model: "fable-5.2", step: "menu_open", moves: [15], expected: "model_unavailable" },
 	{ scenario: "More models never opens", level: "current", model: "fable-5.2", step: "more", moves: [15, 65, 15], expected: "model_unavailable" },
@@ -263,7 +264,7 @@ test.each([
 			const selected = radios[(x - 75) / 10];
 			expect(selected.closest("[hidden]")).toBeNull();
 			expect(selected.getAttribute("aria-disabled")).not.toBe("true");
-			model = selected.textContent!;
+			model = selected.textContent!.replace(/[\uE000-\uF8FF\u200B-\u200D\uFEFF]/g, "").trim();
 			for (const radio of radios) radio.setAttribute("aria-checked", String(radio === selected));
 			setLabel("Medium");
 			menu.setAttribute("hidden", "");
@@ -323,12 +324,44 @@ test.each([
 			dispatchKeyEvent: () => { throw Error("Claude effort and Send use mouse actions"); },
 		},
 	});
+	if ("inspect" in fixture) {
+		transcript.textContent = "Private chat text";
+		const originalArgv = process.argv;
+		const originalExitCode = process.exitCode;
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		try {
+			vi.resetModules();
+			process.argv = ["node", "chat-cdp", "inspect-menu", "--provider=claude", "--tab=" + tab.id];
+			await import("../../bin/chat-cdp.js");
+			expect(JSON.parse(output.mock.calls[0][0])).toEqual({
+				items: [
+					{ role: "menuitemradio", text: "Opus 5.5" },
+					{ role: "menuitem", text: "Effort High" },
+					{ role: "menuitem", text: "More models" },
+					{ role: "menuitemradio", text: "Fable 5.2" },
+					{ role: "menuitemradio", text: "Sonnet 5.5" },
+					{ role: "menuitemradio", text: "Haiku 5.5" },
+					{ role: "menuitemradio", text: "Opus 4.8" },
+				],
+			});
+			expect(typedLabel).toBeNull();
+			expect(submit).not.toHaveBeenCalled();
+			expect(menu.hasAttribute("hidden") && moreModels.hasAttribute("hidden")).toBe(true);
+			expect(mouse.mock.calls.filter(([event]) => event.type === "mouseReleased").map(([event]) => event.x))
+				.toEqual([15, 65, 15]);
+		} finally {
+			process.argv = originalArgv;
+			process.exitCode = originalExitCode;
+			output.mockRestore();
+		}
+		return;
+	}
 	const result = await withChatCdpPage({ port: 9333, target: new URL(claudeUrl) }, page =>
 		sendChat(page, "newline" in fixture ? "Reply OK\n" : "Reply OK", { now: () => performance.now(), timeoutMs: 150,
 			pause: async () => {}, effort: fixture.level, effortRestore: false,
 			model: "model" in fixture ? fixture.model : undefined, modelRestore: "restore" in fixture }));
 	if (fixture.expected === "sent") {
-		expect(result).toMatchObject({ state: "sent" });
+		expect(result, JSON.stringify(result)).toMatchObject({ state: "sent" });
 		expect(submit).toHaveBeenCalledOnce();
 		expect(typedLabel).toBe("label" in fixture ? fixture.label : "Opus 5.5 High");
 		if ("restore" in fixture) {

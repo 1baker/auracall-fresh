@@ -161,6 +161,19 @@ program.command("inspect")
 		console.log(JSON.stringify(result));
 	});
 
+program.command("inspect-menu")
+	.description("Read normalized Claude model menu roles and labels")
+	.addOption(new Option("--provider <provider>", "provider").choices(["claude"]).makeOptionMandatory())
+	.requiredOption("--tab <id>", "full CDP page target ID")
+	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
+	.action(async (options: { tab: string; port?: string; provider: "claude" }) => {
+		const items = await withChatCdpPage(
+			{ port: parseChatCdpPort(options.port), target: "current", tabId: options.tab, provider: options.provider },
+			(page) => page.inspectMenu(),
+		);
+		console.log(JSON.stringify({ items }));
+	});
+
 try {
 	await program.parseAsync();
 } catch (error) {

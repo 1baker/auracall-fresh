@@ -5,6 +5,8 @@ Pro control. Both report `effort_limited` before dispatch. The Claude adapter
 checks the top menu and then More models. It opens the selected model's
 Effort submenu and verifies the composer label. The model path waits up to
 three seconds at each menu step and reports which control was unavailable.
+Claude menu matching removes icon glyphs and zero-width characters.
+The inspect-menu command returns normalized menu roles and labels.
 The model menu stays on the selected model unless restoration was requested.
 
 ## 2026-12-09 — Confirm Claude.ai echoes with an omitted final line ending

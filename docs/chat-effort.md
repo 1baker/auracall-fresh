@@ -29,6 +29,11 @@ The launcher allows up to three seconds for each menu step. When it returns
 `button`, `menu_open`, `more`, or `item`.
 A selection that cannot be verified returns `model_unconfirmed`.
 
+To check the available choices before sending, run
+`chat-cdp inspect-menu --provider=claude --tab=<full-id>`. It opens and
+closes the Claude model menu by mouse and prints normalized menu roles and
+labels as JSON.
+
 When you request both controls, the launcher selects the Claude model
 first, then uses the selected model's Effort submenu. `light`, `standard`,
 and `heavy` select Low, Medium, and High where available. Claude Max is
