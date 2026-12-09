@@ -1,7 +1,7 @@
 import { isAnswerNowPlaceholderText } from "./assistantResponse.js";
 
 export const CHAT_CDP_SELECTORS = {
-	version: 1,
+	version: 2,
 	composer: [
 		'form[data-chatgpt-composer] [role="textbox"][contenteditable="true"]',
 		'[role="textbox"][contenteditable="true"]',
@@ -17,6 +17,11 @@ export const CHAT_CDP_SELECTORS = {
 	user: '[data-user-message-bubble="true"], [data-message-author-role="user"], [data-turn="user"], [data-content-search-unit-key$=":user"]',
 	assistant:
 		'[data-response-body], [data-dil-response], [data-message-author-role="assistant"], [data-turn="assistant"], [data-content-search-unit-key$=":assistant"]',
+	dots: {
+		message: "[data-message-id][aria-describedby]",
+		fittedText: '[data-fitted-message-text="true"]',
+		busy: '[aria-busy="true"]',
+	},
 	turn: '[data-turn-key], [data-message-id], [data-testid^="conversation-turn"]',
 	terminal: '[data-talvt-turn-state="complete"], [data-message-status="finished_successfully"]',
 	completion:
@@ -27,6 +32,7 @@ type Action = "click" | "enter";
 type Turn = { key: string; position: number; text: string; complete: boolean };
 export type ChatSnapshot = {
 	document: string;
+	dots: boolean;
 	composer: string | null;
 	action: Action | null;
 	users: Turn[];
@@ -58,10 +64,11 @@ type FailureReason =
 	| "composer_mismatch"
 	| "target_changed"
 	| "page_unavailable"
-	| "reply_timeout"
 	| "turn_changed";
 type Failure = { state: "failed"; reason: FailureReason; screenshotPath: string | null };
 type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null };
+type WaitTimeout = { state: "uncertain"; reason: "wait_timeout"; screenshotPath: null };
+const WAIT_TIMEOUT_MS = 120_000;
 
 export type SentChat = {
 	state: "sent";
@@ -73,11 +80,55 @@ export type SentChat = {
 };
 export type DoneChat = { state: "done"; userKey: string; assistantKey: string; text: string };
 
+type TurnRole = "user" | "assistant";
+type TurnNode = { node: Element; role: TurnRole; dots: boolean };
+
+export function findChatTurns(
+	document: Document,
+	root: ParentNode | null,
+	visible: (node: Element) => boolean,
+	selectors: typeof CHAT_CDP_SELECTORS,
+	dots: boolean,
+): TurnNode[] {
+	if (!root) return [];
+	if (dots) {
+		const messages = Array.from(root.querySelectorAll(selectors.dots.message)).filter(visible);
+		if (messages.length) {
+			return messages.flatMap<TurnNode>((node) => {
+				const senderId = node
+					.getAttribute("aria-describedby")
+					?.split(/\s+/)
+					.find((id) => id.endsWith("-sender"));
+				const sender = senderId ? document.getElementById(senderId) : null;
+				const label = (sender?.getAttribute("aria-label") ?? sender?.textContent ?? "")
+					.trim()
+					.toLowerCase();
+				if (/^(?:you|user|your message|you said)[:.]?$/.test(label)) {
+					return [{ node, role: "user", dots: true }];
+				}
+				if (/^(?:derpy|assistant|chatgpt|derpy said|chatgpt said)[:.]?$/.test(label)) {
+					return [{ node, role: "assistant", dots: true }];
+				}
+				return [];
+			});
+		}
+	}
+	return Array.from(root.querySelectorAll(`${selectors.user}, ${selectors.assistant}`))
+		.filter(visible)
+		.map((node) => ({
+			node,
+			role: node.matches(selectors.user) ? "user" : "assistant",
+			dots: false,
+		}));
+}
+
 /** This function is also serialized into the owning page. Keep its dependencies explicit. */
 export function chatDom(
 	document: Document,
 	visible: (node: Element) => boolean,
 	selectors: typeof CHAT_CDP_SELECTORS,
+	dots: boolean,
+	findTurns = findChatTurns,
 ) {
 	const enabled = (node: Element) =>
 		!node.hasAttribute("disabled") &&
@@ -101,11 +152,16 @@ export function chatDom(
 	const send = buttons.length === 1 && enabled(buttons[0]) ? buttons[0] : null;
 	const action: Action | null =
 		composer && (buttons.length === 0 ? "enter" : send ? "click" : null);
-	const order = new Map(
-		Array.from(region?.querySelectorAll(`${selectors.user}, ${selectors.assistant}`) ?? []).map(
-			(node, index) => [node, index],
-		),
-	);
+	const observed = findTurns(document, region, visible, selectors, dots);
+	const order = new Map(observed.map(({ node }, index) => [node, index]));
+	const busy =
+		Array.from(document.querySelectorAll(selectors.stop)).some(visible) ||
+		(dots &&
+			observed.some(
+				({ node }) =>
+					node.matches(selectors.dots.busy) ||
+					Array.from(node.querySelectorAll(selectors.dots.busy)).some(visible),
+			));
 	const text = (node: HTMLElement) => {
 		if (node.tagName === "TEXTAREA") return (node as HTMLTextAreaElement).value;
 		const paragraphs = Array.from(node.children);
@@ -114,11 +170,12 @@ export function chatDom(
 		}
 		return node.innerText ?? node.textContent ?? "";
 	};
-	const turns = (selector: string, assistant: boolean, userKeys = new Set<string>()): Turn[] => {
-		const nodes = Array.from(region?.querySelectorAll(selector) ?? []).filter(visible);
+	const turns = (role: TurnRole, userKeys = new Set<string>()): Turn[] => {
+		const matching = observed.filter((entry) => entry.role === role);
 		const unique = new Map<string, Turn>();
-		for (const node of nodes) {
-			if (nodes.some((candidate) => candidate !== node && node.contains(candidate))) continue;
+		for (const { node, dots: senderLabelled } of matching) {
+			if (matching.some(({ node: candidate }) => candidate !== node && node.contains(candidate)))
+				continue;
 			const group = node.closest(selectors.turn);
 			const groupKey =
 				group?.getAttribute("data-turn-key") ??
@@ -134,13 +191,17 @@ export function chatDom(
 			while (userKeys.has(key)) key = `assistant:${key}`;
 			if (unique.has(key)) continue;
 			const content =
-				node.querySelector("[data-response-body], [data-dil-response], .markdown") ?? node;
+				node.querySelector(
+					senderLabelled
+						? selectors.dots.fittedText
+						: "[data-response-body], [data-dil-response], .markdown",
+				) ?? node;
 			unique.set(key, {
 				key,
 				position: order.get(node) ?? -1,
 				text: text(content as HTMLElement),
 				complete:
-					assistant &&
+					role === "assistant" &&
 					Boolean(
 						node.closest(selectors.terminal) ||
 							group?.querySelector(selectors.terminal) ||
@@ -150,14 +211,13 @@ export function chatDom(
 		}
 		return [...unique.values()];
 	};
-	const users = turns(selectors.user, false);
-	const assistants = turns(selectors.assistant, true, new Set(users.map(({ key }) => key)));
-	const busy = Array.from(document.querySelectorAll(selectors.stop)).some(visible);
+	const users = turns("user");
+	const assistants = turns("assistant", new Set(users.map(({ key }) => key)));
 	return {
 		composer,
 		send,
 		action,
-		snapshot: { composer: composer ? text(composer) : null, action, users, assistants, busy },
+		snapshot: { dots, composer: composer ? text(composer) : null, action, users, assistants, busy },
 	};
 }
 
@@ -165,8 +225,9 @@ export function snapshotChat(
 	document: Document,
 	visible: (node: Element) => boolean,
 	identity: string,
+	dots = false,
 ): ChatSnapshot {
-	return { ...chatDom(document, visible, CHAT_CDP_SELECTORS).snapshot, document: identity };
+	return { ...chatDom(document, visible, CHAT_CDP_SELECTORS, dots).snapshot, document: identity };
 }
 
 async function evidence(page: ChatPage): Promise<string | null> {
@@ -197,11 +258,13 @@ export async function sendChat(
 		let ready: ChatSnapshot | undefined;
 		while (timing.now() <= readinessDeadline) {
 			const typed = await page.observe();
-			if (typed.document !== before.document) return failure(page, "target_changed");
-			if (
-				JSON.stringify(typed.users.map(({ key }) => key)) !== JSON.stringify(priorUsers) ||
-				typed.busy
-			) {
+			if (typed.document !== before.document || typed.dots !== before.dots)
+				return failure(page, "target_changed");
+			// On a virtualized list, only the newest visible user turn is relevant.
+			const userChanged = before.dots
+				? typed.users.at(-1)?.key !== before.users.at(-1)?.key
+				: JSON.stringify(typed.users.map(({ key }) => key)) !== JSON.stringify(priorUsers);
+			if (userChanged || typed.busy) {
 				return {
 					state: "uncertain",
 					reason: "send_unconfirmed",
@@ -230,19 +293,20 @@ export async function sendChat(
 				await timing.pause();
 				continue;
 			}
-			if (timing.now() > deadline || current.document !== before.document) break;
-			const fresh = current.users.filter(({ key }) => !priorUsers.includes(key));
-			if (fresh.length > 1) break;
 			if (
-				current.composer === "" &&
-				fresh.length === 1 &&
-				fresh[0].text === prompt &&
-				current.users.at(-1)?.key === fresh[0].key
-			) {
+				timing.now() > deadline ||
+				current.document !== before.document ||
+				current.dots !== before.dots
+			)
+				break;
+			const newest = current.users.at(-1);
+			if (!before.dots && current.users.filter(({ key }) => !priorUsers.includes(key)).length > 1)
+				break;
+			if (current.composer === "" && newest?.text === prompt && !priorUsers.includes(newest.key)) {
 				return {
 					state: "sent",
 					document: before.document,
-					userKey: fresh[0].key,
+					userKey: newest.key,
 					action: ready.action,
 					userText: prompt,
 					baselineAssistantKeys: before.assistants.map(({ key }) => key),
@@ -262,51 +326,75 @@ export async function waitChat(
 	options: Timing & {
 		onReplying?: (assistantKey: string) => void;
 	} = defaultTiming,
-): Promise<DoneChat | Failure> {
-	const deadline = options.now() + (options.timeoutMs ?? 30 * 60_000);
-	let replying = false;
-	let stable: { key: string; text: string; since: number } | undefined;
-	try {
-		while (options.now() <= deadline) {
-			const current = await page.observe();
-			const now = options.now();
-			if (now > deadline) break;
-			if (current.document !== sent.document) return failure(page, "target_changed");
-			const user = current.users.at(-1);
-			if (!user || user.key !== sent.userKey || user.text !== sent.userText)
-				return failure(page, "turn_changed");
-			const candidates = current.assistants.filter(
-				({ key, position }) =>
-					position > user.position && !sent.baselineAssistantKeys.includes(key),
-			);
-			if (candidates.length > 1) return failure(page, "turn_changed");
-			const reply = candidates[0];
-			if (reply?.text.trim() && !isAnswerNowPlaceholderText(reply.text)) {
-				// One candidate after the same confirmed user turn remains attributable
-				// as ChatGPT replaces its streaming container with the settled message.
-				if (!replying) options.onReplying?.(reply.key);
-				replying = true;
-				if (current.busy || !reply.complete) {
+): Promise<DoneChat | Failure | WaitTimeout> {
+	const timeoutMs = options.timeoutMs ?? WAIT_TIMEOUT_MS;
+	const deadline = options.now() + timeoutMs;
+	const timeout: WaitTimeout = { state: "uncertain", reason: "wait_timeout", screenshotPath: null };
+	let stopped = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const hardLimit = new Promise<WaitTimeout>((resolve) => {
+		timer = setTimeout(() => {
+			stopped = true;
+			resolve(timeout);
+		}, timeoutMs);
+	});
+	const expired = () => stopped || options.now() >= deadline;
+	const poll = async (): Promise<DoneChat | Failure | WaitTimeout> => {
+		let replying = false;
+		let stable: { key: string; text: string; since: number } | undefined;
+		try {
+			while (!expired()) {
+				const current = await page.observe();
+				const now = options.now();
+				if (stopped || now >= deadline) break;
+				if (current.document !== sent.document) return failure(page, "target_changed");
+				const user = current.users.at(-1);
+				if (current.dots && !current.users.some(({ key }) => key === sent.userKey)) {
+					// The virtualized list can temporarily unmount the confirmed user turn.
 					stable = undefined;
-				} else if (!stable || stable.key !== reply.key || stable.text !== reply.text) {
-					stable = { key: reply.key, text: reply.text, since: now };
-				} else if (now - stable.since >= (options.stableMs ?? 5_000)) {
-					return {
-						state: "done",
-						userKey: sent.userKey,
-						assistantKey: reply.key,
-						text: reply.text,
-					};
+					await options.pause();
+					continue;
 				}
-			} else {
-				stable = undefined;
+				if (!user || user.key !== sent.userKey || user.text !== sent.userText)
+					return failure(page, "turn_changed");
+				const followsUser = ({ key, position }: Turn) =>
+					position > user.position && !sent.baselineAssistantKeys.includes(key);
+				const candidates = current.dots
+					? current.assistants.slice(-1).filter(followsUser)
+					: current.assistants.filter(followsUser);
+				if (candidates.length > 1) return failure(page, "turn_changed");
+				const reply = candidates[0];
+				if (reply?.text.trim() && !isAnswerNowPlaceholderText(reply.text)) {
+					if (!replying) options.onReplying?.(reply.key);
+					replying = true;
+					if (current.busy || (!current.dots && !reply.complete)) {
+						stable = undefined;
+					} else if (!stable || stable.key !== reply.key || stable.text !== reply.text) {
+						stable = { key: reply.key, text: reply.text, since: now };
+					} else if (now - stable.since >= (options.stableMs ?? 5_000)) {
+						return {
+							state: "done",
+							userKey: sent.userKey,
+							assistantKey: reply.key,
+							text: reply.text,
+						};
+					}
+				} else {
+					stable = undefined;
+				}
+				await options.pause();
 			}
-			await options.pause();
+		} catch {
+			if (!expired()) return failure(page, "page_unavailable");
 		}
-	} catch {
-		return failure(page, "page_unavailable");
+		return timeout;
+	};
+	try {
+		return await Promise.race([poll(), hardLimit]);
+	} finally {
+		stopped = true;
+		clearTimeout(timer);
 	}
-	return failure(page, "reply_timeout");
 }
 
 export function readChat(done: DoneChat): string {
@@ -324,6 +412,8 @@ export function inspectChatTurns(
 	document: Document,
 	visible: (node: Element) => boolean,
 	selectors: typeof CHAT_CDP_SELECTORS,
+	dots: boolean,
+	findTurns = findChatTurns,
 ): ChatTurnStructure[] {
 	const regions = Array.from(document.querySelectorAll(selectors.region)).filter(visible);
 	if (regions.length > 1) throw Error("Ambiguous conversation region");
@@ -337,26 +427,22 @@ export function inspectChatTurns(
 		"data-chatgpt-search-unit-key",
 		"data-testid",
 	];
-	return Array.from(root.querySelectorAll(`${selectors.user}, ${selectors.assistant}`))
-		.filter(visible)
-		.map((node) => {
-			const role = node.matches(selectors.user) ? "user" : "assistant";
-			const keys: ChatTurnStructure["keys"] = [];
-			for (
-				let ancestor: Element | null = node;
-				ancestor && ancestor !== root;
-				ancestor = ancestor.parentElement
-			) {
-				for (const name of names) {
-					const value = ancestor.getAttribute(name);
-					if (!value || (name === "data-testid" && !value.startsWith("conversation-turn")))
-						continue;
-					keys.push({ name, value });
-				}
+	return findTurns(document, root, visible, selectors, dots).map(({ node, role }) => {
+		const keys: ChatTurnStructure["keys"] = [];
+		for (
+			let ancestor: Element | null = node;
+			ancestor && ancestor !== root;
+			ancestor = ancestor.parentElement
+		) {
+			for (const name of names) {
+				const value = ancestor.getAttribute(name);
+				if (!value || (name === "data-testid" && !value.startsWith("conversation-turn"))) continue;
+				keys.push({ name, value });
 			}
-			const walker = document.createTreeWalker(node, 4); // NodeFilter.SHOW_TEXT
-			let textNodeCount = 0;
-			while (walker.nextNode()) textNodeCount++;
-			return { role, keys, textNodeCount };
-		});
+		}
+		const walker = document.createTreeWalker(node, 4); // NodeFilter.SHOW_TEXT
+		let textNodeCount = 0;
+		while (walker.nextNode()) textNodeCount++;
+		return { role, keys, textNodeCount };
+	});
 }

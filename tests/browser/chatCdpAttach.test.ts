@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
@@ -35,33 +36,53 @@ test("ambiguous retained pages fail before making the attach call", async () => 
 	expect(cdp.attach).not.toHaveBeenCalled();
 });
 
-test("the attach adapter evaluates the actual page expression and dispatches one Enter sequence", async () => {
+test.each([
+	false,
+	true,
+])("the attach adapter dispatches one Enter sequence (already-open URL target: %s)", async (urlTarget) => {
+	const url = urlTarget
+		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
+		: tab.url;
+	cdp.list.mockResolvedValue([{ ...tab, url }]);
 	const { document, window } = parseHTML(
 		readFileSync(new URL("../fixtures/chat-cdp/current.html", import.meta.url), "utf8"),
 	);
 	const composer = document.querySelector<HTMLElement>('[role="textbox"]');
 	const conversation = document.querySelector("main");
 	assert(composer && conversation);
+	if (urlTarget) {
+		conversation.innerHTML =
+			'<section data-turn-key="old"><div data-user-message-bubble="true">Old</div></section>' +
+			'<section data-turn-key="latest"><div data-user-message-bubble="true">Latest</div></section>';
+	}
 	composer.focus = () => {
 		Object.defineProperty(document, "activeElement", { value: composer });
 	};
 	const close = vi.fn().mockResolvedValue(undefined);
+	const navigate = vi.fn().mockResolvedValue({ errorText: "The already-open page was reloaded" });
 	const events: string[] = [];
 	cdp.attach.mockResolvedValue({
 		close,
 		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Page: { navigate },
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
 		Runtime: {
-			evaluate: async ({ expression }: { expression: string }) => ({
-				result: {
-					value: runInNewContext(expression, {
-						document,
-						window,
-						location: new URL(tab.url),
-						performance: { timeOrigin: 123 },
-						getComputedStyle: () => ({ visibility: "visible", display: "block" }),
-					}),
-				},
-			}),
+			evaluate: async ({ expression }: { expression: string }) => {
+				if (urlTarget && expression.includes("Send evidence changed")) {
+					conversation.querySelector('[data-turn-key="old"]')?.remove();
+				}
+				return {
+					result: {
+						value: runInNewContext(expression, {
+							document,
+							window,
+							location: new URL(url),
+							performance: { timeOrigin: 123 },
+							getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+						}),
+					},
+				};
+			},
 		},
 		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
 		Input: {
@@ -90,8 +111,17 @@ test("the attach adapter evaluates the actual page expression and dispatches one
 			value: () => ({ width: 10, height: 10 }),
 		});
 	}
-	const result = await withChatCdpPage({ port: 9333, target: "current" }, (page) =>
-		sendChat(page, "Reply OK"),
+	let elapsed = 0;
+	const result = await withChatCdpPage(
+		{ port: 9333, target: urlTarget ? parseChatTarget(url) : "current" },
+		(page) =>
+			sendChat(page, "Reply OK", {
+				now: () => elapsed,
+				pause: async () => {
+					elapsed += 250;
+				},
+				timeoutMs: 500,
+			}),
 	);
 	expect(result).toMatchObject({ state: "sent", userKey: "sent" });
 	expect(cdp.list).toHaveBeenCalledWith({ host: "127.0.0.1", port: 9333 });
@@ -103,6 +133,7 @@ test("the attach adapter evaluates the actual page expression and dispatches one
 	});
 	expect(events).toEqual(["keyDown", "keyUp"]);
 	expect(close).toHaveBeenCalledOnce();
+	expect(navigate).not.toHaveBeenCalled();
 });
 
 test("port configuration and GPT target input are constrained", () => {
@@ -170,4 +201,86 @@ test("inspect reads only known turn key attributes and text-node counts", async 
 	]);
 	expect(JSON.stringify(structure)).not.toContain("PRIVATE_");
 	expect(close).toHaveBeenCalledOnce();
+});
+
+test("accepts the exact paired 32-hex Derpy URL shape", () => {
+	const url =
+		"https://chatgpt.com/dots/0123456789abcdef0123456789abcdef~fedcba9876543210fedcba9876543210";
+	expect(parseChatTarget(url)).toEqual(new URL(url));
+	expect(() => parseChatTarget(url.replace("/dots/", "/g/"))).toThrow();
+});
+
+test("inspect recognizes Derpy's sender-labelled message wrappers without outputting their text", async () => {
+	const url =
+		"https://chatgpt.com/dots/0123456789abcdef0123456789abcdef~fedcba9876543210fedcba9876543210";
+	const { document } = parseHTML(
+		readFileSync(new URL("../fixtures/chat-cdp/derpy-sender.html", import.meta.url), "utf8"),
+	);
+	for (const node of document.querySelectorAll("*")) {
+		node.removeAttribute("hidden");
+		Object.defineProperty(node, "getBoundingClientRect", {
+			value: () => ({ width: 10, height: 10 }),
+		});
+	}
+	cdp.list.mockResolvedValue([{ ...tab, url }]);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Runtime: {
+			evaluate: async ({ expression }: { expression: string }) => ({
+				result: {
+					value: runInNewContext(expression, {
+						document,
+						location: new URL(url),
+						performance: { timeOrigin: 123 },
+						getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+					}),
+				},
+			}),
+		},
+	});
+	const structure = await withChatCdpPage({ port: 9333, target: "current" }, (page) =>
+		page.inspect(),
+	);
+	expect(structure.map(({ role, keys }) => ({ role, keys }))).toEqual([
+		{
+			role: "user",
+			keys: [{ name: "data-message-id", value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbb" }],
+		},
+		{
+			role: "assistant",
+			keys: [{ name: "data-message-id", value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbb" }],
+		},
+	]);
+	expect(JSON.stringify(structure)).not.toMatch(/Reply OK|Derpy/);
+});
+
+test("invalid target yields a closed CLI failure before reading the prompt or attaching", () => {
+	const result = spawnSync(
+		process.execPath,
+		[
+			"--import",
+			"tsx",
+			"bin/chat-cdp.ts",
+			"send",
+			"--target",
+			"not-a-gpt-url",
+			"--prompt-file",
+			"missing-fixture.txt",
+		],
+		{ encoding: "utf8" },
+	);
+	expect(result.status).toBe(1);
+	expect(JSON.parse(result.stdout)).toEqual({
+		state: "failed",
+		reason: "invalid_target",
+		screenshotPath: null,
+	});
+});
+
+test("accepts a dashed UUID paired with a 32-hex Derpy ID", () => {
+	const url =
+		"https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210";
+	expect(parseChatTarget(url)).toEqual(new URL(url));
+	expect(() => parseChatTarget(url.replace("/dots/", "/g/"))).toThrow();
 });

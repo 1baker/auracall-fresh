@@ -7,6 +7,7 @@ import { withCdpCommandTimeout } from "../../../packages/browser-service/src/gua
 import {
 	CHAT_CDP_SELECTORS,
 	chatDom,
+	findChatTurns,
 	inspectChatTurns,
 	type ChatPage,
 	type ChatSnapshot,
@@ -19,23 +20,44 @@ const HOST = "127.0.0.1";
 
 export type ChatTarget = "current" | "new" | URL;
 
+type CommandFailure =
+	| "invalid_target"
+	| "invalid_port"
+	| "invalid_prompt"
+	| "invalid_receipt"
+	| "target_not_found"
+	| "ambiguous_target"
+	| "target_unavailable"
+	| "connection_failed";
+
+export class ChatCdpCommandError extends Error {
+	constructor(
+		readonly reason: CommandFailure,
+		message: string,
+	) {
+		super(message);
+	}
+}
+
 export function parseChatTarget(value: string): ChatTarget {
 	if (value === "current" || value === "new") return value;
-	const url = new URL(value);
+	const url = URL.parse(value);
 	if (
+		!url ||
 		url.origin !== CHATGPT ||
 		url.username ||
 		url.password ||
-		!/^\/(?:g|dots)\/[A-Za-z0-9_-]+\/?$/.test(url.pathname)
+		(!/^\/(?:g|dots)\/[A-Za-z0-9_-]+\/?$/.test(url.pathname) &&
+			!/^\/dots\/(?:[a-f0-9-]{36}|[a-f0-9]{32})~[a-f0-9]{32}\/?$/i.test(url.pathname))
 	) {
-		throw new Error("Expected a ChatGPT GPT URL.");
+		throw new ChatCdpCommandError("invalid_target", "Expected a ChatGPT GPT URL.");
 	}
 	return new URL(url.pathname, CHATGPT);
 }
 
 export function parseChatCdpPort(value = process.env.CHAT_CDP_PORT ?? "9333"): number {
 	if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65_535) {
-		throw new Error("Expected a loopback CDP port from 1 to 65535.");
+		throw new ChatCdpCommandError("invalid_port", "Expected a loopback CDP port from 1 to 65535.");
 	}
 	return Number(value);
 }
@@ -59,7 +81,8 @@ function pageExpression(body: string, scanner = chatDom.toString()): string {
 			return rect.width > 0 && rect.height > 0 && style.visibility === "visible" &&
 				style.display !== "none" && !node.closest("[hidden], [inert], [aria-hidden=true]");
 		};
-		const dom = (${scanner})(document, visible, ${JSON.stringify(CHAT_CDP_SELECTORS)});
+		const dom = (${scanner})(document, visible, ${JSON.stringify(CHAT_CDP_SELECTORS)},
+			location.pathname.startsWith("/dots/"), (${findChatTurns.toString()}));
 		${body}
 	})()`;
 }
@@ -70,21 +93,29 @@ export async function withChatCdpPage<T>(
 	use: (page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> }, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const endpoint = { host: HOST, port: parseChatCdpPort(String(options.port)) };
-	const targets = (await CDP.List(endpoint)).filter(
+	const tabs = await CDP.List(endpoint).catch(() => {
+		throw new ChatCdpCommandError("connection_failed", "Could not list loopback CDP targets.");
+	});
+	const targets = tabs.filter(
 		(tab) =>
 			tab.type === "page" && isChatPage(tab.url) && (!options.tabId || tab.id === options.tabId),
 	);
 	if (targets.length !== 1)
-		throw new Error("Expected exactly one ChatGPT page. Choose its ID with --tab.");
+		throw new ChatCdpCommandError(
+			targets.length ? "ambiguous_target" : "target_not_found",
+			"Expected exactly one ChatGPT page. Choose its ID with --tab.",
+		);
 	const tab = targets[0];
 	// Build the socket URL from the validated loopback endpoint. Never follow an advertised remote host.
 	const socket = new URL(tab.webSocketDebuggerUrl);
 	if (!/^[A-Za-z0-9_-]+$/.test(tab.id) || socket.pathname !== `/devtools/page/${tab.id}`)
-		throw new Error("Unexpected CDP page socket.");
+		throw new ChatCdpCommandError("target_unavailable", "Unexpected CDP page socket.");
 	const client = await CDP({
 		...endpoint,
 		local: true,
 		target: `ws://${HOST}:${endpoint.port}${socket.pathname}`,
+	}).catch(() => {
+		throw new ChatCdpCommandError("connection_failed", "Could not attach to the selected page.");
 	});
 	const command = <R>(effect: () => Promise<R>) =>
 		withCdpCommandTimeout(
@@ -100,7 +131,7 @@ export async function withChatCdpPage<T>(
 			}),
 		);
 		if (result.exceptionDetails || result.result.value === undefined)
-			throw new Error("Chat page evaluation failed.");
+			throw new ChatCdpCommandError("target_unavailable", "Chat page evaluation failed.");
 		return result.result.value as R;
 	};
 	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {
@@ -118,10 +149,15 @@ export async function withChatCdpPage<T>(
 			await command(() => client.Input.insertText({ text: prompt }));
 		},
 		dispatch: async (action, prompt, baseline) => {
+			const newest = baseline.users.at(-1);
+			const userChanged = baseline.dots
+				? `dom.snapshot.users.at(-1)?.key !== ${JSON.stringify(newest?.key)} ||
+					dom.snapshot.users.at(-1)?.text !== ${JSON.stringify(newest?.text)}`
+				: `JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}`;
 			await evaluate(`
 				if (identity !== ${JSON.stringify(baseline.document)} || dom.action !== ${JSON.stringify(action)} ||
 					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
-					JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}) {
+					dom.snapshot.dots !== ${baseline.dots} || (${userChanged})) {
 					throw Error("Send evidence changed");
 				}
 				${
@@ -157,18 +193,27 @@ export async function withChatCdpPage<T>(
 				options.target === "new"
 					? new URL("/", CHATGPT)
 					: (parseChatTarget(options.target.href) as URL);
+			const atExpectedPath = `location.pathname.replace(/\\/$/, "") === ${JSON.stringify(expected.pathname.replace(/\/$/, ""))}`;
+			if (
+				options.target !== "new" &&
+				(await evaluate<boolean>(`return ${atExpectedPath};`, "() => null"))
+			) {
+				return await use(page, tab.id);
+			}
 			const previous = await page.observe();
 			const result = await command(() => client.Page.navigate({ url: expected.href }));
 			if (result.errorText || !result.loaderId)
-				throw new Error("Could not navigate the selected chat tab.");
+				throw new ChatCdpCommandError(
+					"target_unavailable",
+					"Could not navigate the selected chat tab.",
+				);
 			const deadline = performance.now() + 15_000;
 			let ready = false;
 			while (performance.now() < deadline) {
 				try {
 					ready = await evaluate<boolean>(`
 						return identity !== ${JSON.stringify(previous.document)} &&
-							location.pathname.replace(/\\/$/, "") === ${JSON.stringify(expected.pathname.replace(/\/$/, ""))} &&
-							dom.snapshot.composer !== null;
+							${atExpectedPath} && dom.snapshot.composer !== null;
 					`);
 				} catch {
 					// The old document can disappear before the new one can be observed.
@@ -176,7 +221,11 @@ export async function withChatCdpPage<T>(
 				if (ready) break;
 				await delay(250);
 			}
-			if (!ready) throw new Error("The requested ChatGPT composer did not become available.");
+			if (!ready)
+				throw new ChatCdpCommandError(
+					"target_unavailable",
+					"The requested ChatGPT composer did not become available.",
+				);
 		}
 		return await use(page, tab.id);
 	} finally {

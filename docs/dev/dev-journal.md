@@ -1,3 +1,27 @@
+## 2026-12-08 — Derpy virtualized list
+
+The [fourth fix list](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538614937)
+records that Derpy's Sentinel IDs persist and old DOM turns can unmount.
+Send confirmation uses the newest exact user turn. Wait follows the newest
+assistant after that user and runs its stability interval without relying
+on Sentinel replacement.
+
+## 2026-12-08 — Derpy UUID route and Sentinel transition
+
+The [third fix list](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538529575)
+records the corrected paired route and a live wait that remained pending after
+the Derpy reply was visible. The local fixture models a Sentinel becoming a
+final message without the Send control returning. The reply observer now has
+a two-minute deadline. Live acceptance remains with the PM.
+
+## 2026-12-08 — Derpy sender-labelled turns
+
+The [Derpy live diagnosis](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538316682)
+showed a paired `/dots/` ID and message wrappers without conventional role
+attributes. A fixture exercises sender-label resolution, the shared message
+ID, and the return of the Send control after generation. The next live verdict
+belongs to the PM.
+
 ## 2026-12-08 — chat-cdp shared turn keys
 
 A [live acceptance run](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538143660)

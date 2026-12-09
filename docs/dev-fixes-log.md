@@ -1,3 +1,24 @@
+## 2026-12-08 — Use Derpy turn order when history mounts and unmounts
+
+Virtualized history can add and remove DOM nodes during a send. Compare the
+latest user identity when typing and dispatching, and qualify the newest
+matching user only after the composer clears. For reply evidence use its
+following newest assistant with stable idle text. An already-open URL
+target uses the existing page and composer.
+
+## 2026-12-08 — Bound reply observation
+
+The observer stops at its deadline even if a page observation stalls and
+reports an uncertain timeout.
+
+## 2026-12-08 — Resolve Derpy turns from sender labels
+
+On paired `/dots/` routes, Derpy can render sender-labelled wrappers with
+the same message ID for both roles. Use the sender reference to distinguish
+the roles and read the fitted message body. Keep the regular ChatGPT role
+selectors for standard chat pages. Reject malformed targets with a typed
+failure reason before attempting to attach.
+
 ## 2026-12-08 — Allow a chat reply key to settle
 
 ChatGPT can expose the shared user/assistant container key before the
