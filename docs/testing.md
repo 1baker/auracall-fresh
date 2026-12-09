@@ -4,7 +4,8 @@
   Claude model radios across two menu levels, exact names, full tab ID errors,
   delayed opening after click and hover, unavailable model steps, disabled
   and missing models, normalized icon-bearing labels, the read-only menu
-  inspection command, model-before-effort,
+  inspection command, promoted-model proof, cleanup after proof failure,
+  already-selected model without mouse input, model-before-effort,
   reopen proof, and opt-in model restore. The PM owns CDP 9333 live acceptance.
 
 - Claude chat-cdp source fixtures ([#1957](https://github.com/1baker/work-tracker/issues/1957)):

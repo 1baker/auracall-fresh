@@ -23,7 +23,10 @@ the aliases `fable-5.2`, `opus-5.5`, `sonnet-5.5`, and `haiku-5.5`, or any
 exact visible menu name, such as `--model "Opus 4.8"`. The launcher clicks
 the Model button and searches the top menu, then opens **More models** with
 the mouse if needed. It selects the matching radio with a mouse click and
-reopens the menu to confirm the checked item and checks the composer label.
+reopens the menu to confirm the checked top-level radio by its first label
+line and compares it with the composer label. If the requested model is
+already selected, the launcher verifies the closed composer label without
+opening the menu. Selection failures close the model menu before returning.
 The launcher allows up to three seconds for each menu step. When it returns
 `model_unavailable` before typing, the receipt reports `model_step` as
 `button`, `menu_open`, `more`, or `item`.

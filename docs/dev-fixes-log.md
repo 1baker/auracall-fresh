@@ -7,6 +7,9 @@ Effort submenu and verifies the composer label. The model path waits up to
 three seconds at each menu step and reports which control was unavailable.
 Claude menu matching removes icon glyphs and zero-width characters.
 The inspect-menu command returns normalized menu roles and labels.
+On reopen, Claude promotes the selected model to a top-level radio with
+a description. Selection proof checks its first text line and the composer
+label, then verifies the menu closes.
 The model menu stays on the selected model unless restoration was requested.
 
 ## 2026-12-09 — Confirm Claude.ai echoes with an omitted final line ending

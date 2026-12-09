@@ -200,11 +200,13 @@ test.each([
 	{ scenario: "absent model refuses before typing", level: "current", model: "fable-5.2", absent: true, step: "item", expected: "model_unavailable" },
 	{ scenario: "disabled model refuses before typing", level: "current", model: "fable-5.2", disabled: true, step: "item", expected: "model_unavailable" },
 	{ scenario: "delayed Fable menu opens by hover", level: "current", model: "fable-5.2", delayed: true, label: "Fable 5.2 · Medium", expected: "sent" },
-	{ scenario: "Fable selected before High, with reopen proof", level: "heavy", model: "fable-5.2", label: "Fable 5.2 · High", moves: [15, 65, 75, 15, 65, 15, 15, 55], expected: "sent" },
-	{ scenario: "exact legacy name is selectable", level: "current", model: "Opus 4.8", label: "Opus 4.8 · Medium", moves: [15, 65, 115, 15, 65, 15], expected: "sent" },
-	{ scenario: "Opus already selected", level: "current", model: "opus-5.5", label: "Opus 5.5 Medium", moves: [15, 15], expected: "sent" },
-	{ scenario: "Sonnet retained by default", level: "current", model: "sonnet-5.5", label: "Sonnet 5.5 · Medium", moves: [15, 65, 95, 15, 65, 15], expected: "sent" },
-	{ scenario: "Haiku restores prior model only on request", level: "current", model: "haiku-5.5", restore: true, label: "Haiku 5.5 · Medium", moves: [15, 65, 105, 15, 65, 15, 15, 85, 15, 15], expected: "sent" },
+	{ scenario: "Fable selected before High, with reopen proof", level: "heavy", model: "fable-5.2", label: "Fable 5.2 · High", moves: [15, 65, 75, 15, 15, 15, 55], expected: "sent" },
+	{ scenario: "exact legacy name is selectable", level: "current", model: "Opus 4.8", label: "Opus 4.8 · Medium", moves: [15, 65, 115, 15, 15], expected: "sent" },
+	{ scenario: "Fable already selected uses no model mouse input", level: "current", model: "fable-5.2", preselected: true, label: "Fable 5.2 Medium", moves: [], expected: "sent" },
+	{ scenario: "failed reopen proof closes the model menu", level: "current", model: "fable-5.2", unchecked: true, moves: [15, 65, 75, 15, 15], expected: "model_unconfirmed" },
+	{ scenario: "Opus already selected", level: "current", model: "opus-5.5", label: "Opus 5.5 Medium", moves: [], expected: "sent" },
+	{ scenario: "Sonnet retained by default", level: "current", model: "sonnet-5.5", label: "Sonnet 5.5 · Medium", moves: [15, 65, 95, 15, 15], expected: "sent" },
+	{ scenario: "Haiku restores prior model only on request", level: "current", model: "haiku-5.5", restore: true, label: "Haiku 5.5 · Medium", moves: [15, 65, 105, 15, 15, 15, 65, 85, 15, 15], expected: "sent" },
 	{ scenario: "verified High", level: "heavy", expected: "sent" },
 	{ scenario: "echo omits the prompt file terminal newline", level: "heavy", newline: true, expected: "sent" },
 	{ scenario: "selection changes before dispatch", level: "heavy", reset: true, expected: "effort_unconfirmed" },
@@ -234,10 +236,29 @@ test.each([
 	Object.defineProperty(document, "visibilityState", { value: "visible" });
 	composer.focus = () => Object.defineProperty(document, "activeElement", { value: composer, configurable: true });
 	const setLabel = (value: string) => {
-		const separator = model === "Opus 5.5" ? " " : " · ";
+		const separator = model === "Opus 5.5" || "preselected" in fixture ? " " : " · ";
 		button.textContent = model + separator + value;
 		button.setAttribute("aria-label", "Model: " + button.textContent);
 	};
+	const select = (selected: Element) => {
+		const old = menu.querySelector('[role="menuitemradio"]')!;
+		const firstLine = (node: Element) => (node.firstElementChild?.textContent ?? node.textContent!).split("\n")[0];
+		const label = firstLine(selected);
+		model = label.replace(/[\uE000-\uF8FF\u200B-\u200D\uFEFF]/g, "").trim();
+		old.textContent = firstLine(old);
+		moreModels.append(old);
+		menu.prepend(selected);
+		selected.replaceChildren(...[label, "For your toughest challenges", "\ue02a"].map(text => {
+			const line = document.createElement("div");
+			line.textContent = text;
+			return line;
+		}));
+		for (const radio of radios) {
+			radio.setAttribute("aria-checked", String(radio === selected && !("unchecked" in fixture)));
+		}
+		setLabel("Medium");
+	};
+	if ("preselected" in fixture) select(fable);
 	const submit = vi.fn(() => {
 		composer.textContent = "";
 		transcript.innerHTML = html("claude-effort-echo");
@@ -264,9 +285,7 @@ test.each([
 			const selected = radios[(x - 75) / 10];
 			expect(selected.closest("[hidden]")).toBeNull();
 			expect(selected.getAttribute("aria-disabled")).not.toBe("true");
-			model = selected.textContent!.replace(/[\uE000-\uF8FF\u200B-\u200D\uFEFF]/g, "").trim();
-			for (const radio of radios) radio.setAttribute("aria-checked", String(radio === selected));
-			setLabel("Medium");
+			select(selected);
 			menu.setAttribute("hidden", "");
 			moreModels.setAttribute("hidden", "");
 		}
@@ -379,6 +398,8 @@ test.each([
 			expect(typedLabel).toBeNull();
 		}
 	}
+	expect(menu.hasAttribute("hidden") && moreModels.hasAttribute("hidden")).toBe(true);
+	if ("preselected" in fixture) expect(mouse).not.toHaveBeenCalled();
 	if ("delayed" in fixture) return;
 	expect(mouse.mock.calls.filter(([event]) => event.type === "mouseReleased").map(([event]) => event.x))
 		.toEqual("moves" in fixture ? fixture.moves : fixture.level === "max" ? [] : "model" in fixture ? [15, 65, 15] : [15, 55]);
