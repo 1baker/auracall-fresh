@@ -1,3 +1,10 @@
+## 2026-12-08 — Bound Superhuman send confirmation in Node
+
+Node schedules independent synchronous Go DOM snapshots at 250 ms intervals
+within a 30-second post-dispatch budget. The trace emits every sample, including
+unchanged results, and records read failures. A timeout retains the uncertain
+receipt baseline for read-only recovery through wait.
+
 ## 2026-12-08 — Count mounted Superhuman user rows
 
 Go send confirmation reads the mounted task rows and the latest attached user

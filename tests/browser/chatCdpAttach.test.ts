@@ -587,10 +587,10 @@ async function goFixtureCli(action: "send" | "wait", content: string) {
 	}
 }
 
-test.each(["new", "current", "task", "uncertain"] as const)(
+test.each(["new", "current", "task", "delayed", "uncertain"] as const)(
 	"Superhuman uses native textarea input and only clicks Send on the %s target",
 	async (target) => {
-		const existing = target === "current" || target === "uncertain";
+		const existing = target === "current" || target === "delayed" || target === "uncertain";
 		let location = existing ? goUrl : new URL(goRoot);
 		cdp.list.mockResolvedValue([{ ...tab, id: "other" }, { ...tab, url: location.href }]);
 		const { document, window } = parseHTML(
@@ -643,12 +643,14 @@ test.each(["new", "current", "task", "uncertain"] as const)(
 						});
 					}
 				};
-				if (target === "uncertain") appendLateEcho = appendEcho;
+				if (target === "uncertain" || target === "delayed") appendLateEcho = appendEcho;
 				else appendEcho();
 			} else {
 				thread.append(user);
 			}
 		};
+		const pageTimer = vi.fn(() => 1);
+		const animationFrame = vi.fn(() => 1);
 		let timeOrigin = 123;
 		const navigate = vi.fn(async ({ url }: { url: string }) => {
 			location = new URL(url);
@@ -662,18 +664,23 @@ test.each(["new", "current", "task", "uncertain"] as const)(
 			close: vi.fn().mockResolvedValue(undefined),
 			Page: { navigate, captureScreenshot: screenshot },
 			Runtime: {
-				evaluate: async ({ expression }: { expression: string }) => ({
-					result: {
-						value: runInNewContext(expression, {
-							document,
-							location,
-							performance: { timeOrigin },
-							getComputedStyle: () => ({ visibility: "visible", display: "block" }),
-							HTMLTextAreaElement: window.HTMLTextAreaElement,
-							InputEvent: window.Event,
-						}),
-					},
-				}),
+				evaluate: async ({ expression, awaitPromise }: { expression: string; awaitPromise: boolean }) => {
+					expect(awaitPromise).toBe(false);
+					return {
+						result: {
+							value: runInNewContext(expression, {
+								document,
+								location,
+								performance: { timeOrigin },
+								getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+								HTMLTextAreaElement: window.HTMLTextAreaElement,
+								InputEvent: window.Event,
+								setTimeout: pageTimer,
+								requestAnimationFrame: animationFrame,
+							}),
+						},
+					};
+				},
 			},
 			Input: { insertText: insert, dispatchKeyEvent: key },
 		});
@@ -704,13 +711,25 @@ test.each(["new", "current", "task", "uncertain"] as const)(
 			}
 		} else {
 			let elapsed = 0;
+			const sampleTimes: number[] = [];
+			const initialPause = async (ms = 250) => {
+				elapsed += ms;
+				if (target === "delayed" && elapsed === 2000) {
+					assert(appendLateEcho);
+					appendLateEcho();
+				}
+			};
 			const result = await withChatCdpPage({
 				port: 9333,
 				provider: "superhuman",
-				target: target === "task" ? parseChatTarget(goPath) : target === "uncertain" ? "current" : target,
+				target: target === "task" ? parseChatTarget(goPath) : existing ? "current" : "new",
 			}, async (page) => {
 				const sent = await sendChat(page, "Fixture prompt", {
-					now: () => elapsed, pause: async () => { elapsed += 100; }, timeoutMs: 500,
+					now: () => elapsed,
+					pause: initialPause,
+					trace: (stage) => {
+						if (stage === "confirmation_sample") sampleTimes.push(elapsed);
+					},
 				});
 				const inspected = await page.inspect();
 				expect(inspected.filter(({ role }) => role === "user").at(-1)).toEqual({
@@ -718,7 +737,14 @@ test.each(["new", "current", "task", "uncertain"] as const)(
 				});
 				return sent;
 			});
-			if (target === "uncertain") {
+			if (target === "delayed") {
+				expect(result).toMatchObject({ state: "sent", action: "click" });
+				expect(sampleTimes).toEqual([0, 250, 500, 750, 1000, 1250, 1500, 1750, 2000]);
+			} else if (target === "uncertain") {
+				expect(sampleTimes).toHaveLength(120);
+				expect(sampleTimes[0]).toBe(0);
+				expect(sampleTimes.at(-1)).toBe(29_750);
+				expect(elapsed).toBe(30_000);
 				expect(result).toMatchObject({
 					state: "uncertain", reason: "send_unconfirmed", baselineUserCount: 1,
 					baselineLastAssistantKey: "10000000-0000-4000-8000-000000000001",
@@ -748,12 +774,13 @@ test.each(["new", "current", "task", "uncertain"] as const)(
 				});
 			}
 		}
+		expect(pageTimer).not.toHaveBeenCalled();
+		expect(animationFrame).not.toHaveBeenCalled();
 		expect(inputs).toEqual(["Fixture prompt"]);
 		expect(clicks).toEqual(["Send message"]);
 		expect(insert).not.toHaveBeenCalled();
 		expect(key).not.toHaveBeenCalled();
-		if (target === "uncertain") expect(screenshot).toHaveBeenCalledOnce();
-		else expect(screenshot).not.toHaveBeenCalled();
+		expect(screenshot).not.toHaveBeenCalled();
 		if (existing) expect(navigate).not.toHaveBeenCalled();
 		else expect(navigate).toHaveBeenCalledExactlyOnceWith({ url: target === "new" ? goRoot : goUrl.href });
 	},

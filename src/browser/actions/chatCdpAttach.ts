@@ -137,18 +137,20 @@ export async function withChatCdpPage<T>(
 	}).catch(() => {
 		throw new ChatCdpCommandError("connection_failed", "Could not attach to the selected page.");
 	});
-	const command = <R>(effect: () => Promise<R>) =>
+	const command = <R>(effect: () => Promise<R>, abortSignal?: AbortSignal) =>
 		withCdpCommandTimeout(
 			client,
-			{ timeoutMs: 10_000, timeoutMessage: "Chat page command timed out." },
+			{ timeoutMs: 10_000, timeoutMessage: "Chat page command timed out.", abortSignal },
 			effect,
 		);
-	const evaluate = async <R>(body: string, scanner?: string): Promise<R> => {
+	const evaluate = async <R>(body: string, scanner?: string, signal?: AbortSignal): Promise<R> => {
 		const result = await command(() =>
 			client.Runtime.evaluate({
 				expression: pageExpression(provider, body, scanner),
 				returnByValue: true,
+				awaitPromise: false,
 			}),
+			signal,
 		);
 		if (result.exceptionDetails || result.result.value === undefined)
 			throw new ChatCdpCommandError("target_unavailable", "Chat page evaluation failed.");
@@ -156,7 +158,7 @@ export async function withChatCdpPage<T>(
 	};
 	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
-		observe: () => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };"),
+		observe: (signal) => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };", undefined, signal),
 		type: async (prompt, identity, onInsert) => {
 			if (provider === "superhuman") {
 				onInsert();

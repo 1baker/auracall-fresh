@@ -122,7 +122,7 @@ export type ChatSnapshot = {
 };
 
 export interface ChatPage {
-	observe(): Promise<ChatSnapshot>;
+	observe(signal?: AbortSignal): Promise<ChatSnapshot>;
 	type(text: string, document: string, onInsert: () => void): Promise<void>;
 	clearPrompt?(prompt: string, document: string): Promise<boolean>;
 	dispatch(action: Action, prompt: string, baseline: ChatSnapshot): Promise<void>;
@@ -181,6 +181,8 @@ type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
 	reason: FailureReason | "send_not_ready";
 })) & { composer_left_text: boolean; cleared: boolean; visibility: ChatVisibility | null };
 const SEND_READINESS_MS = 30_000;
+const GO_CONFIRMATION_MS = 30_000;
+const GO_POLL_MS = 250;
 const WAIT_TIMEOUT_MS = 120_000;
 const TURN_STABLE_MS = 5_000;
 
@@ -473,8 +475,8 @@ export async function sendChat(
 	let typedIn: string | undefined;
 	let lastSnapshot: ChatSnapshot | undefined;
 	let goBaseline: SuperhumanSendBaseline | undefined;
-	const observe = async () => {
-		lastSnapshot = await page.observe();
+	const observe = async (signal?: AbortSignal) => {
+		lastSnapshot = await page.observe(signal);
 		return lastSnapshot;
 	};
 	const finish = async (reason: SendFailure["reason"]): Promise<SendFailure> => {
@@ -487,12 +489,14 @@ export async function sendChat(
 			}
 			timing.trace?.(cleared ? "composer_cleared" : "composer_preserved");
 		}
-		await observe().catch(() => undefined);
+		// Preserve the last Go sample once dispatch starts. A second read or
+		// screenshot could extend the confirmation deadline on a stalled tab.
+		if (!goBaseline) await observe().catch(() => undefined);
 		const receipt = {
 			visibility: dispatchedVisibility ?? lastSnapshot?.visibility ?? null,
 			composer_left_text: Boolean(lastSnapshot?.composer),
 			cleared,
-			screenshotPath: await evidence(page),
+			screenshotPath: goBaseline ? null : await evidence(page),
 		};
 		if (reason === "send_unconfirmed") {
 			timing.trace?.("uncertain", receipt.visibility ?? undefined);
@@ -553,7 +557,7 @@ export async function sendChat(
 		}
 		if (!ready?.action) return finish("send_not_ready");
 		timing.trace?.("send_ready", ready.visibility);
-		const deadline = timing.now() + (timing.timeoutMs ?? 60_000);
+		const defaultDeadline = timing.now() + (timing.timeoutMs ?? 60_000);
 		timing.trace?.("dispatch_started");
 		dispatchedVisibility = ready.visibility;
 		if (ready.superhuman) {
@@ -573,12 +577,28 @@ export async function sendChat(
 			// A lost acknowledgement does not prove whether the page handled the action.
 			timing.trace?.("dispatch_unacknowledged");
 		}
+		const deadline = goBaseline
+			? timing.now() + Math.min(timing.timeoutMs ?? GO_CONFIRMATION_MS, GO_CONFIRMATION_MS)
+			: defaultDeadline;
 		timing.trace?.("confirming");
-		let previousTraceSample: string | undefined;
-		while (timing.now() <= deadline) {
-			const current = await observe().catch(() => null);
+		const pauseConfirmation = async (sampleStarted: number) => {
+			if (!goBaseline) return timing.pause();
+			const remaining = Math.min(deadline, sampleStarted + GO_POLL_MS) - timing.now();
+			if (remaining > 0) await timing.pause(remaining);
+		};
+		while (true) {
+			const sampleStarted = timing.now();
+			const remaining = deadline - sampleStarted;
+			if (remaining < 0 || (goBaseline && remaining === 0)) break;
+			// Bound each Go observation on the Node side so a slow read cannot
+			// consume the entire window. Every iteration issues a fresh snapshot.
+			const signal = goBaseline
+				? AbortSignal.timeout(Math.ceil(Math.min(GO_POLL_MS, remaining)))
+				: undefined;
+			const current = await observe(signal).catch(() => null);
 			if (!current) {
-				await timing.pause();
+				if (goBaseline) timing.trace?.("confirmation_read_failed");
+				await pauseConfirmation(sampleStarted);
 				continue;
 			}
 			const documentMatches = current.document === before.document;
@@ -591,19 +611,12 @@ export async function sendChat(
 			let hasEcho: boolean;
 			if (goBaseline && go) {
 				const taskMatches = !goBaseline.taskId || go.taskId === goBaseline.taskId;
-				if (timing.trace) {
-					const sample = {
-						baselineUserCount: goBaseline.baselineUserCount,
-						userCount: go.userCount,
-						promptMatches, composerEmpty, documentMatches, taskMatches,
-						userKeyPresent: Boolean(newest?.key),
-					};
-					const signature = JSON.stringify(sample);
-					if (signature !== previousTraceSample) {
-						timing.trace("confirmation_sample", current.visibility, sample);
-						previousTraceSample = signature;
-					}
-				}
+				timing.trace?.("confirmation_sample", current.visibility, {
+					baselineUserCount: goBaseline.baselineUserCount,
+					userCount: go.userCount,
+					promptMatches, composerEmpty, documentMatches, taskMatches,
+					userKeyPresent: Boolean(newest?.key),
+				});
 				if (!taskMatches || go.userCount > goBaseline.baselineUserCount + 1) break;
 				hasEcho = go.userCount === goBaseline.baselineUserCount + 1 && promptMatches;
 			} else {
@@ -624,7 +637,7 @@ export async function sendChat(
 					baselineAssistantKeys: before.assistants.map(({ key }) => key),
 				};
 			}
-			await timing.pause();
+			await pauseConfirmation(sampleStarted);
 		}
 	} catch {
 		if (!dispatchedVisibility) return finish("page_unavailable");

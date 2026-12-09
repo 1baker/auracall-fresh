@@ -416,13 +416,15 @@ the textarea's native setter, emits an input event and dispatches through
 turn index. Assistant IDs come from `data-message-id`. A reply can settle
 once its state is `final` and Send is idle. Go confirms dispatch when the
 composer clears and the mounted user-turn count grows by one with a matching
-prompt after whitespace normalization. `--trace` reports changes to the
-baseline and current counts and the confirmation predicates. It omits the
+prompt after whitespace normalization. Node requests a fresh snapshot
+every 250 ms for up to 30 seconds after dispatch. `--trace` reports each
+snapshot's counts and confirmation flags, or a failed read. It omits the
 prompt and document/task IDs. Reply text in `wait` and `turns` omits time
 labels and copy and feedback controls. If confirmation times out after dispatch,
 the Go receipt carries the document, task when known, prompt, baseline user
-count and last assistant ID. `wait` can use that receipt to observe the late
-echo and pair its reply without dispatching again.
+count and last assistant ID. The receipt uses the last observation without a
+screenshot. `wait` can use it to observe the late echo and pair its reply
+without dispatching again.
 
 Go's `wait` records the observed `approval_mode` and stops with
 `approval_mode_changed` when it cannot verify `Ask for approval`. A visible,
