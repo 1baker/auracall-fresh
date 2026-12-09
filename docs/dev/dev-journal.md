@@ -1,3 +1,11 @@
+## 2026-12-08 — Derpy virtualized list
+
+The [fourth fix list](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538614937)
+records that Derpy's Sentinel IDs persist and old DOM turns can unmount.
+Send confirmation uses the newest exact user turn. Wait follows the newest
+assistant after that user and runs its stability interval without relying
+on Sentinel replacement.
+
 ## 2026-12-08 — Derpy UUID route and Sentinel transition
 
 The [third fix list](https://github.com/1baker/work-tracker/issues/1948#issuecomment-7538529575)

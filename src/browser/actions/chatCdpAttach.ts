@@ -149,10 +149,15 @@ export async function withChatCdpPage<T>(
 			await command(() => client.Input.insertText({ text: prompt }));
 		},
 		dispatch: async (action, prompt, baseline) => {
+			const newest = baseline.users.at(-1);
+			const userChanged = baseline.dots
+				? `dom.snapshot.users.at(-1)?.key !== ${JSON.stringify(newest?.key)} ||
+					dom.snapshot.users.at(-1)?.text !== ${JSON.stringify(newest?.text)}`
+				: `JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}`;
 			await evaluate(`
 				if (identity !== ${JSON.stringify(baseline.document)} || dom.action !== ${JSON.stringify(action)} ||
 					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
-					JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}) {
+					dom.snapshot.dots !== ${baseline.dots} || (${userChanged})) {
 					throw Error("Send evidence changed");
 				}
 				${
@@ -188,6 +193,13 @@ export async function withChatCdpPage<T>(
 				options.target === "new"
 					? new URL("/", CHATGPT)
 					: (parseChatTarget(options.target.href) as URL);
+			const atExpectedPath = `location.pathname.replace(/\\/$/, "") === ${JSON.stringify(expected.pathname.replace(/\/$/, ""))}`;
+			if (
+				options.target !== "new" &&
+				(await evaluate<boolean>(`return ${atExpectedPath};`, "() => null"))
+			) {
+				return await use(page, tab.id);
+			}
 			const previous = await page.observe();
 			const result = await command(() => client.Page.navigate({ url: expected.href }));
 			if (result.errorText || !result.loaderId)
@@ -201,8 +213,7 @@ export async function withChatCdpPage<T>(
 				try {
 					ready = await evaluate<boolean>(`
 						return identity !== ${JSON.stringify(previous.document)} &&
-							location.pathname.replace(/\\/$/, "") === ${JSON.stringify(expected.pathname.replace(/\/$/, ""))} &&
-							dom.snapshot.composer !== null;
+							${atExpectedPath} && dom.snapshot.composer !== null;
 					`);
 				} catch {
 					// The old document can disappear before the new one can be observed.

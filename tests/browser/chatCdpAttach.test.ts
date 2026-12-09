@@ -36,33 +36,53 @@ test("ambiguous retained pages fail before making the attach call", async () => 
 	expect(cdp.attach).not.toHaveBeenCalled();
 });
 
-test("the attach adapter evaluates the actual page expression and dispatches one Enter sequence", async () => {
+test.each([
+	false,
+	true,
+])("the attach adapter dispatches one Enter sequence (already-open URL target: %s)", async (urlTarget) => {
+	const url = urlTarget
+		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
+		: tab.url;
+	cdp.list.mockResolvedValue([{ ...tab, url }]);
 	const { document, window } = parseHTML(
 		readFileSync(new URL("../fixtures/chat-cdp/current.html", import.meta.url), "utf8"),
 	);
 	const composer = document.querySelector<HTMLElement>('[role="textbox"]');
 	const conversation = document.querySelector("main");
 	assert(composer && conversation);
+	if (urlTarget) {
+		conversation.innerHTML =
+			'<section data-turn-key="old"><div data-user-message-bubble="true">Old</div></section>' +
+			'<section data-turn-key="latest"><div data-user-message-bubble="true">Latest</div></section>';
+	}
 	composer.focus = () => {
 		Object.defineProperty(document, "activeElement", { value: composer });
 	};
 	const close = vi.fn().mockResolvedValue(undefined);
+	const navigate = vi.fn().mockResolvedValue({ errorText: "The already-open page was reloaded" });
 	const events: string[] = [];
 	cdp.attach.mockResolvedValue({
 		close,
 		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Page: { navigate },
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
 		Runtime: {
-			evaluate: async ({ expression }: { expression: string }) => ({
-				result: {
-					value: runInNewContext(expression, {
-						document,
-						window,
-						location: new URL(tab.url),
-						performance: { timeOrigin: 123 },
-						getComputedStyle: () => ({ visibility: "visible", display: "block" }),
-					}),
-				},
-			}),
+			evaluate: async ({ expression }: { expression: string }) => {
+				if (urlTarget && expression.includes("Send evidence changed")) {
+					conversation.querySelector('[data-turn-key="old"]')?.remove();
+				}
+				return {
+					result: {
+						value: runInNewContext(expression, {
+							document,
+							window,
+							location: new URL(url),
+							performance: { timeOrigin: 123 },
+							getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+						}),
+					},
+				};
+			},
 		},
 		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
 		Input: {
@@ -91,8 +111,17 @@ test("the attach adapter evaluates the actual page expression and dispatches one
 			value: () => ({ width: 10, height: 10 }),
 		});
 	}
-	const result = await withChatCdpPage({ port: 9333, target: "current" }, (page) =>
-		sendChat(page, "Reply OK"),
+	let elapsed = 0;
+	const result = await withChatCdpPage(
+		{ port: 9333, target: urlTarget ? parseChatTarget(url) : "current" },
+		(page) =>
+			sendChat(page, "Reply OK", {
+				now: () => elapsed,
+				pause: async () => {
+					elapsed += 250;
+				},
+				timeoutMs: 500,
+			}),
 	);
 	expect(result).toMatchObject({ state: "sent", userKey: "sent" });
 	expect(cdp.list).toHaveBeenCalledWith({ host: "127.0.0.1", port: 9333 });
@@ -104,6 +133,7 @@ test("the attach adapter evaluates the actual page expression and dispatches one
 	});
 	expect(events).toEqual(["keyDown", "keyUp"]);
 	expect(close).toHaveBeenCalledOnce();
+	expect(navigate).not.toHaveBeenCalled();
 });
 
 test("port configuration and GPT target input are constrained", () => {

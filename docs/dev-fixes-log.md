@@ -1,9 +1,15 @@
-## 2026-12-08 — Bound reply observation and handle Derpy placeholders
+## 2026-12-08 — Use Derpy turn order when history mounts and unmounts
 
-A single Derpy Sentinel can mark an in-progress assistant turn. Start the
-stability interval after it is replaced and generation is idle, including
-when the Send control stays absent. The observer stops at its deadline even
-if a page observation stalls and reports an uncertain timeout.
+Virtualized history can add and remove DOM nodes during a send. Compare the
+latest user identity when typing and dispatching, and qualify the newest
+matching user only after the composer clears. For reply evidence use its
+following newest assistant with stable idle text. An already-open URL
+target uses the existing page and composer.
+
+## 2026-12-08 — Bound reply observation
+
+The observer stops at its deadline even if a page observation stalls and
+reports an uncertain timeout.
 
 ## 2026-12-08 — Resolve Derpy turns from sender labels
 

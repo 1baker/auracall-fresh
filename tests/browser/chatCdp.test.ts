@@ -421,52 +421,6 @@ test("Derpy confirms the send and completes the sender-labelled reply even when 
 	expect(elapsed).toBe(1_250);
 });
 
-test("Derpy completes after the Sentinel is replaced even when no Send control returns", async () => {
-	const { document, visible } = fixture("derpy-sender");
-	const composer = element(document, '[role="textbox"]');
-	const button = element(document, "button");
-	const user = element(document, '[aria-describedby="fixture-user-sender"]');
-	const assistant = element(document, '[aria-describedby="fixture-assistant-sender"]');
-	const finalKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbb~CalpicoMessage~final";
-	assistant.setAttribute(
-		"data-message-id",
-		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~bbbbbb~CalpicoMessage~Sentinel_a1",
-	);
-	let elapsed = 0;
-	const timing = {
-		now: () => elapsed,
-		pause: async () => {
-			elapsed += 250;
-		},
-		timeoutMs: 2_000,
-	};
-	const page = {
-		observe: async () => snapshotChat(document, visible, "derpy-sentinel", true),
-		type: async (text: string) => {
-			composer.textContent = text;
-		},
-		dispatch: async () => {
-			composer.textContent = "";
-			button.remove();
-			user.removeAttribute("hidden");
-			assistant.removeAttribute("hidden");
-		},
-		screenshot: async () => "derpy-sentinel.png",
-	};
-	const sent = await sendChat(page, "Reply OK", timing);
-	if (sent.state !== "sent") throw Error("Expected confirmation");
-	const result = await waitChat(page, sent, {
-		...timing,
-		stableMs: 500,
-		pause: async () => {
-			await timing.pause();
-			if (elapsed === 1_000) assistant.setAttribute("data-message-id", finalKey);
-		},
-	});
-	expect(result).toMatchObject({ state: "done", assistantKey: finalKey, text: "OK" });
-	expect(elapsed).toBe(1_500);
-});
-
 test("a stuck page observation cannot keep wait open past its hard deadline", async () => {
 	const result = await waitChat(
 		{
@@ -490,4 +444,63 @@ test("a stuck page observation cannot keep wait open past its hard deadline", as
 		},
 	);
 	expect(result).toEqual({ state: "uncertain", reason: "wait_timeout", screenshotPath: null });
+});
+
+test("Derpy tracks the newest exact user and permanent assistant IDs through virtualized list changes", async () => {
+	const { document, visible } = fixture("derpy-virtualized");
+	const composer = element(document, '[role="textbox"]');
+	const button = element(document, "button");
+	const userKey = "fixture~dot~CalpicoMessage~Sentinel_a1";
+	const assistantKey = "fixture~dot~CalpicoMessage~Sentinel_a2";
+	const user = element(document, `[data-message-id="${userKey}"]`);
+	const assistant = element(document, `[data-message-id="${assistantKey}"]`);
+	let elapsed = 0;
+	let dispatches = 0;
+	const timing = {
+		now: () => elapsed,
+		pause: async () => {
+			elapsed += 250;
+			if (elapsed === 250) {
+				element(document, '[data-message-id="previous"]').remove();
+				user.removeAttribute("hidden");
+			}
+		},
+		timeoutMs: 2_000,
+	};
+	const page = {
+		observe: async () => snapshotChat(document, visible, "virtualized", true),
+		type: async (text: string) => {
+			composer.textContent = text;
+			element(document, '[data-message-id="old-unmounted"]').remove();
+		},
+		dispatch: async () => {
+			dispatches++;
+			composer.textContent = "";
+			element(document, '[data-message-id="old-remounted"]').removeAttribute("hidden");
+			button.setAttribute("aria-label", "Stop generating");
+		},
+		screenshot: async () => "virtualized.png",
+	};
+	const sent = await sendChat(page, "Reply OK", timing);
+	expect(sent).toMatchObject({ state: "sent", userKey });
+	expect(dispatches).toBe(1);
+	expect(elapsed).toBe(250);
+	elapsed = 0;
+	if (sent.state !== "sent") throw Error("Expected confirmation");
+	const result = await waitChat(page, sent, {
+		...timing,
+		stableMs: 500,
+		pause: async () => {
+			elapsed += 250;
+			if (elapsed === 250) assistant.removeAttribute("hidden");
+			if (elapsed === 500) user.setAttribute("hidden", "");
+			if (elapsed === 750) {
+				element(document, '[data-message-id="previous-assistant"]').remove();
+				user.removeAttribute("hidden");
+				button.remove();
+			}
+		},
+	});
+	expect(result).toMatchObject({ state: "done", assistantKey, userKey, text: "OK" });
+	expect(elapsed).toBe(1_250);
 });

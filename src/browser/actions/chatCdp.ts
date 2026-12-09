@@ -29,9 +29,10 @@ export const CHAT_CDP_SELECTORS = {
 } as const;
 
 type Action = "click" | "enter";
-type Turn = { key: string; position: number; text: string; complete: boolean; dots: boolean };
+type Turn = { key: string; position: number; text: string; complete: boolean };
 export type ChatSnapshot = {
 	document: string;
+	dots: boolean;
 	composer: string | null;
 	action: Action | null;
 	users: Turn[];
@@ -161,7 +162,6 @@ export function chatDom(
 					node.matches(selectors.dots.busy) ||
 					Array.from(node.querySelectorAll(selectors.dots.busy)).some(visible),
 			));
-	const dotsIdle = dots && Boolean(composer) && buttons.length === 1 && !busy;
 	const text = (node: HTMLElement) => {
 		if (node.tagName === "TEXTAREA") return (node as HTMLTextAreaElement).value;
 		const paragraphs = Array.from(node.children);
@@ -198,14 +198,12 @@ export function chatDom(
 				) ?? node;
 			unique.set(key, {
 				key,
-				dots: senderLabelled,
 				position: order.get(node) ?? -1,
 				text: text(content as HTMLElement),
 				complete:
 					role === "assistant" &&
 					Boolean(
-						(senderLabelled && dotsIdle) ||
-							node.closest(selectors.terminal) ||
+						node.closest(selectors.terminal) ||
 							group?.querySelector(selectors.terminal) ||
 							Array.from(group?.querySelectorAll(selectors.completion) ?? []).some(visible),
 					),
@@ -219,7 +217,7 @@ export function chatDom(
 		composer,
 		send,
 		action,
-		snapshot: { composer: composer ? text(composer) : null, action, users, assistants, busy },
+		snapshot: { dots, composer: composer ? text(composer) : null, action, users, assistants, busy },
 	};
 }
 
@@ -260,11 +258,13 @@ export async function sendChat(
 		let ready: ChatSnapshot | undefined;
 		while (timing.now() <= readinessDeadline) {
 			const typed = await page.observe();
-			if (typed.document !== before.document) return failure(page, "target_changed");
-			if (
-				JSON.stringify(typed.users.map(({ key }) => key)) !== JSON.stringify(priorUsers) ||
-				typed.busy
-			) {
+			if (typed.document !== before.document || typed.dots !== before.dots)
+				return failure(page, "target_changed");
+			// On a virtualized list, only the newest visible user turn is relevant.
+			const userChanged = before.dots
+				? typed.users.at(-1)?.key !== before.users.at(-1)?.key
+				: JSON.stringify(typed.users.map(({ key }) => key)) !== JSON.stringify(priorUsers);
+			if (userChanged || typed.busy) {
 				return {
 					state: "uncertain",
 					reason: "send_unconfirmed",
@@ -293,19 +293,20 @@ export async function sendChat(
 				await timing.pause();
 				continue;
 			}
-			if (timing.now() > deadline || current.document !== before.document) break;
-			const fresh = current.users.filter(({ key }) => !priorUsers.includes(key));
-			if (fresh.length > 1) break;
 			if (
-				current.composer === "" &&
-				fresh.length === 1 &&
-				fresh[0].text === prompt &&
-				current.users.at(-1)?.key === fresh[0].key
-			) {
+				timing.now() > deadline ||
+				current.document !== before.document ||
+				current.dots !== before.dots
+			)
+				break;
+			const newest = current.users.at(-1);
+			if (!before.dots && current.users.filter(({ key }) => !priorUsers.includes(key)).length > 1)
+				break;
+			if (current.composer === "" && newest?.text === prompt && !priorUsers.includes(newest.key)) {
 				return {
 					state: "sent",
 					document: before.document,
-					userKey: fresh[0].key,
+					userKey: newest.key,
 					action: ready.action,
 					userText: prompt,
 					baselineAssistantKeys: before.assistants.map(({ key }) => key),
@@ -338,12 +339,8 @@ export async function waitChat(
 		}, timeoutMs);
 	});
 	const expired = () => stopped || options.now() >= deadline;
-	const isSentinel = ({ key, dots }: Turn) =>
-		dots && /~CalpicoMessage~Sentinel_[a-f0-9]+$/i.test(key);
-
 	const poll = async (): Promise<DoneChat | Failure | WaitTimeout> => {
 		let replying = false;
-		let sawSentinel = false;
 		let stable: { key: string; text: string; since: number } | undefined;
 		try {
 			while (!expired()) {
@@ -352,25 +349,25 @@ export async function waitChat(
 				if (stopped || now >= deadline) break;
 				if (current.document !== sent.document) return failure(page, "target_changed");
 				const user = current.users.at(-1);
+				if (current.dots && !current.users.some(({ key }) => key === sent.userKey)) {
+					// The virtualized list can temporarily unmount the confirmed user turn.
+					stable = undefined;
+					await options.pause();
+					continue;
+				}
 				if (!user || user.key !== sent.userKey || user.text !== sent.userText)
 					return failure(page, "turn_changed");
-				const candidates = current.assistants.filter(
-					({ key, position }) =>
-						position > user.position && !sent.baselineAssistantKeys.includes(key),
-				);
-				const placeholders = candidates.filter(isSentinel);
-				const settled = candidates.filter((turn) => !isSentinel(turn));
-				if (settled.length > 1 || placeholders.length > 1) return failure(page, "turn_changed");
-				const placeholder = placeholders[0];
-				if (placeholder) sawSentinel = true;
-				const reply = placeholder ?? settled[0];
+				const followsUser = ({ key, position }: Turn) =>
+					position > user.position && !sent.baselineAssistantKeys.includes(key);
+				const candidates = current.dots
+					? current.assistants.slice(-1).filter(followsUser)
+					: current.assistants.filter(followsUser);
+				if (candidates.length > 1) return failure(page, "turn_changed");
+				const reply = candidates[0];
 				if (reply?.text.trim() && !isAnswerNowPlaceholderText(reply.text)) {
 					if (!replying) options.onReplying?.(reply.key);
 					replying = true;
-					// Derpy may remove the streaming Sentinel before restoring any
-					// composer controls. Its one replacement is the terminal cue.
-					const terminal = !placeholder && (reply.complete || (reply.dots && sawSentinel));
-					if (current.busy || !terminal) {
+					if (current.busy || (!current.dots && !reply.complete)) {
 						stable = undefined;
 					} else if (!stable || stable.key !== reply.key || stable.text !== reply.text) {
 						stable = { key: reply.key, text: reply.text, since: now };
