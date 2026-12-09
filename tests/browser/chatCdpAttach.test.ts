@@ -36,45 +36,53 @@ test("ambiguous retained pages fail before making the attach call", async () => 
 	expect(cdp.attach).not.toHaveBeenCalled();
 });
 
+const claudeUrl = "https://claude.ai/chat/01000000-0000-4000-8000-000000000000";
+const claudeUserId = "10000000-0000-4000-8000-000000000001";
+
 test.each([
 	{ urlTarget: false, hidden: false },
 	{ urlTarget: true, hidden: false },
 	{ urlTarget: false, hidden: true },
-])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden)", async ({ urlTarget, hidden }) => {
-	const url = urlTarget
+	{ urlTarget: true, hidden: true, claude: true },
+	{ urlTarget: false, hidden: true, claude: true },
+	{ urlTarget: true, hidden: true, claude: true, navigateNew: true },
+])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew)", async ({ urlTarget, hidden, claude, navigateNew }) => {
+	const url = claude ? claudeUrl : urlTarget
 		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
 		: tab.url;
 	cdp.list.mockResolvedValue([{ ...tab, url }]);
 	const { document, window } = parseHTML(
-		readFileSync(new URL("../fixtures/chat-cdp/current.html", import.meta.url), "utf8"),
+		readFileSync(new URL(`../fixtures/chat-cdp/${claude ? "claude-composer" : "current"}.html`, import.meta.url), "utf8"),
 	);
-	const composer = document.querySelector<HTMLElement>('[role="textbox"]');
-	const conversation = document.querySelector("main");
+	const composer = document.querySelector<HTMLElement>(claude ? '[data-testid="chat-input"]' : '[role="textbox"]');
+	const conversation = document.querySelector(claude ? '[data-testid="pane-scroller"]' : "main");
+	const claudeSend = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]');
 	assert(composer && conversation);
 	const visibility = hidden ? "hidden" : "visible";
 	Object.defineProperty(document, "visibilityState", { value: visibility });
 	let directClicks = 0;
 	const submit = () => {
 		composer.textContent = "";
-		conversation.innerHTML =
-			'<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
-		const bubble = conversation.querySelector("[data-user-message-bubble]");
-		assert(bubble);
-		Object.defineProperty(bubble, "getBoundingClientRect", {
-			value: () => ({ width: 10, height: 10 }),
-		});
+		conversation.innerHTML = claude
+			? `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-cds="UserMessage" data-turn-key="${claudeUserId}"><div data-testid="user-message"><p>Reply OK</p></div></div></article>`
+			: '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
+		for (const node of conversation.querySelectorAll("*")) {
+			Object.defineProperty(node, "getBoundingClientRect", {
+				value: () => ({ width: 10, height: 10 }),
+			});
+		}
 	};
 	if (hidden) {
-		const send = document.createElement("button");
-		send.setAttribute("aria-label", "Send");
+		const send = claudeSend ?? document.createElement("button");
+		if (!claudeSend) send.setAttribute("aria-label", "Send");
 		// Synthetic mouse events have no submit handler in the hidden fixture.
 		send.click = () => {
 			directClicks++;
 			submit();
 		};
-		composer.parentElement?.append(send);
+		if (!claudeSend) composer.parentElement?.append(send);
 	}
-	if (urlTarget) {
+	if (urlTarget && !claude) {
 		conversation.innerHTML =
 			'<section data-turn-key="old"><div data-user-message-bubble="true">Old</div></section>' +
 			'<section data-turn-key="latest"><div data-user-message-bubble="true">Latest</div></section>';
@@ -84,7 +92,14 @@ test.each([
 	};
 	const close = vi.fn().mockResolvedValue(undefined);
 	const bringToFront = vi.fn();
-	const navigate = vi.fn().mockResolvedValue({ errorText: "The already-open page was reloaded" });
+	let location = new URL(url);
+	let timeOrigin = 123;
+	const navigate = vi.fn(async ({ url: destination }: { url: string }) => {
+		if (!navigateNew) return { errorText: "The already-open page was reloaded" };
+		location = new URL(destination);
+		timeOrigin++;
+		return { loaderId: "fixture-new" };
+	});
 	const events: string[] = [];
 	cdp.attach.mockResolvedValue({
 		close,
@@ -107,8 +122,8 @@ test.each([
 							Element: window.Element,
 							// biome-ignore lint/style/useNamingConvention: DOM constructor name.
 							MouseEvent: window.Event,
-							location: new URL(url),
-							performance: { timeOrigin: 123 },
+							location,
+							performance: { timeOrigin },
 							getComputedStyle: () => ({ visibility: "visible", display: "block" }),
 						}),
 					},
@@ -119,6 +134,7 @@ test.each([
 		Input: {
 			insertText: async ({ text }: { text: string }) => {
 				composer.textContent = text;
+				claudeSend?.removeAttribute("disabled");
 			},
 			dispatchKeyEvent: async ({ type }: { type: string }) => {
 				events.push(type);
@@ -134,7 +150,11 @@ test.each([
 	let elapsed = 0;
 	const trace = vi.fn();
 	const result = await withChatCdpPage(
-		{ port: 9333, target: urlTarget ? parseChatTarget(url) : "current" },
+		{
+			port: 9333,
+			target: urlTarget ? parseChatTarget(navigateNew ? "https://claude.ai/new" : url) : "current",
+			tabId: claude && !urlTarget ? tab.id : undefined,
+		},
 		(page) =>
 			sendChat(page, "Reply OK", {
 				now: () => elapsed,
@@ -147,7 +167,7 @@ test.each([
 	);
 	expect(result).toMatchObject({
 		state: "sent",
-		userKey: "sent",
+		userKey: claude ? claudeUserId : "sent",
 		action: hidden ? "click" : "enter",
 		visibility,
 	});
@@ -162,7 +182,11 @@ test.each([
 	expect(events).toEqual(hidden ? [] : ["keyDown", "keyUp"]);
 	expect(directClicks).toBe(hidden ? 1 : 0);
 	expect(close).toHaveBeenCalledOnce();
-	expect(navigate).not.toHaveBeenCalled();
+	if (navigateNew) {
+		expect(navigate).toHaveBeenCalledExactlyOnceWith({ url: "https://claude.ai/new" });
+	} else {
+		expect(navigate).not.toHaveBeenCalled();
+	}
 	expect(bringToFront).not.toHaveBeenCalled();
 });
 
@@ -498,4 +522,21 @@ test.each([
 	);
 	expect(onInput).toHaveBeenCalledTimes(change === "unchanged" ? 1 : 0);
 	expect(dispatchKeyEvent).not.toHaveBeenCalled();
+});
+
+test("Claude targets accept only the official new and UUID chat routes", async () => {
+	expect(parseChatTarget("https://claude.ai/new")).toEqual(new URL("https://claude.ai/new"));
+	expect(parseChatTarget(claudeUrl + "?source=fixture")).toEqual(new URL(claudeUrl));
+	for (const url of [
+		"https://claude.ai.example/new",
+		"https://claude.ai/chat/not-a-uuid",
+		"https://claude.ai/settings",
+		"https://name@claude.ai/new",
+	]) {
+		expect(() => parseChatTarget(url)).toThrow();
+	}
+	await expect(withChatCdpPage({
+		port: 9333, target: parseChatTarget(claudeUrl), provider: "chatgpt",
+	}, vi.fn())).rejects.toThrow(/does not match/);
+	expect(cdp.list).not.toHaveBeenCalled();
 });

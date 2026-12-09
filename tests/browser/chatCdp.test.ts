@@ -785,3 +785,122 @@ test.each([
 		"sent",
 	]);
 });
+
+test("Claude recognizes the empty composer and waits for the Send control to enable", () => {
+	const { document, visible } = fixture("claude-composer");
+	Object.defineProperty(document, "visibilityState", { value: "hidden" });
+	expect(snapshotChat(document, visible, "document", false, "claude")).toMatchObject({
+		composer: "",
+		action: null,
+		visibility: "hidden",
+	});
+	element(document, '[data-testid="chat-input"] p').textContent = "Fixture prompt";
+	element(document, '[data-testid="chat-input-send"]').removeAttribute("disabled");
+	expect(snapshotChat(document, visible, "document", false, "claude")).toMatchObject({
+		composer: "Fixture prompt",
+		action: "click",
+	});
+});
+
+test("Claude waits for the paired assistant to finish streaming and the idle Send control to return", async () => {
+	const { document, visible } = fixture("claude-conversation");
+	const userKey = "10000000-0000-4000-8000-000000000001";
+	const assistantKey = "20000000-0000-4000-8000-000000000002";
+	const assistant = element(document, '[data-testid="assistant-message"]');
+	const pane = element(document, '[data-testid="primary-pane"]');
+	const page = {
+		observe: async () => snapshotChat(document, visible, "document", false, "claude"),
+		type: vi.fn(),
+		dispatch: vi.fn(),
+		screenshot: vi.fn(),
+	};
+	const text = "Fixture reply\nSecond paragraph";
+	expect(await page.observe()).toMatchObject({
+		busy: true,
+		assistants: [{ key: assistantKey, complete: false }],
+	});
+	let elapsed = 0;
+	const reply = await waitChat(
+		page,
+		{ state: "sent", document: "document", userKey, userText: "Fixture prompt", action: "click", baselineAssistantKeys: [] },
+		{
+			now: () => elapsed,
+			timeoutMs: 5000,
+			stableMs: 100,
+			pause: async () => {
+				elapsed += 100;
+				if (elapsed === 200) {
+					assistant.setAttribute("data-is-streaming", "false");
+					assistant.closest("article")?.setAttribute("data-perf-row-streaming", "false");
+				}
+				if (elapsed === 400) {
+					assistant.setAttribute("data-turn-key", "another-user-hub");
+					pane.insertAdjacentHTML("beforeend", '<button data-testid="chat-input-send" disabled></button>');
+				}
+				if (elapsed === 700) assistant.setAttribute("data-turn-key", `${userKey}-hub`);
+			},
+		},
+	);
+	expect(elapsed).toBe(800);
+	expect(reply).toEqual({ state: "done", text, userKey, assistantKey });
+	const turns = await readChatTurns(page, userKey, "assistant", {
+		now: () => elapsed,
+		stableMs: 100,
+		pause: async () => { elapsed += 100; },
+	});
+	expect(turns).toEqual({
+		cursor: assistantKey,
+		turns: [{ id: assistantKey, role: "assistant", text, complete: true }],
+	});
+});
+
+test("Claude reads a two-exchange transcript and completes its second reply using visible article rows", async () => {
+	const { document, visible } = fixture("claude-two-exchanges");
+	const firstUser = "10000000-0000-4000-8000-000000000001";
+	const secondUser = "30000000-0000-4000-8000-000000000003";
+	const firstAssistant = "20000000-0000-4000-8000-000000000002";
+	const secondAssistant = "40000000-0000-4000-8000-000000000004";
+	// Layout-transparent wrappers lack a box although the article and its text render.
+	const hasBox = (node: Element) =>
+		visible(node) && !node.matches('[data-cds="AssistantMessage"], [data-cds="Prose"]');
+	const page = {
+		observe: async () => snapshotChat(document, hasBox, "document", false, "claude"),
+		type: vi.fn(),
+		dispatch: vi.fn(),
+		screenshot: vi.fn().mockResolvedValue(null),
+	};
+	let elapsed = 0;
+	const timing = {
+		now: () => elapsed,
+		pause: async () => { elapsed += 100; },
+		stableMs: 100,
+		timeoutMs: 500,
+	};
+	const lastReply = { id: secondAssistant, role: "assistant", text: "Second answer", complete: true };
+	expect.soft(await readChatTurns(page, "latest", "assistant", timing)).toEqual({
+		cursor: secondAssistant, turns: [],
+	});
+	expect.soft(await readChatTurns(page, firstAssistant, "assistant", timing)).toEqual({
+		cursor: secondAssistant, turns: [lastReply],
+	});
+	expect.soft(await readChatTurns(page, firstUser, "assistant", timing)).toEqual({
+		cursor: secondAssistant,
+		turns: [{ id: firstAssistant, role: "assistant", text: "First answer", complete: true }, lastReply],
+	});
+	const receipt: Parameters<typeof waitChat>[1] = {
+		state: "sent", document: "document", userKey: secondUser, userText: "Second question",
+		action: "click", baselineAssistantKeys: [firstAssistant],
+	};
+	const expected = {
+		state: "done", userKey: secondUser, assistantKey: secondAssistant, text: "Second answer",
+	};
+	expect(await waitChat(page, receipt, timing)).toEqual(expected);
+
+	const secondArticle = element(document, `article[data-of="${secondAssistant}"]`);
+	const laterAssistant = secondArticle.cloneNode(true) as Element;
+	laterAssistant.setAttribute("data-of", "50000000-0000-4000-8000-000000000005");
+	element(laterAssistant, '[data-cds="Prose"]').textContent = "Later assistant article";
+	element(document, '[data-testid="pane-scroller"]').append(laterAssistant);
+	element(secondArticle, '[data-testid="assistant-message"]').removeAttribute("data-turn-key");
+	expect(await waitChat(page, receipt, timing)).toEqual(expected);
+});

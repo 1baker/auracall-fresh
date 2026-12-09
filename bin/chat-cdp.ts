@@ -2,7 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { Command, CommanderError, Option } from "commander";
 import { z } from "zod";
-import { readChat, readChatTurns, sendChat, waitChat, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
+import { readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
 import { ChatCdpCommandError, parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
 const sent = z.object({
@@ -42,10 +42,11 @@ const sendCommand = program.command("send")
 	.exitOverride()
 	.option("--trace", "write timestamped send stages to stderr")
 	.requiredOption("--prompt-file <file>", "UTF-8 prompt file")
-	.option("--target <target>", "current, new, or a ChatGPT GPT URL", "current")
-	.option("--tab <id>", "existing ChatGPT page target ID")
+	.addOption(new Option("--provider <provider>", "provider for current or new").choices(["chatgpt", "claude"]))
+	.option("--target <target>", "current, new, a ChatGPT GPT URL, or a Claude new/chat URL", "current")
+	.option("--tab <id>", "existing chat page target ID")
 	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
-	.action(async (options: { promptFile: string; target: string; tab?: string; port?: string; trace?: boolean }) => {
+	.action(async (options: { promptFile: string; target: string; tab?: string; port?: string; trace?: boolean; provider?: ChatCdpProvider }) => {
 		const trace = options.trace ? traceSend : undefined;
 		trace?.("validating");
 		const target = parseChatTarget(options.target);
@@ -56,7 +57,7 @@ const sendCommand = program.command("send")
 		if (!prompt.trim()) throw new ChatCdpCommandError("invalid_prompt", "Prompt file is empty.");
 		trace?.("attaching");
 		const result = await withChatCdpPage(
-			{ port, target, tabId: options.tab },
+			{ port, target, tabId: options.tab, provider: options.provider },
 			async (page, tabId) => ({
 				...await sendChat(page, prompt, {
 					...timing,
@@ -86,7 +87,7 @@ program.command("wait")
 
 program.command("turns")
 	.description("Read stable turns after a visible message ID in an existing tab")
-	.requiredOption("--tab <id>", "existing ChatGPT page target ID")
+	.requiredOption("--tab <id>", "existing chat page target ID")
 	.requiredOption("--since <message-id>", "visible message ID, or latest to initialize")
 	.addOption(
 		new Option("--role <role>", "role of turns to return")
@@ -97,7 +98,7 @@ program.command("turns")
 		if (!options.tab.trim()) {
 			throw new ChatCdpCommandError(
 				"invalid_target",
-				"Expected an existing ChatGPT page target ID.",
+				"Expected an existing chat page target ID.",
 			);
 		}
 		const result = await withChatCdpPage(
@@ -116,7 +117,7 @@ program.command("read")
 
 program.command("inspect")
 	.description("Print visible turn roles, key attributes, and text-node counts")
-	.option("--tab <id>", "existing ChatGPT page target ID")
+	.option("--tab <id>", "existing chat page target ID")
 	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
 	.action(async (options: { tab?: string; port?: string }) => {
 		const result = await withChatCdpPage(

@@ -1,3 +1,10 @@
+- Claude chat-cdp source fixtures ([#1957](https://github.com/1baker/work-tracker/issues/1957)):
+  Run the chat-cdp suites below with a fresh throwaway HOME. Fixtures cover the
+  Claude new and UUID chat targets, current tab selection by ID, hidden Send,
+  stable message IDs, turn pairing, streaming, and idle completion. For the CLI,
+  use a Claude URL with `--target` or select `--provider claude --target current`.
+  Wait and turns use the associated tab ID.
+
 - chat-cdp turns fixtures ([#1949 slice A](https://github.com/1baker/work-tracker/issues/1949#issuecomment-7538979904)):
   Run the chat-cdp source fixture suites below. These cases cover a sender-labelled
   Derpy batch, busy and changing text, an incomplete intervening turn, cursor
