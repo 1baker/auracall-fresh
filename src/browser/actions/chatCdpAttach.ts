@@ -166,7 +166,7 @@ export async function withChatCdpPage<T>(
 	let effortUrl: string | undefined;
 	// Bind effort proof to the URL as well as the document. ChatGPT changes
 	// conversation routes without replacing the document.
-	const effort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode) => {
+	const effort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode, probe) => {
 		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : undefined;
 		const guard = `
 			if (identity !== ${JSON.stringify(originalDocument)} ||
@@ -180,23 +180,48 @@ export async function withChatCdpPage<T>(
 		let previous: number | undefined;
 		let session: { url: string; composerFocused: boolean } | null = null;
 		let result: EffortResult;
+		let branch = "evaluation_failed";
+		let sessionFound = false;
+		let buttonVisible = false;
+		let buttonEnabled = false;
+		let snapshot = {
+			expanded: false, sliderFound: false, value: null as number | null,
+			proven: false, locked: false, focused: false,
+		};
+		const report = () => probe?.({
+			mode, sessionFound, buttonVisible, buttonEnabled,
+			expanded: snapshot.expanded, sliderFound: snapshot.sliderFound, value: snapshot.value,
+			positionMatched: snapshot.proven, locked: snapshot.locked, branch,
+		});
+		const fail = (path: string, reason: NonNullable<EffortResult["reason"]> = "effort_unconfirmed"): EffortResult => {
+			branch = path;
+			return { reason };
+		};
 		try {
-			session = await evaluate(`
+			const opening = await evaluate<{ url: string; composerFocused: boolean; buttonVisible: boolean; buttonEnabled: boolean }>(`
 				${guard}
 				${controls}
-				if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") return null;
+				const buttonEnabled = Boolean(button && !button.disabled && button.getAttribute("aria-disabled") !== "true");
+				if (!buttonEnabled) return { url: location.href, composerFocused: false, buttonVisible: buttons.length > 0, buttonEnabled };
 				const composerFocused = Boolean(dom.composer && document.activeElement === dom.composer);
 				if (button.getAttribute("aria-expanded") !== "true") {
 					${buildClickDispatcher()}
 					dispatchClickSequence(button);
 				}
-				return { url: location.href, composerFocused };
+				return { url: location.href, composerFocused, buttonVisible: true, buttonEnabled };
 			`);
-			if (!session) return { reason: "effort_unavailable" };
+			sessionFound = true;
+			buttonVisible = opening.buttonVisible;
+			buttonEnabled = opening.buttonEnabled;
+			if (!buttonEnabled) {
+				const unavailable = fail(buttonVisible ? "button_disabled_or_ambiguous" : "button_missing", "effort_unavailable");
+				report();
+				return unavailable;
+			}
+			session = opening;
 			if (mode === "set") effortUrl = session.url;
-			const scan = (focus = false) => evaluate<{
-				value: number | null; proven: boolean; locked: boolean; focused: boolean;
-			}>(`
+			const scan = async (focus = false) => {
+				snapshot = await evaluate<typeof snapshot>(`
 				${guard}
 				if (location.href !== ${JSON.stringify(session?.url)}) throw Error("Effort menu moved");
 				${controls}
@@ -204,28 +229,35 @@ export async function withChatCdpPage<T>(
 				const controlledId = button?.getAttribute("aria-controls");
 				const popovers = controlledId ? [document.getElementById(controlledId)].filter(Boolean) :
 					[...document.querySelectorAll(popupSelector)].filter(node => !node.parentElement?.closest(popupSelector));
-				const sliders = button?.getAttribute("aria-expanded") === "true"
-					? popovers.flatMap(popup => [...popup.querySelectorAll('[role="slider"]')].filter(visible))
+				const expanded = button?.getAttribute("aria-expanded") === "true";
+				// A focusable Radix slider thumb can have no layout box. Use the
+				// button's open state and the slider's own DOM visibility.
+				const sliders = expanded
+					? popovers.flatMap(popup => [...popup.querySelectorAll('[role="slider"]')].filter(node =>
+						!node.closest("[hidden], [inert], [aria-hidden=true]") &&
+						getComputedStyle(node).visibility === "visible" && getComputedStyle(node).display !== "none"))
 					: [];
 				const slider = sliders.length === 1 ? sliders[0] : null;
-				const popup = popovers.find(node => slider && node.contains(slider));
-				const locked = slider?.getAttribute("aria-disabled") === "true" ||
-					[...popup?.querySelectorAll("*") ?? []].some(node =>
-						!node.children.length && visible(node) && /Usage limit reached/i.test(node.textContent ?? ""));
+				const popup = slider?.closest("[data-radix-popper-content-wrapper]") ??
+					popovers.find(node => slider && node.contains(slider));
+				const disabled = node => node.matches('[disabled], [aria-disabled="true"], [data-disabled]');
+				const locked = Boolean(slider && (disabled(slider) ||
+					[...popup.querySelectorAll('[data-value="${target}"]')].some(node => visible(node) && disabled(node))));
 				const raw = slider?.getAttribute("aria-valuenow") ?? "";
 				const value = /^[0-4]$/.test(raw) && slider.getAttribute("aria-valuemin") === "0" &&
 					slider.getAttribute("aria-valuemax") === "4" ? Number(raw) : null;
-				const panel = slider?.closest('[data-model-picker-view="simple"], [data-testid="composer-model-picker-slider-simple-view"]') ?? popup;
-				const labels = [...panel?.querySelectorAll("*") ?? []].filter(node =>
+				const labels = [...popup?.querySelectorAll("*") ?? []].filter(node =>
 					visible(node) && (node.getAttribute("role") === "status" || !node.children.length));
 				const positions = new Set(labels.flatMap(node => {
-					const match = (node.textContent ?? "").trim().match(/(?:^|[,\\s])([1-5])\\s+of\\s+5$/i);
+					const match = (node.textContent ?? "").trim().match(/(?:^|[,\\s])([1-5])\\s+of\\s+5(?:$|[.!?](?:\\s|$))/i);
 					return match ? [Number(match[1])] : [];
 				}));
 				if (${focus} && value !== null) slider.focus();
-				return { value, proven: value !== null && positions.size === 1 && positions.has(value + 1),
+				return { expanded, sliderFound: Boolean(slider), value, proven: value !== null && positions.size === 1 && positions.has(value + 1),
 					locked, focused: Boolean(slider && document.activeElement === slider) };
 			`, "() => null");
+				return snapshot;
+			};
 			const sample = async (expected?: number) => {
 				let current = await scan();
 				for (let tries = 0; tries < 5 && (!current.proven || (expected !== undefined && current.value !== expected)); tries++) {
@@ -236,20 +268,25 @@ export async function withChatCdpPage<T>(
 			};
 			const apply = async (): Promise<EffortResult> => {
 				let current = await sample(mode === "verify" ? target : undefined);
-				if (current.value === null) return { reason: mode === "set" ? "effort_unavailable" : "effort_unconfirmed" };
-				if (!current.proven || (mode === "verify" && current.value !== target)) return { reason: "effort_unconfirmed" };
+				if (!current.sliderFound) return fail(current.expanded ? "slider_missing" : "menu_not_expanded",
+					mode === "set" ? "effort_unavailable" : "effort_unconfirmed");
+				if (current.value === null) return fail("invalid_slider_value");
+				if (!current.proven) return fail("position_unconfirmed");
+				if (mode === "verify" && current.value !== target) return fail("effort_changed");
 				for (let step = 0; step < 4 && current.value !== null && current.value !== target; step++) {
 					const focused = await scan(true);
-					if (!focused.focused || !focused.proven || focused.value !== current.value) return { reason: "effort_unconfirmed" };
+					if (!focused.focused || !focused.proven || focused.value !== current.value) return fail("slider_focus_unconfirmed");
 					if (mode === "set") previous ??= current.value;
 					const increment = current.value < target ? 1 : -1;
 					await effortKey(increment > 0 ? "ArrowRight" : "ArrowLeft");
 					const next = await sample(current.value + increment);
-					if (next.value === current.value && next.locked) return { reason: "effort_unavailable" };
-					if (!next.proven || next.value !== current.value + increment) return { reason: "effort_unconfirmed" };
+					if (next.value === current.value && next.locked) return fail("target_locked", "effort_unavailable");
+					if (!next.proven || next.value !== current.value + increment) return fail("key_step_unconfirmed");
 					current = next;
 				}
-				return current.value === target ? {} : { reason: "effort_unconfirmed" };
+				if (current.value !== target) return fail("target_unconfirmed");
+				branch = "confirmed";
+				return {};
 			};
 			result = await apply();
 		} catch {
@@ -273,9 +310,10 @@ export async function withChatCdpPage<T>(
 					return true;
 				`);
 			} catch {
-				result.reason ??= "effort_unconfirmed";
+				if (!result.reason) result = fail("menu_close_unconfirmed");
 			}
 		}
+		report();
 		return { ...result, previous };
 	};
 	const page: ChatPage & { inspect(): Promise<ChatTurnStructure[]> } = {

@@ -882,9 +882,10 @@ test.each([
 	{ scenario: "opt out of restore", restore: false, moves: [-1, -1], final: 2 },
 	{ scenario: "simple view restores index zero", simple: true, start: 0, moves: [1, 1, -1, -1], final: 0 },
 	{ scenario: "already at requested effort", start: 2, moves: [], final: 2 },
-	{ scenario: "quota banner with reachable level", quota: true, moves: [-1, -1, 1, 1], final: 4 },
+	{ scenario: "live sentence and persistent quota banner", live: true, quota: true, moves: [-1, -1, 1, 1], final: 4 },
+	{ scenario: "quota banner alone cannot explain an immobile slider", quota: true, blocked: true, reason: "effort_unconfirmed", moves: [-1], final: 4 },
 	{ scenario: "missing level", missing: true, reason: "effort_unavailable", moves: [], final: 4 },
-	{ scenario: "quota blocks requested position", quota: true, blocked: true, reason: "effort_unavailable", moves: [-1], final: 4 },
+	{ scenario: "quota blocks requested position", quota: true, blocked: true, locked: true, reason: "effort_unavailable", moves: [-1], final: 4 },
 	{ scenario: "stale visible label", stale: true, reason: "effort_unconfirmed", moves: [-1], final: 3 },
 	{ scenario: "reset after typing", reset: true, reason: "effort_unconfirmed", moves: [-1, -1], final: 4 },
 	{ scenario: "SPA navigation before dispatch", navigate: true, reason: "effort_unconfirmed", moves: [-1, -1], final: 4 },
@@ -908,33 +909,52 @@ test.each([
 		button.setAttribute("aria-expanded", String(open));
 		popup.toggleAttribute("hidden", !open);
 	};
-	const labels = ["Fixture 1", "Light", "Standard", "Heavy", "Pro"];
+	const labels = ["Fixture 1", "Light", "Standard", "Extra High", "Pro"];
 	const show = (value: number, refreshLabel = true) => {
 		slider.setAttribute("aria-valuenow", String(value));
-		if (refreshLabel) status.textContent = `${labels[value]}, ${value + 1} of 5`;
+		if (refreshLabel) status.textContent = `${labels[value]}, ${value + 1} of 5${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
 	};
 	if (fixture.simple) {
 		button.removeAttribute("aria-controls");
 		slider.parentElement!.setAttribute("data-model-picker-view", "simple");
 	}
+	if (fixture.live) popup.append(status);
 	show(fixture.start ?? 4);
 	if (fixture.quota) popup.querySelector("p")!.textContent = "Usage limit reached";
+	if (fixture.locked) {
+		const tick = document.createElement("button");
+		tick.setAttribute("data-value", "2");
+		tick.setAttribute("aria-disabled", "true");
+		popup.querySelector('[role="menu"]')!.append(tick);
+	}
 	if (fixture.missing) slider.remove();
-	button.addEventListener("pointerdown", () => toggle(true));
+	let opensAt = 0;
+	button.addEventListener("pointerdown", () => {
+		toggle(true);
+		if (fixture.live) {
+			slider.setAttribute("hidden", "");
+			opensAt = performance.now() + 57;
+		}
+	});
 	const typed = vi.fn();
 	const submitted = vi.fn();
 	const moves: number[] = [];
 	const trace: string[] = [];
+	const probes: ChatTraceDetail[] = [];
 	let location = new URL(tab.url);
 	cdp.attach.mockResolvedValue({
 		close: vi.fn().mockResolvedValue(undefined),
 		Page: { captureScreenshot: vi.fn().mockRejectedValue(new Error("Fixture has no screenshot")) },
 		Runtime: {
 			evaluate: async ({ expression }: { expression: string }) => {
+				if (opensAt && performance.now() >= opensAt) {
+					slider.removeAttribute("hidden");
+					opensAt = 0;
+				}
 				for (const node of document.querySelectorAll("*")) {
 					Object.defineProperty(node, "getBoundingClientRect", {
 						configurable: true,
-						value: () => ({ width: 10, height: 10, left: 0, top: 0 }),
+						value: () => ({ width: fixture.live && node === slider ? 0 : 10, height: 10, left: 0, top: 0 }),
 					});
 				}
 				return { result: { value: runInNewContext(expression, {
@@ -976,7 +996,10 @@ test.each([
 	});
 	const result = await withChatCdpPage({ port: 9333, target: "current" }, (page) =>
 		sendChat(page, "Reply OK", {
-			now: () => performance.now(), timeoutMs: 100, pause: async () => {}, trace: (stage) => trace.push(stage),
+			now: () => performance.now(), timeoutMs: 100, pause: async () => {}, trace: (stage, _visibility, detail) => {
+				trace.push(stage);
+				if (stage === "effort_probe" && detail) probes.push(detail);
+			},
 			effort: fixture.current ? "current" : "standard", effortRestore: fixture.restore,
 		}));
 	if (fixture.reason) {
@@ -995,6 +1018,21 @@ test.each([
 		if (fixture.restore !== false && !fixture.current && fixture.start !== 2) {
 			expect(result.effort_restored).toBe(!fixture.restoreFails);
 		}
+	}
+	if (fixture.live) {
+		expect(probes).toEqual([
+			{ mode: "set", sessionFound: true, buttonVisible: true, buttonEnabled: true, expanded: true,
+				sliderFound: true, value: 2, positionMatched: true, locked: false, branch: "confirmed" },
+			{ mode: "verify", sessionFound: true, buttonVisible: true, buttonEnabled: true, expanded: true,
+				sliderFound: true, value: 2, positionMatched: true, locked: false, branch: "confirmed" },
+			{ mode: "restore", sessionFound: true, buttonVisible: true, buttonEnabled: true, expanded: true,
+				sliderFound: true, value: 4, positionMatched: true, locked: false, branch: "confirmed" },
+		]);
+	}
+	if (fixture.blocked) {
+		expect(probes[0]).toMatchObject(fixture.locked
+			? { value: 4, locked: true, branch: "target_locked" }
+			: { value: 4, locked: false, branch: "key_step_unconfirmed" });
 	}
 	expect(moves).toEqual(fixture.moves);
 	expect(slider.getAttribute("aria-valuenow")).toBe(String(fixture.final));

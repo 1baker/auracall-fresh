@@ -126,9 +126,23 @@ export type ChatEffort = typeof CHAT_EFFORTS[number];
 const EFFORT_INDEX = { light: 1, standard: 2, heavy: 3, max: 4 } as const;
 export type EffortFailure = "effort_unavailable" | "effort_unconfirmed";
 export type EffortResult = { reason?: EffortFailure; previous?: number };
+export type EffortMode = "set" | "verify" | "restore" | "rollback";
+export type EffortProbe = {
+	mode: EffortMode;
+	sessionFound: boolean;
+	buttonVisible: boolean;
+	buttonEnabled: boolean;
+	expanded: boolean;
+	sliderFound: boolean;
+	value: number | null;
+	positionMatched: boolean;
+	locked: boolean;
+	branch: string;
+};
 
 export interface ChatPage {
-	effort?(target: number, document: string, mode: "set" | "verify" | "restore" | "rollback"): Promise<EffortResult>;
+	effort?(target: number, document: string, mode: EffortMode,
+		probe?: (detail: EffortProbe) => void): Promise<EffortResult>;
 	observe(signal?: AbortSignal): Promise<ChatSnapshot>;
 	type(text: string, document: string, onInsert: () => void): Promise<void>;
 	clearPrompt?(prompt: string, document: string): Promise<boolean>;
@@ -147,7 +161,7 @@ type ChatConfirmationTrace = {
 	userKeyPresent: boolean;
 };
 
-export type ChatTraceDetail = ChatConfirmationTrace | { count: number };
+export type ChatTraceDetail = ChatConfirmationTrace | EffortProbe | { count: number };
 
 type Timing = {
 	now: () => number;
@@ -508,18 +522,19 @@ export async function sendChat(
 	const level = timing.effort ?? "current";
 	if (level === "current") return sendChatOnce(page, prompt, timing);
 	const target = EFFORT_INDEX[level];
+	const probe = (detail: EffortProbe) => timing.trace?.("effort_probe", undefined, detail);
 	let restore: ((sent: boolean) => Promise<EffortResult>) | undefined;
 	const result = await sendChatOnce(page, prompt, timing, {
 		set: async (document) => {
-			const outcome = await page.effort?.(target, document, "set");
+			const outcome = await page.effort?.(target, document, "set", probe);
 			if (!outcome) return "effort_unavailable";
 			const previous = outcome.previous;
 			if (previous !== undefined && timing.effortRestore !== false) {
-				restore = (sent) => page.effort!(previous, document, sent ? "restore" : "rollback");
+				restore = (sent) => page.effort!(previous, document, sent ? "restore" : "rollback", probe);
 			}
 			return outcome.reason;
 		},
-		verify: async (document) => (await page.effort!(target, document, "verify")).reason,
+		verify: async (document) => (await page.effort!(target, document, "verify", probe)).reason,
 	});
 	if (!restore) return result;
 	const restored = await restore(result.state === "sent").then(({ reason }) => !reason, () => false);
