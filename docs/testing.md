@@ -8,7 +8,9 @@
   Run with a fresh temporary HOME. HTML fixtures cover the ChatGPT and Derpy
   shapes, hidden duplicates, stale selectors, and lost acknowledgements. The
   Derpy fixtures cover a delayed Send after reply completion, a readiness
-  timeout, and exact-prompt cleanup with a concurrent draft change. The
+  timeout, and exact-prompt cleanup with a concurrent draft change. Hidden-tab
+  cases cover one direct Send click and cleanup at the readiness deadline when
+  the button is absent. Both check the visibility evidence. The
   attach test evaluates the actual page expression with an in-memory fake CDP
   client.
 

@@ -29,9 +29,11 @@ export const CHAT_CDP_SELECTORS = {
 } as const;
 
 type Action = "click" | "enter";
+export type ChatVisibility = "visible" | "hidden";
 type Turn = { key: string; position: number; text: string; complete: boolean };
 export type ChatSnapshot = {
 	document: string;
+	visibility: ChatVisibility;
 	dots: boolean;
 	composer: string | null;
 	action: Action | null;
@@ -54,7 +56,7 @@ type Timing = {
 	timeoutMs?: number;
 	stableMs?: number;
 	onTyped?: () => void;
-	trace?: (stage: string) => void;
+	trace?: (stage: string, visibility?: ChatVisibility) => void;
 };
 const defaultTiming: Timing = {
 	now: () => performance.now(),
@@ -72,13 +74,14 @@ type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPat
 type WaitTimeout = { state: "uncertain"; reason: "wait_timeout"; screenshotPath: null };
 type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
 	reason: FailureReason | "send_not_ready";
-})) & { composer_left_text: boolean; cleared: boolean };
+})) & { composer_left_text: boolean; cleared: boolean; visibility: ChatVisibility | null };
 const SEND_READINESS_MS = 30_000;
 const WAIT_TIMEOUT_MS = 120_000;
 const TURN_STABLE_MS = 5_000;
 
 export type SentChat = {
 	state: "sent";
+	visibility: ChatVisibility;
 	document: string;
 	userKey: string;
 	action: Action;
@@ -156,9 +159,10 @@ export function chatDom(
 	const composer = region && editors.length === 1 ? (editors[0] as HTMLElement) : null;
 	const form = composer?.closest("form, [data-chatgpt-composer], [data-testid*='composer']");
 	const buttons = form ? choose(form, selectors.send) : [];
-	const send = buttons.length === 1 && enabled(buttons[0]) ? buttons[0] : null;
-	const action: Action | null =
-		composer && (buttons.length === 0 ? "enter" : send ? "click" : null);
+	const send = buttons.length === 1 && enabled(buttons[0]) ? (buttons[0] as HTMLButtonElement) : null;
+	const hasSend = Boolean(form?.querySelector(selectors.send.join(", ")));
+	const action: Action | null = composer && (send ? "click" : hasSend ? null : "enter");
+	const visibility: ChatVisibility = document.visibilityState === "hidden" ? "hidden" : "visible";
 	const observed = findTurns(document, region, visible, selectors, dots);
 	const order = new Map(observed.map(({ node }, index) => [node, index]));
 	const busy =
@@ -224,7 +228,7 @@ export function chatDom(
 		composer,
 		send,
 		action,
-		snapshot: { dots, composer: composer ? text(composer) : null, action, users, assistants, busy },
+		snapshot: { dots, visibility, composer: composer ? text(composer) : null, action, users, assistants, busy },
 	};
 }
 
@@ -254,7 +258,7 @@ export async function sendChat(
 	prompt: string,
 	timing = defaultTiming,
 ): Promise<SentChat | SendFailure> {
-	let dispatched = false;
+	let dispatchedVisibility: ChatVisibility | undefined;
 	let typedIn: string | undefined;
 	let lastSnapshot: ChatSnapshot | undefined;
 	const observe = async () => {
@@ -263,7 +267,7 @@ export async function sendChat(
 	};
 	const finish = async (reason: SendFailure["reason"]): Promise<SendFailure> => {
 		let cleared = false;
-		if (!dispatched && typedIn !== undefined && page.clearPrompt) {
+		if (!dispatchedVisibility && typedIn !== undefined && page.clearPrompt) {
 			timing.trace?.("cleanup_started");
 			cleared = await page.clearPrompt(prompt, typedIn).catch(() => false);
 			if (cleared && lastSnapshot?.document === typedIn) {
@@ -273,16 +277,17 @@ export async function sendChat(
 		}
 		await observe().catch(() => undefined);
 		const receipt = {
+			visibility: dispatchedVisibility ?? lastSnapshot?.visibility ?? null,
 			composer_left_text: Boolean(lastSnapshot?.composer),
 			cleared,
 			screenshotPath: await evidence(page),
 		};
 		if (reason === "send_unconfirmed") {
-			timing.trace?.("uncertain");
+			timing.trace?.("uncertain", receipt.visibility ?? undefined);
 			return { state: "uncertain", reason, ...receipt };
 		}
 		timing.trace?.(reason);
-		timing.trace?.("failed");
+		timing.trace?.("failed", receipt.visibility ?? undefined);
 		return { state: "failed", reason, ...receipt };
 	};
 	try {
@@ -324,7 +329,10 @@ export async function sendChat(
 			if (typed.composer !== prompt) return finish("composer_mismatch");
 			// A temporarily unmounted Send button does not authorize Enter.
 			if (typed.action !== "enter") needsButton = true;
-			if (typed.action === "click" || (typed.action === "enter" && !needsButton)) {
+			if (
+				typed.action === "click" ||
+				(typed.action === "enter" && !needsButton && typed.visibility === "visible")
+			) {
 				ready = typed;
 				break;
 			}
@@ -332,10 +340,10 @@ export async function sendChat(
 			if (left > 0) await timing.pause(left);
 		}
 		if (!ready?.action) return finish("send_not_ready");
-		timing.trace?.("send_ready");
+		timing.trace?.("send_ready", ready.visibility);
 		const deadline = timing.now() + (timing.timeoutMs ?? 60_000);
 		timing.trace?.("dispatch_started");
-		dispatched = true;
+		dispatchedVisibility = ready.visibility;
 		try {
 			await page.dispatch(ready.action, prompt, ready);
 			timing.trace?.("dispatch_acknowledged");
@@ -363,6 +371,7 @@ export async function sendChat(
 				timing.trace?.("sent");
 				return {
 					state: "sent",
+					visibility: ready.visibility,
 					document: before.document,
 					userKey: newest.key,
 					action: ready.action,
@@ -373,7 +382,7 @@ export async function sendChat(
 			await timing.pause();
 		}
 	} catch {
-		if (!dispatched) return finish("page_unavailable");
+		if (!dispatchedVisibility) return finish("page_unavailable");
 	}
 	return finish("send_unconfirmed");
 }
@@ -388,7 +397,7 @@ function canSettleReply(snapshot: ChatSnapshot, reply: Turn): boolean {
 
 export async function waitChat(
 	page: ChatPage,
-	sent: SentChat,
+	sent: Omit<SentChat, "visibility">,
 	options: Timing & {
 		onReplying?: (assistantKey: string) => void;
 	} = defaultTiming,

@@ -1,3 +1,10 @@
+## 2026-12-08 — Use direct Send clicks in hidden chat tabs
+
+A hidden Derpy tab can ignore Enter and synthetic mouse events. Use one direct
+Send button click after rechecking the current page and composer. Enter requires
+a visible document with no Send button. Report tab visibility in send verdicts
+and relevant trace stages.
+
 ## 2026-12-08 — Report chat-cdp send readiness and composer state
 
 Derpy can report a completed reply before enabling the next Send control.
