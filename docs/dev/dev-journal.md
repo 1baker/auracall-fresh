@@ -1,3 +1,11 @@
+## 2026-12-10 · #2009 Derpy Send control
+
+The PM observed one visible Send button and a Derpy composer without a form
+ancestor. The synthetic attachment fixture exercises that layout without
+connecting to a browser. It confirms one click and a matching outgoing turn,
+and checks that ambiguous, hidden, and disabled controls prevent dispatch.
+Live qualification is pending.
+
 ## 2026-12-10 · #2008 Claude.ai send confirmation
 
 The fake Claude fixture reproduced an uncertain receipt after one dispatch

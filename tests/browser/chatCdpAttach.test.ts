@@ -168,6 +168,10 @@ const claudeUserId = "10000000-0000-4000-8000-000000000001";
 test.each([
 	{ urlTarget: false, hidden: false },
 	{ urlTarget: true, hidden: false },
+	{ urlTarget: true, hidden: false, dotsControl: "external" },
+	{ urlTarget: true, hidden: false, dotsControl: "ambiguous" },
+	{ urlTarget: true, hidden: false, dotsControl: "hidden" },
+	{ urlTarget: true, hidden: false, dotsControl: "disabled" },
 	{ urlTarget: false, hidden: true },
 	{ urlTarget: true, hidden: true, claude: true },
 	{ urlTarget: false, hidden: true, claude: true },
@@ -176,7 +180,7 @@ test.each([
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong rendered blockquote" },
 	{ urlTarget: false, hidden: true, claude: true, quote: "single-line rendered blockquote", singleLine: true },
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong single-line rendered blockquote", singleLine: true },
-])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine }) => {
+])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote, dots $dotsControl)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine, dotsControl }) => {
 	const url = claude ? claudeUrl : urlTarget
 		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
 		: tab.url;
@@ -213,7 +217,9 @@ test.each([
 			});
 		}
 	};
-	if (hidden) {
+	const clickExpected = hidden || dotsControl === "external";
+	let dotsSend: HTMLButtonElement | undefined;
+	if (hidden || dotsControl) {
 		const send = claudeSend ?? document.createElement("button");
 		if (!claudeSend) send.setAttribute("aria-label", "Send");
 		// Synthetic mouse events have no submit handler in the hidden fixture.
@@ -221,7 +227,22 @@ test.each([
 			directClicks++;
 			submit();
 		};
-		if (!claudeSend) composer.parentElement?.append(send);
+		if (dotsControl) {
+			const form = composer.parentElement;
+			assert(form?.matches("form"));
+			form.replaceWith(composer);
+			conversation.after(send);
+			send.setAttribute("disabled", "");
+			if (dotsControl === "external") dotsSend = send;
+			if (dotsControl === "hidden") {
+				send.removeAttribute("disabled");
+				send.setAttribute("hidden", "");
+			}
+			if (dotsControl === "ambiguous") {
+				send.removeAttribute("disabled");
+				send.after(send.cloneNode());
+			}
+		} else if (!claudeSend) composer.parentElement?.append(send);
 	}
 	if (urlTarget && !claude) {
 		conversation.innerHTML =
@@ -276,10 +297,11 @@ test.each([
 			insertText: async ({ text }: { text: string }) => {
 				composer.textContent = text;
 				claudeSend?.removeAttribute("disabled");
+				dotsSend?.removeAttribute("disabled");
 			},
 			dispatchKeyEvent: async ({ type }: { type: string }) => {
 				events.push(type);
-				if (!hidden && type === "keyDown") submit();
+				if (!hidden && !dotsControl && type === "keyDown") submit();
 			},
 		},
 	});
@@ -293,8 +315,8 @@ test.each([
 	const result = await withChatCdpPage(
 		{
 			port: 9333,
-			target: urlTarget ? parseChatTarget(navigateNew ? "https://claude.ai/new" : url) : "current",
-			tabId: claude && !urlTarget ? tab.id : undefined,
+			target: urlTarget && !dotsControl ? parseChatTarget(navigateNew ? "https://claude.ai/new" : url) : "current",
+			tabId: dotsControl || (claude && !urlTarget) ? tab.id : undefined,
 		},
 		(page) =>
 			sendChat(page, prompt, {
@@ -306,17 +328,20 @@ test.each([
 				trace,
 			}),
 	);
-	if (wrongEcho) {
+	const blockedDots = Boolean(dotsControl && !clickExpected);
+	if (blockedDots) {
+		expect(result).toMatchObject({ state: "failed", reason: "send_not_ready" });
+	} else if (wrongEcho) {
 		expect(result).toMatchObject({ state: "uncertain", reason: "send_unconfirmed" });
 	} else {
 		expect(result).toMatchObject({
 			state: "sent",
 			userKey: claude ? claudeUserId : "sent",
-			action: hidden ? "click" : "enter",
+			action: clickExpected ? "click" : "enter",
 			visibility,
 		});
 	}
-	expect(trace).toHaveBeenCalledWith("send_ready", visibility);
+	if (!blockedDots) expect(trace).toHaveBeenCalledWith("send_ready", visibility);
 	expect(cdp.list).toHaveBeenCalledWith({ host: "127.0.0.1", port: 9333 });
 	expect(cdp.attach).toHaveBeenCalledWith({
 		host: "127.0.0.1",
@@ -324,8 +349,8 @@ test.each([
 		local: true,
 		target: tab.webSocketDebuggerUrl,
 	});
-	expect(events).toEqual(hidden ? [] : ["keyDown", "keyUp"]);
-	expect(directClicks).toBe(hidden ? 1 : 0);
+	expect(events).toEqual(clickExpected || blockedDots ? [] : ["keyDown", "keyUp"]);
+	expect(directClicks).toBe(clickExpected ? 1 : 0);
 	expect(close).toHaveBeenCalledOnce();
 	if (navigateNew) {
 		expect(navigate).toHaveBeenCalledExactlyOnceWith({ url: "https://claude.ai/new" });
