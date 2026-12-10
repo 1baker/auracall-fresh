@@ -8,9 +8,15 @@ composers may have no effort control.
 Commands that attach to a tab resolve the Agent Browser session in
 `CHAT_CDP_SESSION` (default `chromiumq-2`). The CLI reads the existing browser
 inventory and requires a single session match before checking the CDP target.
-Set `--port` or `CHAT_CDP_PORT` to explicitly override the lookup. The CLI logs
+`--port` takes precedence over `CHAT_CDP_PORT`. Either overrides inventory
+lookup. The CLI logs
 the override to stderr. When waiting on a receipt, use the same override if
-needed. Wait refuses if the current port differs from the receipt's port.
+needed. Wait uses the receipt's session when present and refuses if the
+resolved port differs from the receipt's port.
+
+Before opening model or effort controls, the CLI brings the selected ChatGPT
+or Claude.ai page to the front. Claude menu inspection also activates the
+selected page.
 
 | Level | Slider index | Use |
 | --- | ---: | --- |

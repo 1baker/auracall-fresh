@@ -103,6 +103,57 @@ printf '%s' '${response}'
 	}
 });
 
+test.each([undefined, "fixture-session"])("CLI send attaches through inventory for session %s", async (sessionOverride) => {
+	const dir = mkdtempSync(join(tmpdir(), "chat-cdp-send-inventory-"));
+	const session = sessionOverride ?? "chromiumq-2";
+	const inventory = {
+		data: { browsers: [
+			{ activeSessionIds: ["session:unrelated:profile:1"], cdpEndpoint: "ws://127.0.0.1:9333/devtools/browser/unrelated" },
+			{ activeSessionIds: [`session:${session}:profile:1`], cdpEndpoint: "ws://127.0.0.1:46261/devtools/browser/fixture", health: "reconnecting" },
+		] },
+	};
+	try {
+		writeFileSync(join(dir, "agent-browser"),
+			`#!/bin/sh
+[ "$*" = 'service browsers --json' ] || exit 1
+printf '%s' '${JSON.stringify(inventory)}'
+`,
+			{ mode: 0o700 },
+		);
+		const promptFile = join(dir, "prompt.txt");
+		writeFileSync(promptFile, "Reply OK");
+		vi.stubEnv("PATH", dir);
+		vi.stubEnv("CHAT_CDP_SESSION", sessionOverride);
+		vi.stubEnv("CHAT_CDP_PORT", undefined);
+		// Compare transport arguments without opening a socket or dispatching a prompt.
+		cdp.attach.mockRejectedValue(new Error("fixture stops at attach"));
+		const args = ["send", "--tab", tab.id, "--prompt-file", promptFile];
+		expect(await runChatCdpFixture(args)).toMatchObject({ reason: "connection_failed" });
+		expect(await runChatCdpFixture([...args, "--port", "46261"])).toMatchObject({ reason: "connection_failed" });
+		const endpoint = { host: "127.0.0.1", port: 46261 };
+		const attach = { ...endpoint, local: true, target: "ws://127.0.0.1:46261/devtools/page/retained" };
+		expect(cdp.list.mock.calls).toEqual([[endpoint], [endpoint]]);
+		expect(cdp.attach.mock.calls).toEqual([[attach], [attach]]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("activation failure closes the exact target before the menu callback", async () => {
+	const close = vi.fn().mockResolvedValue(undefined);
+	const bringToFront = vi.fn().mockRejectedValue(new Error("fixture activation failure"));
+	cdp.attach.mockResolvedValue({
+		close, Page: { bringToFront },
+		Runtime: { evaluate: vi.fn().mockResolvedValue({ result: { value: true } }) },
+	});
+	const use = vi.fn();
+	await expect(withChatCdpPage({ port: 9333, target: "current", activateForMenus: true }, use))
+		.rejects.toMatchObject({ reason: "target_unavailable" });
+	expect(bringToFront).toHaveBeenCalledOnce();
+	expect(use).not.toHaveBeenCalled();
+	expect(close).toHaveBeenCalledOnce();
+});
+
 test("ambiguous retained pages fail before making the attach call", async () => {
 	cdp.list.mockResolvedValue([tab, { ...tab, id: "other" }]);
 	await expect(withChatCdpPage({ port: 9333, target: "current" }, vi.fn())).rejects.toThrow(
@@ -273,7 +324,7 @@ test.each([
 	{ scenario: "absent model refuses before typing", level: "current", model: "fable-5.2", absent: true, step: "item", expected: "model_unavailable" },
 	{ scenario: "disabled model refuses before typing", level: "current", model: "fable-5.2", disabled: true, step: "item", expected: "model_unavailable" },
 	{ scenario: "delayed Fable menu opens by hover", level: "current", model: "fable-5.2", delayed: true, label: "Fable 5.2 · Medium", expected: "sent" },
-	{ scenario: "Fable selected before High, with reopen proof", level: "heavy", model: "fable-5.2", label: "Fable 5.2 · High", moves: [15, 65, 75, 15, 15, 15, 55], expected: "sent" },
+	{ scenario: "Fable selected before High, with reopen proof", level: "heavy", model: "fable-5.2", background: true, label: "Fable 5.2 · High", moves: [15, 65, 75, 15, 15, 15, 55], expected: "sent" },
 	{ scenario: "exact legacy name is selectable", level: "current", model: "Opus 4.8", label: "Opus 4.8 · Medium", moves: [15, 65, 115, 15, 15], expected: "sent" },
 	{ scenario: "Fable already selected uses no model mouse input", level: "current", model: "fable-5.2", preselected: true, label: "Fable 5.2 Medium", moves: [], expected: "sent" },
 	{ scenario: "failed reopen proof closes the model menu", level: "current", model: "fable-5.2", unchecked: true, moves: [15, 65, 75, 15, 15], expected: "model_unconfirmed" },
@@ -306,7 +357,9 @@ test.each([
 	let topOpenAt = Infinity;
 	let moreOpenAt = Infinity;
 	let itemHoveredAt = Infinity;
-	Object.defineProperty(document, "visibilityState", { value: "visible" });
+	let foreground = !("background" in fixture);
+	Object.defineProperty(document, "visibilityState", { get: () => foreground ? "visible" : "hidden" });
+	const bringToFront = vi.fn(async () => { foreground = true; });
 	composer.focus = () => Object.defineProperty(document, "activeElement", { value: composer, configurable: true });
 	const setLabel = (value: string) => {
 		const separator = model === "Opus 5.5" || "preselected" in fixture ? " " : " · ";
@@ -338,6 +391,7 @@ test.each([
 	});
 	send.click = submit;
 	const mouse = vi.fn(async ({ type, x }: { type: string; x: number }) => {
+		if (!foreground) return;
 		if (type === "mouseReleased" && x === 15) {
 			if ("step" in fixture && fixture.step === "menu_open") return;
 			if ("delayed" in fixture && menu.hasAttribute("hidden")) {
@@ -373,8 +427,11 @@ test.each([
 		}
 	});
 	const location = new URL(claudeUrl);
-	cdp.list.mockResolvedValue([{ ...tab, url: claudeUrl }]);
+	const selectedTab = { ...tab, url: claudeUrl };
+	const otherTab = { ...selectedTab, id: "other", webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/page/other" };
+	cdp.list.mockResolvedValue("background" in fixture ? [otherTab, selectedTab] : [selectedTab]);
 	cdp.attach.mockResolvedValue({
+		Page: { bringToFront },
 		close: vi.fn().mockResolvedValue(undefined),
 		Runtime: {
 			evaluate: async ({ expression }: { expression: string }) => {
@@ -448,10 +505,35 @@ test.each([
 		}
 		return;
 	}
-	const result = await withChatCdpPage({ port: 9333, target: new URL(claudeUrl) }, page =>
-		sendChat(page, "newline" in fixture ? "Reply OK\n" : "Reply OK", { now: () => performance.now(), timeoutMs: 150,
-			pause: async () => {}, effort: fixture.level, effortRestore: false,
-			model: "model" in fixture ? fixture.model : undefined, modelRestore: "restore" in fixture }));
+	const runFixture = async () => {
+		if ("background" in fixture && fixture.model !== undefined) {
+			const dir = mkdtempSync(join(tmpdir(), "chat-cdp-prompt-"));
+			try {
+				const promptFile = join(dir, "prompt.txt");
+				writeFileSync(promptFile, "Reply OK");
+				return await runChatCdpFixture([
+					"send", "--provider", "claude", "--tab", tab.id, "--prompt-file", promptFile,
+					"--model", fixture.model, "--effort", fixture.level, "--no-effort-restore",
+				]);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}
+		return withChatCdpPage({ port: 9333, target: new URL(claudeUrl) }, page =>
+			sendChat(page, "newline" in fixture ? "Reply OK\n" : "Reply OK", {
+				now: () => performance.now(), timeoutMs: 150, pause: async () => {},
+				effort: fixture.level, effortRestore: false,
+				model: fixture.model, modelRestore: "restore" in fixture,
+			}));
+	};
+	const result = await runFixture();
+	if ("background" in fixture) {
+		expect(cdp.attach).toHaveBeenCalledExactlyOnceWith({
+			host: "127.0.0.1", port: 9333, local: true, target: selectedTab.webSocketDebuggerUrl,
+		});
+		expect(bringToFront).toHaveBeenCalledOnce();
+		expect(bringToFront.mock.invocationCallOrder[0]).toBeLessThan(mouse.mock.invocationCallOrder[0]);
+	}
 	if (fixture.expected === "sent") {
 		expect(result, JSON.stringify(result)).toMatchObject({ state: "sent" });
 		expect(submit).toHaveBeenCalledOnce();
@@ -595,6 +677,17 @@ test("inspect recognizes Derpy's sender-labelled message wrappers without output
 		},
 	]);
 	expect(JSON.stringify(structure)).not.toMatch(/Reply OK|Derpy/);
+});
+
+test("send help explains session selection and port overrides", () => {
+	const result = spawnSync(process.execPath, ["--import", "tsx", "bin/chat-cdp.ts", "send", "--help"], {
+		encoding: "utf8",
+	});
+	expect(result.status).toBe(0);
+	const help = result.stdout.replace(/\s+/g, " ");
+	expect(help).toContain("--port <number>");
+	expect(help).toContain("then CHAT_CDP_PORT, otherwise Agent Browser inventory for CHAT_CDP_SESSION, default chromiumq-2");
+	expect(help).not.toContain("9333");
 });
 
 test("invalid target yields a closed CLI failure and a text-free trace before attaching", () => {
@@ -1193,7 +1286,7 @@ test.each([
 	{ scenario: "omitted effort keeps Standard without touching the slider", current: true, start: 2, moves: [], final: 2 },
 	{ scenario: "a Standard request does not reselect Pro", noProRestore: true, moves: [-2], final: 2 },
 	{ scenario: "standard and default restore", start: 3, moves: [-1, 1], final: 3, sentRoute: true },
-	{ scenario: "opt out of restore", restore: false, moves: [-2], final: 2 },
+	{ scenario: "background tab activates before slider interaction", background: true, restore: false, moves: [-2], final: 2 },
 	{ scenario: "simple view restores index zero", simple: true, start: 0, moves: [2, -2], final: 0 },
 	{ scenario: "already at requested effort", start: 2, moves: [], final: 2 },
 	{ scenario: "live sentence and persistent quota banner", live: true, quota: true, start: 3, moves: [-1, 1], final: 3 },
@@ -1264,9 +1357,11 @@ test.each([
 	const trace: string[] = [];
 	const probes: ChatTraceDetail[] = [];
 	let location = new URL(tab.url);
+	let foreground = !("background" in fixture);
+	const bringToFront = vi.fn(async () => { foreground = true; });
 	cdp.attach.mockResolvedValue({
 		close: vi.fn().mockResolvedValue(undefined),
-		Page: { captureScreenshot: vi.fn().mockRejectedValue(new Error("Fixture has no screenshot")) },
+		Page: { bringToFront, captureScreenshot: vi.fn().mockRejectedValue(new Error("Fixture has no screenshot")) },
 		Runtime: {
 			evaluate: async ({ expression }: { expression: string }) => {
 				if (opensAt && performance.now() >= opensAt) {
@@ -1299,6 +1394,7 @@ test.each([
 				if (fixture.navigate) location = new URL("/c/fixture-other", tab.url);
 			},
 			dispatchMouseEvent: async ({ type, x, buttons }: { type: string; x: number; buttons?: number }) => {
+				if (!foreground) return;
 				if (type === "mousePressed") {
 					expect(pressedAt).toBeUndefined();
 					pressedAt = x;
@@ -1337,7 +1433,7 @@ test.each([
 			},
 		},
 	});
-	const result = await withChatCdpPage({ port: 9333, target: "current" }, (page) =>
+	const result = await withChatCdpPage({ port: 9333, target: "current", activateForMenus: "background" in fixture }, (page) =>
 		sendChat(page, "Reply OK", {
 			now: () => performance.now(), timeoutMs: 100, pause: async () => {}, trace: (stage, _visibility, detail) => {
 				trace.push(stage);
@@ -1345,6 +1441,7 @@ test.each([
 			},
 			effort: fixture.current ? undefined : fixture.max ? "max" : "standard", effortRestore: fixture.restore,
 		}));
+	expect(bringToFront).toHaveBeenCalledTimes("background" in fixture ? 1 : 0);
 	if (fixture.reason) {
 		expect(result).toMatchObject({ state: "failed", reason: fixture.reason });
 		expect(submitted).not.toHaveBeenCalled();

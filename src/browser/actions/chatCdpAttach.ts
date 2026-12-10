@@ -162,7 +162,7 @@ function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatD
 
 /** Attach to a single existing page. Releasing the client only disconnects its socket. */
 export async function withChatCdpPage<T>(
-	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider },
+	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean },
 	use: (page: AttachedChatPage, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const target = typeof options.target === "string" ? options.target : parseChatTarget(options.target.href);
@@ -697,6 +697,16 @@ export async function withChatCdpPage<T>(
 			return path;
 		},
 	};
+	const useSelectedPage = async () => {
+		if (options.activateForMenus && provider !== "superhuman") {
+			try {
+				await command(() => client.Page.bringToFront());
+			} catch {
+				throw new ChatCdpCommandError("target_unavailable", "Could not activate the selected chat page.");
+			}
+		}
+		return use(page, tab.id);
+	};
 	try {
 		await evaluate("return true;", "() => null");
 		if (target !== "current") {
@@ -708,7 +718,7 @@ export async function withChatCdpPage<T>(
 				target !== "new" &&
 				(await evaluate<boolean>(`return ${atExpectedPath};`, "() => null"))
 			) {
-				return await use(page, tab.id);
+				return await useSelectedPage();
 			}
 			const previous = await page.observe();
 			const result = await command(() => client.Page.navigate({ url: expected.href }));
@@ -737,7 +747,7 @@ export async function withChatCdpPage<T>(
 					"The requested chat composer did not become available.",
 				);
 		}
-		return await use(page, tab.id);
+		return await useSelectedPage();
 	} finally {
 		await client.close().catch(() => undefined);
 	}

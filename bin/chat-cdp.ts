@@ -54,6 +54,7 @@ function traceSend(stage: string, visibility?: ChatVisibility, detail?: ChatTrac
 	console.error(JSON.stringify({ stage, timestamp: new Date().toISOString(), visibility, ...detail }));
 }
 
+const portHelp = "loopback CDP port override (then CHAT_CDP_PORT, otherwise Agent Browser inventory for CHAT_CDP_SESSION, default chromiumq-2)";
 const program = new Command().name("chat-cdp");
 const sendCommand = program.command("send")
 	.exitOverride()
@@ -67,7 +68,7 @@ const sendCommand = program.command("send")
 	.addOption(new Option("--provider <provider>", "provider for current or new").choices(["chatgpt", "claude", "superhuman"]))
 	.option("--target <target>", "current, new, a ChatGPT GPT URL, a Claude new/chat URL, or a Superhuman root/task target", "current")
 	.option("--tab <id>", "existing chat page target ID")
-	.option("--port <number>", "explicit loopback CDP port override")
+	.option("--port <number>", portHelp)
 	.action(async (options: { promptFile: string; model?: string; modelRestore?: boolean; effort: ChatEffort; effortRestore: boolean; target: string; tab?: string; port?: string; trace?: boolean; provider?: ChatCdpProvider }) => {
 		const trace = options.trace ? traceSend : undefined;
 		trace?.("validating");
@@ -79,7 +80,10 @@ const sendCommand = program.command("send")
 		const { session, port } = await resolveChatCdpEndpoint(options);
 		trace?.("attaching");
 		const result = await withChatCdpPage(
-			{ port, target, tabId: options.tab, provider: options.provider },
+			{
+				port, target, tabId: options.tab, provider: options.provider,
+				activateForMenus: options.model !== undefined || options.effort !== "current",
+			},
 			async (page, tabId) => ({
 				...await sendChat(page, prompt, {
 					...timing,
@@ -102,8 +106,8 @@ const sendCommand = program.command("send")
 
 program.command("wait")
 	.option("--trace", "write timestamped wait stages to stderr")
-	.option("--port <number>", "explicit loopback CDP port override")
-	.requiredOption("--receipt <file>", "JSON receipt from send")
+	.option("--port <number>", portHelp)
+	.requiredOption("--receipt <file>", "JSON receipt from send (uses its recorded session and checks the resolved port)")
 	.action(async (options: { receipt: string; trace?: boolean; port?: string }) => {
 		const receipt = waitReceipt.parse(await readJson(options.receipt));
 		const { port } = await resolveChatCdpEndpoint({ port: options.port, session: receipt.session });
@@ -127,7 +131,7 @@ program.command("turns")
 	.option("--trace", "write timestamped turns stages to stderr")
 	.description("Read stable turns after a visible message ID in an existing tab")
 	.requiredOption("--tab <id>", "existing chat page target ID")
-	.option("--port <number>", "explicit loopback CDP port override")
+	.option("--port <number>", portHelp)
 	.requiredOption("--since <message-id>", "visible message ID, or latest to initialize")
 	.addOption(
 		new Option("--role <role>", "role of turns to return")
@@ -162,7 +166,7 @@ program.command("read")
 program.command("inspect")
 	.description("Print visible turn roles, key attributes, and text-node counts")
 	.option("--tab <id>", "existing chat page target ID")
-	.option("--port <number>", "explicit loopback CDP port override")
+	.option("--port <number>", portHelp)
 	.action(async (options: { tab?: string; port?: string }) => {
 		const { port } = await resolveChatCdpEndpoint(options);
 		const result = await withChatCdpPage(
@@ -176,11 +180,11 @@ program.command("inspect-menu")
 	.description("Read normalized Claude model menu roles and labels")
 	.addOption(new Option("--provider <provider>", "provider").choices(["claude"]).makeOptionMandatory())
 	.requiredOption("--tab <id>", "full CDP page target ID")
-	.option("--port <number>", "explicit loopback CDP port override")
+	.option("--port <number>", portHelp)
 	.action(async (options: { tab: string; port?: string; provider: "claude" }) => {
 		const { port } = await resolveChatCdpEndpoint(options);
 		const items = await withChatCdpPage(
-			{ port, target: "current", tabId: options.tab, provider: options.provider },
+			{ port, target: "current", tabId: options.tab, provider: options.provider, activateForMenus: true },
 			(page) => page.inspectMenu(),
 		);
 		console.log(JSON.stringify({ items }));
