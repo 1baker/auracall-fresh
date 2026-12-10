@@ -162,7 +162,7 @@ function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatD
 
 /** Attach to a single existing page. Releasing the client only disconnects its socket. */
 export async function withChatCdpPage<T>(
-	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean },
+	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; activateForClaudeSend?: boolean },
 	use: (page: AttachedChatPage, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const target = typeof options.target === "string" ? options.target : parseChatTarget(options.target.href);
@@ -698,7 +698,10 @@ export async function withChatCdpPage<T>(
 		},
 	};
 	const useSelectedPage = async () => {
-		if (options.activateForMenus && provider !== "superhuman") {
+		if (
+			(options.activateForMenus && provider !== "superhuman") ||
+			(options.activateForClaudeSend && provider === "claude")
+		) {
 			try {
 				await command(() => client.Page.bringToFront());
 			} catch {

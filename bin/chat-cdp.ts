@@ -83,6 +83,7 @@ const sendCommand = program.command("send")
 			{
 				port, target, tabId: options.tab, provider: options.provider,
 				activateForMenus: options.model !== undefined || options.effort !== "current",
+				activateForClaudeSend: true,
 			},
 			async (page, tabId) => ({
 				...await sendChat(page, prompt, {

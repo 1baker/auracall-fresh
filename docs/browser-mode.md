@@ -388,7 +388,9 @@ the same tab, then print the reply from the completed receipt. Progress events
 go to stderr and the final JSON receipt goes to stdout.
 
 A `sent` receipt requires both an empty composer and a new user turn matching
-the prompt. Use a `sent` receipt or a Superhuman Go receipt with the baseline
+the prompt. For Claude.ai, the CLI brings the selected page to the foreground
+before typing and can confirm a rendered multiline blockquote whose Markdown
+markers are absent from the new user turn. Use a `sent` receipt or a Superhuman Go receipt with the baseline
 described below to run `wait`. If the outcome is `uncertain`, review the
 available evidence before taking another action. After typing, the command allows up to 30 seconds for Send
 readiness. It clicks an enabled Send button once even when the selected tab is
