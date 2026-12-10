@@ -5,6 +5,13 @@ The effort default, `current`, keeps the current effort. Explicit
 levels use the normal ChatGPT composer's five-position slider. Project and dots
 composers may have no effort control.
 
+Commands that attach to a tab resolve the Agent Browser session in
+`CHAT_CDP_SESSION` (default `chromiumq-2`). The CLI reads the existing browser
+inventory and requires a single session match before checking the CDP target.
+Set `--port` or `CHAT_CDP_PORT` to explicitly override the lookup. The CLI logs
+the override to stderr. When waiting on a receipt, use the same override if
+needed. Wait refuses if the current port differs from the receipt's port.
+
 | Level | Slider index | Use |
 | --- | ---: | --- |
 | `current` | — | Keep the current selection |
