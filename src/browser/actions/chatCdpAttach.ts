@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { z } from "zod";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,6 +40,12 @@ export type ChatTarget = "current" | "new" | URL;
 type CommandFailure =
 	| "invalid_target"
 	| "invalid_port"
+	| "chat_cdp_session_invalid"
+	| "chat_cdp_inventory_unavailable"
+	| "chat_cdp_session_absent"
+	| "chat_cdp_session_ambiguous"
+	| "chat_cdp_endpoint_invalid"
+	| "chat_cdp_receipt_port_mismatch"
 	| "invalid_prompt"
 	| "invalid_receipt"
 	| "target_not_found"
@@ -68,11 +77,61 @@ export function parseChatTarget(value: string): ChatTarget {
 	throw new ChatCdpCommandError("invalid_target", "Expected a ChatGPT GPT, Claude new/chat, or Superhuman root/task target.");
 }
 
-export function parseChatCdpPort(value = process.env.CHAT_CDP_PORT ?? "9333"): number {
+export function parseChatCdpPort(value: string): number {
 	if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65_535) {
 		throw new ChatCdpCommandError("invalid_port", "Expected a loopback CDP port from 1 to 65535.");
 	}
 	return Number(value);
+}
+
+const inventorySchema = z.object({
+	data: z.object({
+		browsers: z.array(z.object({
+			activeSessionIds: z.array(z.string()).default([]),
+			cdpEndpoint: z.unknown(),
+		})),
+	}),
+});
+
+export async function resolveChatCdpEndpoint(options: { port?: string; session?: string } = {}) {
+	const session = options.session ?? process.env.CHAT_CDP_SESSION ?? "chromiumq-2";
+	if (!/^[A-Za-z0-9_.-]+$/.test(session)) {
+		throw new ChatCdpCommandError("chat_cdp_session_invalid", "Expected a valid Agent Browser session name.");
+	}
+	const override = options.port ?? process.env.CHAT_CDP_PORT;
+	if (override !== undefined) {
+		const port = parseChatCdpPort(override);
+		console.error(JSON.stringify({ state: "chat_cdp_port_override", source: options.port === undefined ? "CHAT_CDP_PORT" : "--port" }));
+		return { session, port };
+	}
+
+	let inventory: z.infer<typeof inventorySchema>;
+	try {
+		const { stdout } = await promisify(execFile)("agent-browser", ["service", "browsers", "--json"], {
+			timeout: 5_000,
+		});
+		inventory = inventorySchema.parse(JSON.parse(stdout));
+	} catch {
+		throw new ChatCdpCommandError("chat_cdp_inventory_unavailable", "Could not read Agent Browser inventory.");
+	}
+	const matches = inventory.data.browsers.filter(({ activeSessionIds }) =>
+		activeSessionIds.some((id) => id.startsWith(`session:${session}:`)),
+	);
+	if (!matches.length) {
+		throw new ChatCdpCommandError("chat_cdp_session_absent", "The Agent Browser session is absent.");
+	}
+	if (matches.length !== 1) {
+		throw new ChatCdpCommandError("chat_cdp_session_ambiguous", "Multiple browsers match the Agent Browser session.");
+	}
+	const { cdpEndpoint } = matches[0];
+	const match = typeof cdpEndpoint === "string"
+		? /^ws:\/\/127\.0\.0\.1:([0-9]{1,5})\/devtools\/browser\/[A-Za-z0-9_-]+$/.exec(cdpEndpoint)
+		: null;
+	const port = Number(match?.[1]);
+	if (!match || port < 1 || port > 65_535) {
+		throw new ChatCdpCommandError("chat_cdp_endpoint_invalid", "The session has no valid loopback CDP endpoint.");
+	}
+	return { session, port };
 }
 
 function providerOf(value: string): ChatCdpProvider | undefined {

@@ -1,3 +1,7 @@
+## 2026-12-10 · #1998 Named chat-cdp session
+
+Source fixtures cover named-session lookup, missing and ambiguous sessions, explicit port overrides, and a receipt port mismatch. Live acceptance belongs to the PM after the coordinated codex-ops change merges.
+
 ## 2026-12-09 · #1967 composer selection
 
 ChatGPT Pro is available with explicit max for the final iteration. Claude

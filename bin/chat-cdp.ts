@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { Command, CommanderError, Option } from "commander";
 import { z } from "zod";
 import { CHAT_EFFORTS, type ChatEffort, readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatTraceDetail, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
-import { ChatCdpCommandError, parseChatCdpPort, parseChatTarget, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
+import { ChatCdpCommandError, parseChatTarget, resolveChatCdpEndpoint, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
 const sent = z.object({
 	state: z.literal("sent"),
@@ -14,6 +14,7 @@ const sent = z.object({
 	userText: z.string().min(1),
 	tabId: z.string().min(1),
 	port: z.number().int().min(1).max(65_535),
+	session: z.string().min(1).optional(),
 });
 const waitReceipt = z.discriminatedUnion("state", [
 	sent,
@@ -28,6 +29,7 @@ const waitReceipt = z.discriminatedUnion("state", [
 		baselineLastAssistantKey: z.string().min(1).nullable(),
 		tabId: z.string().min(1),
 		port: z.number().int().min(1).max(65_535),
+		session: z.string().min(1).optional(),
 	}),
 ]);
 const done = z.object({
@@ -65,16 +67,16 @@ const sendCommand = program.command("send")
 	.addOption(new Option("--provider <provider>", "provider for current or new").choices(["chatgpt", "claude", "superhuman"]))
 	.option("--target <target>", "current, new, a ChatGPT GPT URL, a Claude new/chat URL, or a Superhuman root/task target", "current")
 	.option("--tab <id>", "existing chat page target ID")
-	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
+	.option("--port <number>", "explicit loopback CDP port override")
 	.action(async (options: { promptFile: string; model?: string; modelRestore?: boolean; effort: ChatEffort; effortRestore: boolean; target: string; tab?: string; port?: string; trace?: boolean; provider?: ChatCdpProvider }) => {
 		const trace = options.trace ? traceSend : undefined;
 		trace?.("validating");
 		const target = parseChatTarget(options.target);
-		const port = parseChatCdpPort(options.port);
 		const prompt = await readFile(options.promptFile, "utf8").catch(() => {
 			throw new ChatCdpCommandError("invalid_prompt", "Expected a readable prompt file.");
 		});
 		if (!prompt.trim()) throw new ChatCdpCommandError("invalid_prompt", "Prompt file is empty.");
+		const { session, port } = await resolveChatCdpEndpoint(options);
 		trace?.("attaching");
 		const result = await withChatCdpPage(
 			{ port, target, tabId: options.tab, provider: options.provider },
@@ -91,6 +93,7 @@ const sendCommand = program.command("send")
 				}),
 				tabId,
 				port,
+				session,
 			}),
 		);
 		console.log(JSON.stringify(result));
@@ -99,11 +102,16 @@ const sendCommand = program.command("send")
 
 program.command("wait")
 	.option("--trace", "write timestamped wait stages to stderr")
+	.option("--port <number>", "explicit loopback CDP port override")
 	.requiredOption("--receipt <file>", "JSON receipt from send")
-	.action(async (options: { receipt: string; trace?: boolean }) => {
+	.action(async (options: { receipt: string; trace?: boolean; port?: string }) => {
 		const receipt = waitReceipt.parse(await readJson(options.receipt));
+		const { port } = await resolveChatCdpEndpoint({ port: options.port, session: receipt.session });
+		if (port !== receipt.port) {
+			throw new ChatCdpCommandError("chat_cdp_receipt_port_mismatch", "The current CDP port differs from the receipt.");
+		}
 		const result = await withChatCdpPage({
-			port: receipt.port, target: "current", tabId: receipt.tabId,
+			port, target: "current", tabId: receipt.tabId,
 			provider: receipt.state === "uncertain" ? receipt.provider : undefined,
 		},
 			(page) => waitChat(page, receipt, {
@@ -119,21 +127,23 @@ program.command("turns")
 	.option("--trace", "write timestamped turns stages to stderr")
 	.description("Read stable turns after a visible message ID in an existing tab")
 	.requiredOption("--tab <id>", "existing chat page target ID")
+	.option("--port <number>", "explicit loopback CDP port override")
 	.requiredOption("--since <message-id>", "visible message ID, or latest to initialize")
 	.addOption(
 		new Option("--role <role>", "role of turns to return")
 			.choices(["assistant", "user"])
 			.makeOptionMandatory(),
 	)
-	.action(async (options: { tab: string; since: string; role: "assistant" | "user"; trace?: boolean }) => {
+	.action(async (options: { tab: string; since: string; role: "assistant" | "user"; trace?: boolean; port?: string }) => {
 		if (!options.tab.trim()) {
 			throw new ChatCdpCommandError(
 				"invalid_target",
 				"Expected an existing chat page target ID.",
 			);
 		}
+		const { port } = await resolveChatCdpEndpoint(options);
 		const result = await withChatCdpPage(
-			{ port: 9333, target: "current", tabId: options.tab },
+			{ port, target: "current", tabId: options.tab },
 			(page) => readChatTurns(page, options.since, options.role, {
 				...timing,
 				trace: options.trace ? traceSend : undefined,
@@ -152,10 +162,11 @@ program.command("read")
 program.command("inspect")
 	.description("Print visible turn roles, key attributes, and text-node counts")
 	.option("--tab <id>", "existing chat page target ID")
-	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
+	.option("--port <number>", "explicit loopback CDP port override")
 	.action(async (options: { tab?: string; port?: string }) => {
+		const { port } = await resolveChatCdpEndpoint(options);
 		const result = await withChatCdpPage(
-			{ port: parseChatCdpPort(options.port), target: "current", tabId: options.tab },
+			{ port, target: "current", tabId: options.tab },
 			(page) => page.inspect(),
 		);
 		console.log(JSON.stringify(result));
@@ -165,10 +176,11 @@ program.command("inspect-menu")
 	.description("Read normalized Claude model menu roles and labels")
 	.addOption(new Option("--provider <provider>", "provider").choices(["claude"]).makeOptionMandatory())
 	.requiredOption("--tab <id>", "full CDP page target ID")
-	.option("--port <number>", "loopback CDP port, defaults to CHAT_CDP_PORT or 9333")
+	.option("--port <number>", "explicit loopback CDP port override")
 	.action(async (options: { tab: string; port?: string; provider: "claude" }) => {
+		const { port } = await resolveChatCdpEndpoint(options);
 		const items = await withChatCdpPage(
-			{ port: parseChatCdpPort(options.port), target: "current", tabId: options.tab, provider: options.provider },
+			{ port, target: "current", tabId: options.tab, provider: options.provider },
 			(page) => page.inspectMenu(),
 		);
 		console.log(JSON.stringify({ items }));

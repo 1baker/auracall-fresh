@@ -1,3 +1,7 @@
+## 2026-12-10 · #1998 Resolve chat-cdp by Agent Browser session
+
+The chat-cdp CLI resolves the named session from read-only Agent Browser inventory before checking the retained CDP target. Wait checks the resolved port against the receipt.
+
 ## 2026-12-09 · #1967 Pro usage and Claude model selection
 
 A visible Pro usage-limit notice can accompany a confirmed index or a locked

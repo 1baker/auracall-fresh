@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
-import { assert, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, assert, beforeEach, expect, test, vi } from "vitest";
 import { sendChat, waitChat, type ChatTraceDetail } from "../../src/browser/actions/chatCdp.js";
 import {
 	parseChatCdpPort,
@@ -26,8 +26,81 @@ const tab = {
 };
 
 beforeEach(() => {
+	vi.stubEnv("CHAT_CDP_PORT", "9333");
 	vi.resetAllMocks();
 	cdp.list.mockResolvedValue([tab]);
+});
+
+afterEach(() => vi.unstubAllEnvs());
+
+async function runChatCdpFixture(args: string[]) {
+	const argv = process.argv;
+	const exitCode = process.exitCode;
+	const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
+	const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+	try {
+		vi.resetModules();
+		process.exitCode = undefined;
+		process.argv = ["node", "chat-cdp", ...args];
+		await import("../../bin/chat-cdp.js");
+		expect(stdout).toHaveBeenCalledOnce();
+		return JSON.parse(stdout.mock.calls[0][0]);
+	} finally {
+		process.argv = argv;
+		process.exitCode = exitCode;
+		stdout.mockRestore();
+		stderr.mockRestore();
+	}
+}
+
+test("chat-cdp resolves its named session and fails closed before CDP when absent", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "chat-cdp-inventory-"));
+	const launcher = join(dir, "agent-browser");
+	const browser = {
+		activeSessionIds: ["session:fixture:profile:1"],
+		cdpEndpoint: "ws://127.0.0.1:46261/devtools/browser/current",
+	};
+	function inventory(browsers: (typeof browser)[]) {
+		const response = JSON.stringify({ data: { browsers } });
+		writeFileSync(launcher,
+			`#!/bin/sh
+[ "$*" = 'service browsers --json' ] || exit 1
+printf '%s' '${response}'
+`,
+			{ mode: 0o700 },
+		);
+	}
+	try {
+		vi.stubEnv("PATH", dir);
+		vi.stubEnv("CHAT_CDP_SESSION", "fixture");
+		vi.stubEnv("CHAT_CDP_PORT", undefined);
+		inventory([{ ...browser, activeSessionIds: ["session:fixture-other:profile:1"] }, browser]);
+		cdp.list.mockResolvedValue([]);
+		const args = ["turns", "--tab", "retained", "--role", "assistant", "--since", "latest"];
+		expect(await runChatCdpFixture(args)).toMatchObject({ reason: "target_not_found" });
+		expect(cdp.list).toHaveBeenCalledExactlyOnceWith({ host: "127.0.0.1", port: 46261 });
+		cdp.list.mockClear();
+
+		const receipt = join(dir, "receipt.json");
+		writeFileSync(receipt, JSON.stringify({
+			state: "sent", document: "fixture", userKey: "user", action: "click",
+			baselineAssistantKeys: [], userText: "fixture", tabId: "retained", port: 46260, session: "fixture",
+		}));
+		expect(await runChatCdpFixture(["wait", "--receipt", receipt]))
+			.toMatchObject({ reason: "chat_cdp_receipt_port_mismatch" });
+		inventory([browser, browser]);
+		expect(await runChatCdpFixture(args)).toMatchObject({ reason: "chat_cdp_session_ambiguous" });
+		inventory([]);
+		expect(await runChatCdpFixture(args)).toMatchObject({ reason: "chat_cdp_session_absent" });
+		expect(cdp.list).not.toHaveBeenCalled();
+		vi.stubEnv("CHAT_CDP_PORT", "45000");
+		expect(await runChatCdpFixture([...args, "--port", "45001"]))
+			.toMatchObject({ reason: "target_not_found" });
+		expect(cdp.list).toHaveBeenCalledExactlyOnceWith({ host: "127.0.0.1", port: 45001 });
+	} finally {
+		vi.unstubAllEnvs();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("ambiguous retained pages fail before making the attach call", async () => {
@@ -408,7 +481,7 @@ test.each([
 test("port configuration and GPT target input are constrained", () => {
 	vi.stubEnv("CHAT_CDP_PORT", "9433");
 	try {
-		expect(parseChatCdpPort()).toBe(9433);
+		expect(parseChatCdpPort("9433")).toBe(9433);
 		expect(parseChatCdpPort("9333")).toBe(9333);
 		expect(() => parseChatCdpPort("9333/path")).toThrow();
 		expect(() => parseChatTarget("https://chatgpt.com.example/g/test")).toThrow();
@@ -722,7 +795,7 @@ test.each([
 					format: "png", fromSurface: true, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
 				});
 			}
-			expect(trace.mock.calls.map(([line]) => JSON.parse(line))).toEqual(
+			expect(trace.mock.calls.map(([line]) => JSON.parse(line)).filter(({ stage }) => stage)).toEqual(
 				frameTimes.map((_, index) => ({
 					stage: "frame_forced", timestamp: expect.any(String), count: index + 1,
 				})),
