@@ -1,3 +1,12 @@
+## 2026-12-10 · #2009 Find the external Derpy Send control
+
+On ChatGPT's /dots/ route, chat-cdp looks for the exact Send aria-label across
+the page, matching the dots CLI control selector. A unique, visible,
+enabled match can sit outside the composer container. Existing dispatch
+revalidation checks still run before clicking. If matching controls exist
+but none can be selected safely, chat-cdp reports `send_not_ready` without
+using Enter.
+
 ## 2026-12-10 · #2008 Confirm Claude.ai multiline blockquotes
 
 Claude renders Markdown blockquote lines without their quote markers. After an

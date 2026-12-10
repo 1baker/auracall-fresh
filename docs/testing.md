@@ -1,3 +1,9 @@
+- #2009 chat-cdp source fixtures. With a fresh temporary HOME, run
+  `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
+  The synthetic /dots/ page exercises a Send button outside the composer
+  container, confirmation from a matching outgoing turn, and blocked
+  dispatch for ambiguous, hidden or disabled controls.
+
 - #2008 chat-cdp source fixtures. With a fresh temporary HOME, run
   `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
   Fake Claude turns exercise matching and different echoes of rendered

@@ -315,9 +315,15 @@ export function chatDom(
 	const form = composer && (transcript || superhuman
 		? document
 		: composer.closest("form, [data-chatgpt-composer], [data-testid*='composer']"));
-	const buttons = form ? choose(form, selectors.send) : [];
+	// Derpy can render its Send button outside the composer container.
+	const dotsButtons = dots && composer
+		? Array.from(document.querySelectorAll('button[aria-label="Send"]'))
+		: [];
+	const buttons = dotsButtons.length
+		? dotsButtons.filter((node) => visible(node) && !node.closest('dialog, [role="dialog"]'))
+		: form ? choose(form, selectors.send) : [];
 	const send = buttons.length === 1 && enabled(buttons[0]) ? (buttons[0] as HTMLButtonElement) : null;
-	const hasSend = Boolean(form?.querySelector(selectors.send.join(", ")));
+	const hasSend = dotsButtons.length > 0 || Boolean(form?.querySelector(selectors.send.join(", ")));
 	const action: Action | null = composer && (send ? "click" : hasSend || transcript || superhuman ? null : "enter");
 	const visibility: ChatVisibility = document.visibilityState === "hidden" ? "hidden" : "visible";
 	const thread = superhuman ? region?.querySelector(superhuman.thread) ?? null : region;
