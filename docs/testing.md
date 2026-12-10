@@ -1,8 +1,9 @@
 - #2008 chat-cdp source fixtures. With a fresh temporary HOME, run
   `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
-  Fake Claude turns exercise a rendered multiline blockquote and a different
-  echo after one dispatch. The CLI fixture checks that the exact tab is brought
-  to the foreground before typing with default model and effort.
+  Fake Claude turns exercise matching and different echoes of rendered
+  single-line and multiline blockquotes after one dispatch. The CLI fixture
+  checks that the exact tab is brought to the foreground before typing with
+  default model and effort.
 
 - #2004 chat-cdp source fixtures. With a fresh temporary HOME, run
   `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.

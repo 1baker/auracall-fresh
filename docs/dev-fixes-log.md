@@ -2,7 +2,7 @@
 
 Claude renders Markdown blockquote lines without their quote markers. After an
 exact match fails, chat-cdp can compare the full rendered echo against a prompt
-with multiline quote markers removed and whitespace normalized. Claude CLI
+with quote markers removed and whitespace normalized. Claude CLI
 sends activate the selected page before typing, including with default controls.
 
 ## 2026-12-10 · #2004 Activate the selected chat-cdp tab before menus

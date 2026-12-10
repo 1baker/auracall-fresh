@@ -534,10 +534,8 @@ function matchesEcho(snapshot: ChatSnapshot, received: string, expected: string)
 	if (!snapshot.claude) return false;
 	// Claude can omit the prompt file's final line ending from the echoed turn.
 	if (received === expected.replace(/\r?\n$/, "")) return true;
-	// The rendered turn omits the Markdown markers from multiline blockquotes.
-	const rendered = expected.replace(/^(?: {0,3}>[ \t]+[^\r\n]*(?:\r?\n|$)){2,}/gm, (quote) =>
-		quote.replace(/^ {0,3}>[ \t]+/gm, ""),
-	);
+	// The rendered turn omits the Markdown markers from blockquotes.
+	const rendered = expected.replace(/^ {0,3}>[ \t]+/gm, "");
 	return rendered !== expected && normalizePrompt(received) === normalizePrompt(rendered);
 }
 

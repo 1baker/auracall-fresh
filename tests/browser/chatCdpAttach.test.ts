@@ -174,7 +174,9 @@ test.each([
 	{ urlTarget: true, hidden: true, claude: true, navigateNew: true },
 	{ urlTarget: false, hidden: true, claude: true, quote: "rendered blockquote" },
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong rendered blockquote" },
-])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote)", async ({ urlTarget, hidden, claude, navigateNew, quote }) => {
+	{ urlTarget: false, hidden: true, claude: true, quote: "single-line rendered blockquote", singleLine: true },
+	{ urlTarget: false, hidden: true, claude: true, quote: "wrong single-line rendered blockquote", singleLine: true },
+])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine }) => {
 	const url = claude ? claudeUrl : urlTarget
 		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
 		: tab.url;
@@ -190,10 +192,14 @@ test.each([
 	Object.defineProperty(document, "visibilityState", { value: visibility });
 	// LinkeDOM collapses whitespace in innerText even for the pre-wrapped composer.
 	if (quote) Object.defineProperty(composer, "innerText", { get: () => composer.textContent });
-	const prompt = quote ? "Reply OK\n\n> First line\n> Second line" : "Reply OK";
+	const wrongEcho = quote?.startsWith("wrong") ?? false;
+	const quotedBody = singleLine ? "> First line" : "> First line\n> Second line";
+	const prompt = quote ? `Reply OK\n\n${quotedBody}` : "Reply OK";
+	const renderedBody = singleLine
+		? (wrongEcho ? "Different line" : "First line")
+		: `First line\n${wrongEcho ? "Different line" : "Second line"}`;
 	const echo = quote
-		? `<p>Reply OK</p> <blockquote><p>First line
-${quote === "rendered blockquote" ? "Second line" : "Different line"}</p></blockquote>`
+		? `<p>Reply OK</p> <blockquote><p>${renderedBody}</p></blockquote>`
 		: "<p>Reply OK</p>";
 	let directClicks = 0;
 	const submit = () => {
@@ -300,7 +306,7 @@ ${quote === "rendered blockquote" ? "Second line" : "Different line"}</p></block
 				trace,
 			}),
 	);
-	if (quote === "wrong rendered blockquote") {
+	if (wrongEcho) {
 		expect(result).toMatchObject({ state: "uncertain", reason: "send_unconfirmed" });
 	} else {
 		expect(result).toMatchObject({
