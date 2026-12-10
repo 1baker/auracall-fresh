@@ -169,6 +169,10 @@ test.each([
 	{ urlTarget: false, hidden: false },
 	{ urlTarget: true, hidden: false },
 	{ urlTarget: true, hidden: false, dotsControl: "external" },
+	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "matching" },
+	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "changed" },
+	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "old-key" },
+	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "assistant-only" },
 	{ urlTarget: true, hidden: false, dotsControl: "ambiguous" },
 	{ urlTarget: true, hidden: false, dotsControl: "hidden" },
 	{ urlTarget: true, hidden: false, dotsControl: "disabled" },
@@ -180,7 +184,7 @@ test.each([
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong rendered blockquote" },
 	{ urlTarget: false, hidden: true, claude: true, quote: "single-line rendered blockquote", singleLine: true },
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong single-line rendered blockquote", singleLine: true },
-])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote, dots $dotsControl)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine, dotsControl }) => {
+])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote, dots $dotsControl, receipt $dotsEcho)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine, dotsControl, dotsEcho }) => {
 	const url = claude ? claudeUrl : urlTarget
 		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
 		: tab.url;
@@ -195,10 +199,14 @@ test.each([
 	const visibility = hidden ? "hidden" : "visible";
 	Object.defineProperty(document, "visibilityState", { value: visibility });
 	// LinkeDOM collapses whitespace in innerText even for the pre-wrapped composer.
-	if (quote) Object.defineProperty(composer, "innerText", { get: () => composer.textContent });
+	if (quote || dotsEcho) Object.defineProperty(composer, "innerText", { get: () => composer.textContent });
 	const wrongEcho = quote?.startsWith("wrong") ?? false;
 	const quotedBody = singleLine ? "> First line" : "> First line\n> Second line";
-	const prompt = quote ? `Reply OK\n\n${quotedBody}` : "Reply OK";
+	const prompt = dotsEcho ? `Reply OK\n${quotedBody}` : quote ? `Reply OK\n\n${quotedBody}` : "Reply OK";
+	const dotsUser = (key: string, content: string) =>
+		`<div data-message-id="${key}" aria-describedby="fixture-user-sender"><div data-fitted-message-text="true">${content}</div></div>`;
+	const dotsAssistant = (key: string) =>
+		`<div data-message-id="${key}" aria-describedby="fixture-assistant-sender"><p>Fixture reply</p></div>`;
 	const renderedBody = singleLine
 		? (wrongEcho ? "Different line" : "First line")
 		: `First line\n${wrongEcho ? "Different line" : "Second line"}`;
@@ -208,9 +216,23 @@ test.each([
 	let directClicks = 0;
 	const submit = () => {
 		composer.textContent = "";
-		conversation.innerHTML = claude
-			? `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-cds="UserMessage" data-turn-key="${claudeUserId}"><div data-testid="user-message">${echo}</div></div></article>`
-			: '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
+		if (dotsEcho) {
+			const rendered = `<p>Reply OK</p>
+
+<p>First line
+${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
+			if (dotsEcho === "old-key") {
+				conversation.querySelector('[data-message-id="prior-user"]')?.remove();
+			}
+			const echoedUser = dotsEcho === "assistant-only"
+				? ""
+				: dotsUser(dotsEcho === "old-key" ? "prior-user" : "new-user", rendered);
+			conversation.innerHTML += echoedUser + dotsAssistant("new-assistant");
+		} else {
+			conversation.innerHTML = claude
+				? `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-cds="UserMessage" data-turn-key="${claudeUserId}"><div data-testid="user-message">${echo}</div></div></article>`
+				: '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
+		}
 		for (const node of conversation.querySelectorAll("*")) {
 			Object.defineProperty(node, "getBoundingClientRect", {
 				value: () => ({ width: 10, height: 10 }),
@@ -244,7 +266,10 @@ test.each([
 			}
 		} else if (!claudeSend) composer.parentElement?.append(send);
 	}
-	if (urlTarget && !claude) {
+	if (dotsEcho) {
+		conversation.innerHTML = '<span id="fixture-user-sender">You</span><span id="fixture-assistant-sender">Derpy</span>' +
+			dotsUser("prior-user", "<p>Previous prompt</p>") + dotsAssistant("prior-assistant");
+	} else if (urlTarget && !claude) {
 		conversation.innerHTML =
 			'<section data-turn-key="old"><div data-user-message-bubble="true">Old</div></section>' +
 			'<section data-turn-key="latest"><div data-user-message-bubble="true">Latest</div></section>';
@@ -331,12 +356,13 @@ test.each([
 	const blockedDots = Boolean(dotsControl && !clickExpected);
 	if (blockedDots) {
 		expect(result).toMatchObject({ state: "failed", reason: "send_not_ready" });
-	} else if (wrongEcho) {
+	} else if (wrongEcho || (dotsEcho && dotsEcho !== "matching")) {
 		expect(result).toMatchObject({ state: "uncertain", reason: "send_unconfirmed" });
 	} else {
 		expect(result).toMatchObject({
 			state: "sent",
-			userKey: claude ? claudeUserId : "sent",
+			userKey: dotsEcho ? "new-user" : claude ? claudeUserId : "sent",
+			...(dotsEcho && { baselineAssistantKeys: ["prior-assistant"] }),
 			action: clickExpected ? "click" : "enter",
 			visibility,
 		});

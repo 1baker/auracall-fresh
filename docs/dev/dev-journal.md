@@ -1,3 +1,10 @@
+## 2026-12-10 · #2009 Derpy send receipt
+
+The PM observed that Derpy renders the hub's quoted prompt as paragraphs
+without its blockquote markers. The source fixture reproduces the uncertain
+receipt and checks that the fix returns the new user ID with the pre-dispatch
+assistant baseline. Live qualification is pending.
+
 ## 2026-12-10 · #2009 Derpy Send control
 
 The PM observed one visible Send button and a Derpy composer without a form
