@@ -1,3 +1,11 @@
+## 2026-12-10 · #2009 Confirm Derpy rendered prompt echoes
+
+On /dots/, chat-cdp can confirm a matching rendered prompt with its Markdown
+blockquote markers removed and whitespace normalized. Confirmation still
+requires an empty composer and a new user message ID on the same document.
+The send receipt preserves the pre-dispatch assistant baseline. Changed or
+absent echoes and an old user ID remain uncertain.
+
 ## 2026-12-10 · #2009 Find the external Derpy Send control
 
 On ChatGPT's /dots/ route, chat-cdp looks for the exact Send aria-label across

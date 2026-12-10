@@ -1,3 +1,9 @@
+- #2009 chat-cdp receipt fixtures. With a fresh temporary HOME, run
+  `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
+  A synthetic /dots/ send verifies a rendered multi-paragraph echo, the new
+  user message ID, and the pre-dispatch assistant baseline. A changed echo,
+  an old user ID, and an assistant-only update do not confirm the send.
+
 - #2009 chat-cdp source fixtures. With a fresh temporary HOME, run
   `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
   The synthetic /dots/ page exercises a Send button outside the composer
