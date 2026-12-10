@@ -1,3 +1,11 @@
+## 2026-12-10 · #2022 Share one retained ChatGPT target with Derpy
+
+The communications hub can reserve a single configured ChatGPT tab while
+alternating between an exact saved chat and the Derpy conversation. The
+launcher clicks a visible sidebar destination and checks the exact path.
+Direct `chat-cdp send` refuses the reserved target. Hub commands require the
+inherited exclusive operation lock and verify the destination before typing.
+
 ## 2026-12-10 · #2009 Confirm Derpy rendered prompt echoes
 
 On /dots/, chat-cdp can confirm a matching rendered prompt with its Markdown

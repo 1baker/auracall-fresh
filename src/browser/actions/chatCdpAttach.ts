@@ -48,6 +48,8 @@ type CommandFailure =
 	| "chat_cdp_receipt_port_mismatch"
 	| "invalid_prompt"
 	| "invalid_receipt"
+	| "shared_chat_tab_invalid"
+	| "shared_tab_owned_by_hub"
 	| "target_not_found"
 	| "ambiguous_target"
 	| "target_unavailable"
@@ -141,11 +143,12 @@ function providerOf(value: string): ChatCdpProvider | undefined {
 	if (url?.origin === SUPERHUMAN && (url.pathname === "/" || SUPERHUMAN_TASK.test(url.pathname))) return "superhuman";
 }
 
-function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatDom.toString()): string {
+function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatDom.toString(), expectedPath?: string): string {
 	const { origin, selectors } = CHAT_CDP_PROVIDERS[provider];
 	return `(() => {
 		if (location.origin !== ${JSON.stringify(origin)}) throw Error("Chat target changed");
 		${provider === "superhuman" ? `if (location.pathname !== "/" && !${SUPERHUMAN_TASK}.test(location.pathname)) throw Error("Chat target changed");` : ""}
+		${expectedPath ? `if (location.pathname !== ${JSON.stringify(expectedPath)}) throw Error("Chat path changed");` : ""}
 		const identity = String(performance.timeOrigin);
 		const __name = (value) => value;
 		const visible = (node) => {
@@ -162,7 +165,7 @@ function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatD
 
 /** Attach to a single existing page. Releasing the client only disconnects its socket. */
 export async function withChatCdpPage<T>(
-	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; activateForClaudeSend?: boolean },
+	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; activateForClaudeSend?: boolean; refuseTabId?: string; expectedPath?: string; visibleDestination?: string },
 	use: (page: AttachedChatPage, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const target = typeof options.target === "string" ? options.target : parseChatTarget(options.target.href);
@@ -192,6 +195,8 @@ export async function withChatCdpPage<T>(
 			"Expected exactly one matching chat page. Supply the full CDP page ID with --tab.",
 		);
 	const tab = targets[0];
+	if (tab.id === options.refuseTabId)
+		throw new ChatCdpCommandError("shared_tab_owned_by_hub", "The communications hub owns the shared ChatGPT tab.");
 	const provider = providerOf(tab.url)!;
 	const { origin } = CHAT_CDP_PROVIDERS[provider];
 	// Build the socket URL from the validated loopback endpoint. Never follow an advertised remote host.
@@ -214,7 +219,7 @@ export async function withChatCdpPage<T>(
 	const evaluate = async <R>(body: string, scanner?: string, signal?: AbortSignal): Promise<R> => {
 		const result = await command(() =>
 			client.Runtime.evaluate({
-				expression: pageExpression(provider, body, scanner),
+				expression: pageExpression(provider, body, scanner, options.expectedPath),
 				returnByValue: true,
 				awaitPromise: false,
 			}),
@@ -697,6 +702,68 @@ export async function withChatCdpPage<T>(
 			return path;
 		},
 	};
+	const navigateVisible = async (destination: string) => {
+		const atDestination = () => evaluate<boolean>(
+			`return location.pathname === ${JSON.stringify(destination)};`, "() => null",
+		);
+		if (await atDestination()) return;
+		await command(() => client.Page.bringToFront());
+		const findControl = (kind: "destination" | "open") => evaluate<Point | null>(`
+			const destination = ${JSON.stringify(destination)};
+			const controls = ${kind === "open" ? `
+				[...document.querySelectorAll('button[data-testid="open-sidebar-button"], button[aria-label="Open sidebar"], button[aria-label="Expand sidebar"]')]
+			` : `
+				[...document.querySelectorAll('a[href], button')].filter(node => {
+					const inSidebar = node.closest('nav, #stage-slideover-sidebar, [data-testid="sidebar"]');
+					if (node.matches('a[href]') && inSidebar) {
+						const url = new URL(node.getAttribute('href'), location.href);
+						return url.origin === location.origin && url.pathname === destination && !url.search && !url.hash;
+					}
+					return destination.startsWith('/dots/') && node.matches('button') && !node.closest('article') && (
+						(node.hasAttribute('data-sidebar-destination') && node.hasAttribute('data-sidebar-cycle-item') &&
+							node.innerText.trim() === 'Derpy') ||
+						(inSidebar && (node.getAttribute('aria-label') || '').startsWith('Open Derpy'))
+					);
+				})
+			`};
+			const candidates = controls.filter(node =>
+				visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true');
+			if (candidates.length > 1) throw Error("Ambiguous sidebar control");
+			if (!candidates.length) return null;
+			${pointHelper}
+			const node = candidates[0];
+			const point = center(node);
+			return point && node.contains(document.elementFromPoint(point.x, point.y)) ? point : null;
+		`, "() => null");
+
+		let point = await findControl("destination");
+		if (!point) {
+			const opened = await findControl("open");
+			if (!opened)
+				throw new ChatCdpCommandError("target_unavailable", "The exact sidebar destination is unavailable.");
+			await mouseGesture(opened);
+			const deadline = performance.now() + 3_000;
+			do {
+				point = await findControl("destination");
+				if (point) break;
+				await delay(100);
+			} while (performance.now() < deadline);
+		}
+		if (!point)
+			throw new ChatCdpCommandError("target_unavailable", "The exact sidebar destination is unavailable.");
+		await mouseGesture(point);
+		const deadline = performance.now() + 10_000;
+		do {
+			try {
+				if (await atDestination()) return;
+			} catch (error) {
+				// A document replacement can briefly invalidate the attached execution context.
+				if (!(error instanceof ChatCdpCommandError)) throw error;
+			}
+			await delay(100);
+		} while (performance.now() < deadline);
+		throw new ChatCdpCommandError("target_unavailable", "The sidebar click did not reach the configured chat.");
+	};
 	const useSelectedPage = async () => {
 		if (
 			(options.activateForMenus && provider !== "superhuman") ||
@@ -712,6 +779,11 @@ export async function withChatCdpPage<T>(
 	};
 	try {
 		await evaluate("return true;", "() => null");
+		if (options.visibleDestination) {
+			if (provider !== "chatgpt" || !options.tabId || target !== "current")
+				throw new ChatCdpCommandError("invalid_target", "Visible navigation requires an exact retained ChatGPT tab.");
+			await navigateVisible(options.visibleDestination);
+		}
 		if (target !== "current") {
 			const expected = target === "new"
 				? new URL(provider === "claude" ? "/new" : "/", origin)
