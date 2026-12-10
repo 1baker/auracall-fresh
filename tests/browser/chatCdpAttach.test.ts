@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -52,6 +53,144 @@ async function runChatCdpFixture(args: string[]) {
 		stderr.mockRestore();
 	}
 }
+
+function sharedTabFixture() {
+	const home = mkdtempSync(join(tmpdir(), "chat-cdp-shared-"));
+	vi.stubEnv("HOME", home);
+	const directory = join(home, ".config", "codex-ops");
+	mkdirSync(directory, { recursive: true });
+	const binding = join(directory, "shared-chatgpt-tab.json");
+	const derpyPath = "/dots/01234567890123456789012345678901~01234567890123456789012345678901";
+	const raw = JSON.stringify({ port: 9333, tabId: "retained", chatgptPath: "/c/fixture", derpyPath });
+	writeFileSync(binding, raw, { mode: 0o600, flag: "wx" });
+	const prompt = join(directory, "fixture-prompt.txt");
+	writeFileSync(prompt, "fixture", { mode: 0o600, flag: "wx" });
+	return { home, binding, prompt, raw, derpyPath };
+}
+
+test.each(["owned", "mode", "hardlink", "symlink", "oversize", "duplicate", "unknown"])(
+	"standalone chat-cdp send refuses the %s hub binding before attach",
+	async (variant) => {
+		const { home, binding, prompt, raw } = sharedTabFixture();
+		try {
+			if (variant === "mode") chmodSync(binding, 0o644);
+			if (variant === "hardlink") linkSync(binding, `${binding}.other`);
+			if (variant === "symlink") {
+				writeFileSync(`${binding}.other`, raw, { mode: 0o600 });
+				rmSync(binding);
+				symlinkSync(`${binding}.other`, binding);
+			}
+			if (variant === "oversize") writeFileSync(binding, raw.padEnd(4097));
+			if (variant === "duplicate") writeFileSync(binding, raw.replace('"port":9333', '"port":9333,"port":9333'));
+			if (variant === "unknown") writeFileSync(binding, raw.replace("{", '{"extra":true,'));
+			expect(await runChatCdpFixture(["send", "--tab=retained", "--prompt-file", prompt]))
+				.toMatchObject({
+					state: "failed",
+					reason: variant === "owned" ? "shared_tab_owned_by_hub" : "shared_chat_tab_invalid",
+				});
+			expect(cdp.attach).not.toHaveBeenCalled();
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")("hub navigation requires the inherited exclusive tab lock", async () => {
+	const { home } = sharedTabFixture();
+	const locks = join(home, ".local", "state", "codex-ops", "comms");
+	mkdirSync(locks, { recursive: true });
+	const key = createHash("sha256").update('[9333, "retained"]').digest("hex");
+	const fd = openSync(join(locks, `tab-${key}.lock`), "wx", 0o600);
+	try {
+		const args = ["hub-navigate", "--port=9333", "--tab=retained", "--endpoint=chatgpt", `--hub-lock-fd=${fd}`];
+		expect(await runChatCdpFixture(args)).toMatchObject({ reason: "shared_tab_owned_by_hub" });
+		expect(cdp.list).not.toHaveBeenCalled();
+		const locked = spawnSync("flock", ["-x", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
+		expect(locked.status).toBe(0);
+		cdp.attach.mockResolvedValue({
+			close: vi.fn().mockResolvedValue(undefined),
+			Runtime: { evaluate: async () => ({ result: { value: true } }) },
+		});
+		expect(await runChatCdpFixture(args)).toEqual({ state: "ready" });
+		expect(cdp.attach).toHaveBeenCalledOnce();
+	} finally {
+		closeSync(fd);
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test.each(["chatgpt", "derpy", "ambiguous", "wrong-chat"])("hub navigation uses the visible sidebar for %s", async (endpoint) => {
+	const chat = "/c/fixture";
+	const dots = "/dots/01234567890123456789012345678901~01234567890123456789012345678901";
+	const regular = endpoint === "chatgpt" || endpoint === "wrong-chat";
+	const destination = regular ? chat : dots;
+	let location = new URL(regular ? dots : chat, tab.url);
+	const { document } = parseHTML(`<html><body>
+		<button data-testid="open-sidebar-button">Open sidebar</button>
+		<nav hidden>
+			<a href="${chat}">Fixture chat</a>
+			<button data-sidebar-destination data-sidebar-cycle-item>Derpy</button>
+			${endpoint === "ambiguous" ? "<button data-sidebar-destination data-sidebar-cycle-item>Derpy</button>" : ""}
+		</nav>
+		<main><a href="${chat}">Conversation link</a></main>
+	</body></html>`);
+	const controls = [...document.querySelectorAll("button, a")];
+	const points = new Map(controls.map((node, index) => [index + 1, node]));
+	for (const [x, node] of points) {
+		Object.defineProperty(node, "innerText", { value: node.textContent });
+		node.getBoundingClientRect = vi.fn().mockReturnValue({ left: x - 1, top: 0, width: 2, height: 2 });
+	}
+	Object.defineProperty(document, "elementFromPoint", { value: (x: number) => points.get(x) });
+	const clicks: string[] = [];
+	const navigate = vi.fn();
+	const bringToFront = vi.fn();
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Page: { navigate, bringToFront },
+		Runtime: { evaluate: async ({ expression }: { expression: string }) => {
+			try {
+				return { result: { value: runInNewContext(expression, {
+					document, location, URL, performance: { timeOrigin: 123 },
+					getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+				}) } };
+			} catch {
+				return { result: {}, exceptionDetails: {} };
+			}
+		} },
+		Input: { dispatchMouseEvent: async ({ x, type }: { x: number; type: string }) => {
+			if (type !== "mouseReleased") return;
+			const node = points.get(x);
+			clicks.push(node?.textContent ?? "");
+			if (!node) return;
+			if (node.matches("[data-testid=open-sidebar-button]")) {
+				document.querySelector("nav")?.removeAttribute("hidden");
+			} else if (node.closest("nav")) {
+				location = new URL(endpoint === "wrong-chat" ? "/c/other" : node.getAttribute("href") ?? dots, tab.url);
+			}
+		} },
+	});
+	let elapsed = 0;
+	const clock = endpoint === "wrong-chat" ? vi.spyOn(performance, "now").mockImplementation(() => {
+		elapsed += 15_000;
+		return elapsed;
+	}) : undefined;
+	try {
+		const result = withChatCdpPage({
+			port: 9333, target: "current", tabId: tab.id, provider: "chatgpt", visibleDestination: destination,
+		}, async () => location.pathname);
+		if (endpoint === "ambiguous" || endpoint === "wrong-chat") {
+			await expect(result).rejects.toMatchObject({ reason: "target_unavailable" });
+			expect(clicks).toEqual(endpoint === "ambiguous" ? ["Open sidebar"] : ["Open sidebar", "Fixture chat"]);
+		} else {
+			await expect(result).resolves.toBe(destination);
+			expect(clicks).toEqual(["Open sidebar", regular ? "Fixture chat" : "Derpy"]);
+		}
+		expect(navigate).not.toHaveBeenCalled();
+		expect(bringToFront).toHaveBeenCalledOnce();
+	} finally {
+		clock?.mockRestore();
+	}
+});
 
 test("chat-cdp resolves its named session and fails closed before CDP when absent", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "chat-cdp-inventory-"));

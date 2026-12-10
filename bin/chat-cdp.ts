@@ -5,6 +5,8 @@ import { z } from "zod";
 import { CHAT_EFFORTS, type ChatEffort, readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatTraceDetail, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
 import { ChatCdpCommandError, parseChatTarget, resolveChatCdpEndpoint, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
+import { readSharedChatTab, sharedHubPath, type SharedEndpoint } from "../src/browser/actions/sharedChatTab.js";
+
 const sent = z.object({
 	state: z.literal("sent"),
 	document: z.string().min(1),
@@ -56,53 +58,94 @@ function traceSend(stage: string, visibility?: ChatVisibility, detail?: ChatTrac
 
 const portHelp = "loopback CDP port override (then CHAT_CDP_PORT, otherwise Agent Browser inventory for CHAT_CDP_SESSION, default chromiumq-2)";
 const program = new Command().name("chat-cdp");
-const sendCommand = program.command("send")
-	.exitOverride()
-	.option("--trace", "write timestamped send stages to stderr")
-	.addOption(new Option("--effort <level>", "thinking effort").choices([...CHAT_EFFORTS]).default("current"))
-	.option("--model <model>", "Claude.ai model alias or exact visible menu name")
-	.option("--model-restore", "restore the prior Claude.ai model")
-	.option("--effort-restore", "restore the prior thinking effort", true)
-	.option("--no-effort-restore", "keep the requested thinking effort")
-	.requiredOption("--prompt-file <file>", "UTF-8 prompt file")
-	.addOption(new Option("--provider <provider>", "provider for current or new").choices(["chatgpt", "claude", "superhuman"]))
-	.option("--target <target>", "current, new, a ChatGPT GPT URL, a Claude new/chat URL, or a Superhuman root/task target", "current")
-	.option("--tab <id>", "existing chat page target ID")
-	.option("--port <number>", portHelp)
-	.action(async (options: { promptFile: string; model?: string; modelRestore?: boolean; effort: ChatEffort; effortRestore: boolean; target: string; tab?: string; port?: string; trace?: boolean; provider?: ChatCdpProvider }) => {
-		const trace = options.trace ? traceSend : undefined;
-		trace?.("validating");
-		const target = parseChatTarget(options.target);
-		const prompt = await readFile(options.promptFile, "utf8").catch(() => {
-			throw new ChatCdpCommandError("invalid_prompt", "Expected a readable prompt file.");
-		});
-		if (!prompt.trim()) throw new ChatCdpCommandError("invalid_prompt", "Prompt file is empty.");
-		const { session, port } = await resolveChatCdpEndpoint(options);
-		trace?.("attaching");
-		const result = await withChatCdpPage(
-			{
-				port, target, tabId: options.tab, provider: options.provider,
-				activateForMenus: options.model !== undefined || options.effort !== "current",
-				activateForClaudeSend: true,
-			},
-			async (page, tabId) => ({
-				...await sendChat(page, prompt, {
-					...timing,
-					trace,
-					model: options.model,
-					modelRestore: options.modelRestore,
-					effort: options.effort,
-					effortRestore: options.effortRestore,
-					onEffortSet: trace ? undefined : () => console.error(JSON.stringify({ state: "effort_set" })),
-					onTyped: trace ? undefined : () => console.error(JSON.stringify({ state: "typed" })),
+type SendOptions = {
+	promptFile: string; model?: string; modelRestore?: boolean; effort: ChatEffort;
+	effortRestore: boolean; target: string; tab?: string; port?: string; trace?: boolean;
+	provider?: ChatCdpProvider; endpoint?: SharedEndpoint; hubLockFd?: string;
+};
+
+function configureSend(command: Command, hub: boolean) {
+	if (hub) {
+		command.requiredOption("--endpoint <endpoint>").requiredOption("--hub-lock-fd <fd>");
+	}
+	return command
+		.exitOverride()
+		.option("--trace", "write timestamped send stages to stderr")
+		.addOption(new Option("--effort <level>", "thinking effort").choices([...CHAT_EFFORTS]).default("current"))
+		.option("--model <model>", "Claude.ai model alias or exact visible menu name")
+		.option("--model-restore", "restore the prior Claude.ai model")
+		.option("--effort-restore", "restore the prior thinking effort", true)
+		.option("--no-effort-restore", "keep the requested thinking effort")
+		.requiredOption("--prompt-file <file>", "UTF-8 prompt file")
+		.addOption(new Option("--provider <provider>", "provider for current or new").choices(["chatgpt", "claude", "superhuman"]))
+		.option("--target <target>", "current, new, a ChatGPT GPT URL, a Claude new/chat URL, or a Superhuman root/task target", "current")
+		.option("--tab <id>", "existing chat page target ID")
+		.option("--port <number>", portHelp)
+		.action(async (options: SendOptions) => {
+			const trace = options.trace ? traceSend : undefined;
+			trace?.("validating");
+			const binding = await readSharedChatTab();
+			const target = parseChatTarget(options.target);
+			if (hub && (target !== "current" || options.provider !== "chatgpt"))
+				throw new ChatCdpCommandError("invalid_target", "The hub uses the existing ChatGPT tab.");
+			const { session, port } = await resolveChatCdpEndpoint(options);
+			const expectedPath = hub ? await sharedHubPath(binding, {
+				port, tabId: options.tab, endpoint: options.endpoint, lockFd: options.hubLockFd,
+			}) : undefined;
+			const refuseTabId = !hub && binding?.port === port ? binding.tabId : undefined;
+			if (refuseTabId && refuseTabId === options.tab)
+				throw new ChatCdpCommandError("shared_tab_owned_by_hub", "The communications hub owns the shared ChatGPT tab.");
+			const prompt = await readFile(options.promptFile, "utf8").catch(() => {
+				throw new ChatCdpCommandError("invalid_prompt", "Expected a readable prompt file.");
+			});
+			if (!prompt.trim()) throw new ChatCdpCommandError("invalid_prompt", "Prompt file is empty.");
+			trace?.("attaching");
+			const result = await withChatCdpPage(
+				{
+					port, target, tabId: options.tab, provider: options.provider, expectedPath, refuseTabId,
+					activateForMenus: options.model !== undefined || options.effort !== "current",
+					activateForClaudeSend: true,
+				},
+				async (page, tabId) => ({
+					...await sendChat(page, prompt, {
+						...timing,
+						trace,
+						model: options.model,
+						modelRestore: options.modelRestore,
+						effort: options.effort,
+						effortRestore: options.effortRestore,
+						onEffortSet: trace ? undefined : () => console.error(JSON.stringify({ state: "effort_set" })),
+						onTyped: trace ? undefined : () => console.error(JSON.stringify({ state: "typed" })),
+					}),
+					tabId,
+					port,
+					session,
 				}),
-				tabId,
-				port,
-				session,
-			}),
+			);
+			console.log(JSON.stringify(result));
+			if (result.state !== "sent") process.exitCode = 1;
+		});
+}
+
+const sendCommand = configureSend(program.command("send"), false);
+configureSend(program.command("hub-send", { hidden: true }), true);
+
+program.command("hub-navigate", { hidden: true })
+	.requiredOption("--endpoint <endpoint>")
+	.requiredOption("--hub-lock-fd <fd>")
+	.requiredOption("--tab <id>")
+	.requiredOption("--port <number>")
+	.action(async (options: { port: string; tab: string; endpoint: SharedEndpoint; hubLockFd: string }) => {
+		const binding = await readSharedChatTab();
+		const { port } = await resolveChatCdpEndpoint(options);
+		const destination = await sharedHubPath(binding, {
+			port, tabId: options.tab, endpoint: options.endpoint, lockFd: options.hubLockFd,
+		});
+		await withChatCdpPage(
+			{ port, target: "current", tabId: options.tab, provider: "chatgpt", visibleDestination: destination },
+			async () => undefined,
 		);
-		console.log(JSON.stringify(result));
-		if (result.state !== "sent") process.exitCode = 1;
+		console.log(JSON.stringify({ state: "ready" }));
 	});
 
 program.command("wait")
@@ -134,12 +177,13 @@ program.command("turns")
 	.requiredOption("--tab <id>", "existing chat page target ID")
 	.option("--port <number>", portHelp)
 	.requiredOption("--since <message-id>", "visible message ID, or latest to initialize")
+	.option("--expected-path <path>", "require this exact page path during the read")
 	.addOption(
 		new Option("--role <role>", "role of turns to return")
 			.choices(["assistant", "user"])
 			.makeOptionMandatory(),
 	)
-	.action(async (options: { tab: string; since: string; role: "assistant" | "user"; trace?: boolean; port?: string }) => {
+	.action(async (options: { tab: string; since: string; role: "assistant" | "user"; trace?: boolean; port?: string; expectedPath?: string }) => {
 		if (!options.tab.trim()) {
 			throw new ChatCdpCommandError(
 				"invalid_target",
@@ -148,7 +192,7 @@ program.command("turns")
 		}
 		const { port } = await resolveChatCdpEndpoint(options);
 		const result = await withChatCdpPage(
-			{ port, target: "current", tabId: options.tab },
+			{ port, target: "current", tabId: options.tab, expectedPath: options.expectedPath },
 			(page) => readChatTurns(page, options.since, options.role, {
 				...timing,
 				trace: options.trace ? traceSend : undefined,
@@ -205,7 +249,8 @@ try {
 		console.log(JSON.stringify({
 			state: "failed",
 			reason,
-			...(reason === "target_not_found" && error instanceof ChatCdpCommandError && { message: error.message }),
+			...((reason === "target_not_found" || reason === "shared_tab_owned_by_hub") &&
+				error instanceof ChatCdpCommandError && { message: error.message }),
 			screenshotPath: null,
 			...(sendFailure && { composer_left_text: false, cleared: false, visibility: null }),
 		}));

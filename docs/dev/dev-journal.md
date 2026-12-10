@@ -1,3 +1,9 @@
+## 2026-12-10 · #2022 Shared ChatGPT tab
+
+Source fixtures cover visible sidebar clicks in both directions, refusal of
+ambiguous controls, strict binding-file checks, and the inherited tab lock.
+The PM owns live selector qualification and the cutover.
+
 ## 2026-12-10 · #2009 Derpy send receipt
 
 The PM observed that Derpy renders the hub's quoted prompt as paragraphs
