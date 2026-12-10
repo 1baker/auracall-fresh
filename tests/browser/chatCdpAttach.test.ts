@@ -172,7 +172,11 @@ test.each([
 	{ urlTarget: true, hidden: true, claude: true },
 	{ urlTarget: false, hidden: true, claude: true },
 	{ urlTarget: true, hidden: true, claude: true, navigateNew: true },
-])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew)", async ({ urlTarget, hidden, claude, navigateNew }) => {
+	{ urlTarget: false, hidden: true, claude: true, quote: "rendered blockquote" },
+	{ urlTarget: false, hidden: true, claude: true, quote: "wrong rendered blockquote" },
+	{ urlTarget: false, hidden: true, claude: true, quote: "single-line rendered blockquote", singleLine: true },
+	{ urlTarget: false, hidden: true, claude: true, quote: "wrong single-line rendered blockquote", singleLine: true },
+])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine }) => {
 	const url = claude ? claudeUrl : urlTarget
 		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
 		: tab.url;
@@ -186,11 +190,22 @@ test.each([
 	assert(composer && conversation);
 	const visibility = hidden ? "hidden" : "visible";
 	Object.defineProperty(document, "visibilityState", { value: visibility });
+	// LinkeDOM collapses whitespace in innerText even for the pre-wrapped composer.
+	if (quote) Object.defineProperty(composer, "innerText", { get: () => composer.textContent });
+	const wrongEcho = quote?.startsWith("wrong") ?? false;
+	const quotedBody = singleLine ? "> First line" : "> First line\n> Second line";
+	const prompt = quote ? `Reply OK\n\n${quotedBody}` : "Reply OK";
+	const renderedBody = singleLine
+		? (wrongEcho ? "Different line" : "First line")
+		: `First line\n${wrongEcho ? "Different line" : "Second line"}`;
+	const echo = quote
+		? `<p>Reply OK</p> <blockquote><p>${renderedBody}</p></blockquote>`
+		: "<p>Reply OK</p>";
 	let directClicks = 0;
 	const submit = () => {
 		composer.textContent = "";
 		conversation.innerHTML = claude
-			? `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-cds="UserMessage" data-turn-key="${claudeUserId}"><div data-testid="user-message"><p>Reply OK</p></div></div></article>`
+			? `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-cds="UserMessage" data-turn-key="${claudeUserId}"><div data-testid="user-message">${echo}</div></div></article>`
 			: '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
 		for (const node of conversation.querySelectorAll("*")) {
 			Object.defineProperty(node, "getBoundingClientRect", {
@@ -282,7 +297,7 @@ test.each([
 			tabId: claude && !urlTarget ? tab.id : undefined,
 		},
 		(page) =>
-			sendChat(page, "Reply OK", {
+			sendChat(page, prompt, {
 				now: () => elapsed,
 				pause: async () => {
 					elapsed += 250;
@@ -291,12 +306,16 @@ test.each([
 				trace,
 			}),
 	);
-	expect(result).toMatchObject({
-		state: "sent",
-		userKey: claude ? claudeUserId : "sent",
-		action: hidden ? "click" : "enter",
-		visibility,
-	});
+	if (wrongEcho) {
+		expect(result).toMatchObject({ state: "uncertain", reason: "send_unconfirmed" });
+	} else {
+		expect(result).toMatchObject({
+			state: "sent",
+			userKey: claude ? claudeUserId : "sent",
+			action: hidden ? "click" : "enter",
+			visibility,
+		});
+	}
 	expect(trace).toHaveBeenCalledWith("send_ready", visibility);
 	expect(cdp.list).toHaveBeenCalledWith({ host: "127.0.0.1", port: 9333 });
 	expect(cdp.attach).toHaveBeenCalledWith({
@@ -331,6 +350,7 @@ test.each([
 	{ scenario: "Opus already selected", level: "current", model: "opus-5.5", label: "Opus 5.5 Medium", moves: [], expected: "sent" },
 	{ scenario: "Sonnet retained by default", level: "current", model: "sonnet-5.5", label: "Sonnet 5.5 · Medium", moves: [15, 65, 95, 15, 15], expected: "sent" },
 	{ scenario: "Haiku restores prior model only on request", level: "current", model: "haiku-5.5", restore: true, label: "Haiku 5.5 · Medium", moves: [15, 65, 105, 15, 15, 15, 65, 85, 15, 15], expected: "sent" },
+	{ scenario: "activates the selected tab without menu options", level: "current", background: true, label: "Opus 5.5 Medium", moves: [], expected: "sent" },
 	{ scenario: "verified High", level: "heavy", expected: "sent" },
 	{ scenario: "echo omits the prompt file terminal newline", level: "heavy", newline: true, expected: "sent" },
 	{ scenario: "selection changes before dispatch", level: "heavy", reset: true, expected: "effort_unconfirmed" },
@@ -354,6 +374,7 @@ test.each([
 	if ("disabled" in fixture) radios[0].setAttribute("aria-disabled", "true");
 	let model = "Opus 5.5";
 	let typedLabel: string | null = null;
+	let typedInForeground = false;
 	let topOpenAt = Infinity;
 	let moreOpenAt = Infinity;
 	let itemHoveredAt = Infinity;
@@ -462,6 +483,7 @@ test.each([
 			dispatchMouseEvent: mouse,
 			insertText: async ({ text }: { text: string }) => {
 				typedLabel = button.textContent;
+				typedInForeground = foreground;
 				composer.replaceChildren(...text.split("\n").map(line => {
 					const paragraph = document.createElement("p");
 					paragraph.textContent = line;
@@ -506,14 +528,14 @@ test.each([
 		return;
 	}
 	const runFixture = async () => {
-		if ("background" in fixture && fixture.model !== undefined) {
+		if ("background" in fixture) {
 			const dir = mkdtempSync(join(tmpdir(), "chat-cdp-prompt-"));
 			try {
 				const promptFile = join(dir, "prompt.txt");
 				writeFileSync(promptFile, "Reply OK");
 				return await runChatCdpFixture([
-					"send", "--provider", "claude", "--tab", tab.id, "--prompt-file", promptFile,
-					"--model", fixture.model, "--effort", fixture.level, "--no-effort-restore",
+					"send", "--tab", tab.id, "--prompt-file", promptFile,
+					...(fixture.model !== undefined ? ["--model", fixture.model, "--effort", fixture.level, "--no-effort-restore"] : []),
 				]);
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
@@ -532,7 +554,10 @@ test.each([
 			host: "127.0.0.1", port: 9333, local: true, target: selectedTab.webSocketDebuggerUrl,
 		});
 		expect(bringToFront).toHaveBeenCalledOnce();
-		expect(bringToFront.mock.invocationCallOrder[0]).toBeLessThan(mouse.mock.invocationCallOrder[0]);
+		expect(typedInForeground).toBe(true);
+		if ("model" in fixture) {
+			expect(bringToFront.mock.invocationCallOrder[0]).toBeLessThan(mouse.mock.invocationCallOrder[0]);
+		}
 	}
 	if (fixture.expected === "sent") {
 		expect(result, JSON.stringify(result)).toMatchObject({ state: "sent" });

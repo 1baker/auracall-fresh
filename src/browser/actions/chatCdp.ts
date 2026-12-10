@@ -530,8 +530,13 @@ function normalizePrompt(text: string): string {
 
 function matchesEcho(snapshot: ChatSnapshot, received: string, expected: string): boolean {
 	if (snapshot.superhuman) return normalizePrompt(received) === normalizePrompt(expected);
+	if (received === expected) return true;
+	if (!snapshot.claude) return false;
 	// Claude can omit the prompt file's final line ending from the echoed turn.
-	return received === expected || (snapshot.claude === true && received === expected.replace(/\r?\n$/, ""));
+	if (received === expected.replace(/\r?\n$/, "")) return true;
+	// The rendered turn omits the Markdown markers from blockquotes.
+	const rendered = expected.replace(/^ {0,3}>[ \t]+/gm, "");
+	return rendered !== expected && normalizePrompt(received) === normalizePrompt(rendered);
 }
 
 export async function sendChat(

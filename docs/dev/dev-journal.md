@@ -1,3 +1,11 @@
+## 2026-12-10 · #2008 Claude.ai send confirmation
+
+The fake Claude fixture reproduced an uncertain receipt after one dispatch
+when the rendered turn omitted multiline blockquote markers. Source fixtures
+now cover matching and different echoes for single-line and multiline
+blockquotes, plus exact-target activation before typing. PM live acceptance is
+pending.
+
 ## 2026-12-10 · #2004 chat-cdp CLI attachment and menus
 
 The CLI send fixture resolves both the default and configured sessions from
