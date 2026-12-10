@@ -1,3 +1,9 @@
+- #2004 chat-cdp source fixtures. With a fresh temporary HOME, run
+  `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
+  The CLI send fixture compares inventory and explicit-port CDP arguments,
+  including a reconnecting inventory entry. Menu fixtures check exact-target
+  activation before Claude model and effort selection and ChatGPT slider use.
+
 - #1967 chat-cdp source fixtures. With a throwaway HOME, run
   `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
   The cases exercise mouse drag to Pro, the Pro usage limit, omitted effort,

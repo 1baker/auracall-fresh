@@ -1,3 +1,9 @@
+## 2026-12-10 · #2004 Activate the selected chat-cdp tab before menus
+
+CLI model and effort controls activate the selected page through its existing
+CDP connection. Help describes inventory-based session selection and the
+explicit loopback port overrides.
+
 ## 2026-12-10 · #1998 Resolve chat-cdp by Agent Browser session
 
 The chat-cdp CLI resolves the named session from read-only Agent Browser inventory before checking the retained CDP target. Wait checks the resolved port against the receipt.

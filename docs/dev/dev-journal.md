@@ -1,3 +1,11 @@
+## 2026-12-10 · #2004 chat-cdp CLI attachment and menus
+
+The CLI send fixture resolves both the default and configured sessions from
+inventory and passes the same loopback transport arguments as an explicit port.
+Source fixtures reproduce the missing activation on a hidden Claude target and
+check activation before menu interaction for Claude and ChatGPT. PM live
+acceptance and the installed endpoint failure diagnosis are pending.
+
 ## 2026-12-10 · #1998 Named chat-cdp session
 
 Source fixtures cover named-session lookup, missing and ambiguous sessions, explicit port overrides, and a receipt port mismatch. Live acceptance belongs to the PM after the coordinated codex-ops change merges.
