@@ -383,6 +383,16 @@ chat-cdp wait --receipt sent.json > done.json
 chat-cdp read --receipt done.json
 ```
 
+For a provisioned ChatGPT target, pass its full target ID with `--tab` and its
+exact conversation pathname with `--expected-path` on send. The guarded send
+types only in that conversation and requires a visible Send control. Wait uses
+the target and path recorded in the receipt. An explicit `--expected-path`
+on wait must agree with the receipt when it includes a pathname. Use
+`--timeout-ms` to bound the reply wait. For the same target and path,
+`turns --last 0` returns only status and `turns --last 1` through `40`
+returns a bounded set of visible turns.
+
+
 In plain English: send once and save its evidence, wait for a stable reply on
 the same tab, then print the reply from the completed receipt. Progress events
 go to stderr and the final JSON receipt goes to stdout.

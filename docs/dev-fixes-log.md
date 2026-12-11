@@ -1,3 +1,7 @@
+## 2026-12-11 · #2050 Dedicated Derpy target
+
+Dedicated sends bind to the full target ID and check the pathname in the same page operation as insertion. Guarded receipts carry the pathname for wait. An explicit wait pathname must agree with that receipt.
+
 ## 2026-12-10 · #2022 Share one retained ChatGPT target with Derpy
 
 The communications hub can reserve a single configured ChatGPT tab while

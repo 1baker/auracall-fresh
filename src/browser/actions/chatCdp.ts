@@ -102,7 +102,12 @@ export type ChatCdpProvider = keyof typeof CHAT_CDP_PROVIDERS;
 
 type Action = "click" | "enter";
 export type ChatVisibility = "visible" | "hidden";
-type Turn = { key: string; position: number; text: string; complete: boolean; transcriptTurnKey?: string | null };
+type Turn = {
+	key: string; position: number; text: string; complete: boolean;
+	transcriptTurnKey?: string | null;
+	code?: string[];
+	links?: [string, string][];
+};
 export type ChatSnapshot = {
 	document: string;
 	visibility: ChatVisibility;
@@ -191,6 +196,8 @@ const defaultTiming: Timing = {
 	now: () => performance.now(),
 	pause: (maxMs = 250) => new Promise((resolve) => setTimeout(resolve, Math.min(250, maxMs))),
 };
+export class ChatCdpTargetChanged extends Error {}
+
 type FailureReason =
 	| "composer_unavailable"
 	| "composer_not_empty"
@@ -241,7 +248,7 @@ export type SentChat = {
 type WaitReceipt = Omit<SentChat, "visibility"> | (
 	{ state: "uncertain"; reason: "send_unconfirmed" } & SuperhumanSendBaseline
 );
-export type DoneChat = { state: "done"; userKey: string; assistantKey: string; text: string };
+export type DoneChat = { state: "done"; userKey: string; assistantKey: string; text: string; links?: [string, string][] };
 
 type TurnRole = "user" | "assistant";
 type TurnNode = { node: Element; role: TurnRole; dots: boolean };
@@ -292,6 +299,7 @@ export function chatDom(
 	selectors: ChatDomSelectors,
 	dots: boolean,
 	findTurns = findChatTurns,
+	guarded = false,
 ) {
 	const enabled = (node: Element) =>
 		!node.hasAttribute("disabled") &&
@@ -435,6 +443,14 @@ export function chatDom(
 				key,
 				position: order.get(node) ?? -1,
 				text: text(content as HTMLElement),
+				...(guarded && dots && role === "user" && {
+					code: Array.from(content.querySelectorAll("code"), (item) => item.textContent ?? ""),
+				}),
+				...(guarded && dots && role === "assistant" && {
+					links: Array.from(content.querySelectorAll<HTMLAnchorElement>("a[href]"))
+						.filter((link) => visible(link) && /^https?:\/\//i.test(link.href))
+						.map((link): [string, string] => [text(link).trim().slice(0, 120), link.href]),
+				}),
 				complete:
 					role === "assistant" &&
 					Boolean(
@@ -534,7 +550,15 @@ function normalizePrompt(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
-function matchesEcho(snapshot: ChatSnapshot, received: string, expected: string): boolean {
+function matchesEcho(snapshot: ChatSnapshot, turn: Turn, expected: string): boolean {
+	const received = turn.text;
+	if (turn.code && snapshot.dots) {
+		const fenced = /^([^\n]+\[dots-cli [0-9a-f]{32}\]\n\n)(`{3,})\n([\s\S]*)\n\2$/.exec(expected);
+		if (fenced) {
+			return received.startsWith(fenced[1].trimEnd()) && turn.code.length === 1 &&
+				(turn.code[0] === fenced[3] || turn.code[0] === fenced[3] + "\n");
+		}
+	}
 	if (snapshot.superhuman) return normalizePrompt(received) === normalizePrompt(expected);
 	if (received === expected) return true;
 	if (!snapshot.claude && !snapshot.dots) return false;
@@ -766,7 +790,7 @@ async function sendChatOnce(
 			const composerEmpty = current.composer === "";
 			const go = current.superhuman;
 			const newest = go ? go.latestUser : current.users.at(-1);
-			const promptMatches = Boolean(newest && matchesEcho(current, newest.text, prompt));
+			const promptMatches = Boolean(newest && matchesEcho(current, newest, prompt));
 			let hasEcho: boolean;
 			if (goBaseline && go) {
 				const taskMatches = !goBaseline.taskId || go.taskId === goBaseline.taskId;
@@ -799,8 +823,8 @@ async function sendChatOnce(
 			await forceHiddenFrame(current.visibility);
 			await pauseConfirmation(sampleStarted);
 		}
-	} catch {
-		if (!dispatchedVisibility) return finish("page_unavailable");
+	} catch (error) {
+		if (!dispatchedVisibility) return finish(error instanceof ChatCdpTargetChanged ? "target_changed" : "page_unavailable");
 	}
 	return finish("send_unconfirmed");
 }
@@ -881,7 +905,7 @@ export async function waitChat(
 					await pauseForReply();
 					continue;
 				}
-				const matchesPrompt = user && matchesEcho(current, user.text, sent.userText);
+				const matchesPrompt = user && matchesEcho(current, user, sent.userText);
 				if (!user || user.key !== userKey || !matchesPrompt)
 					return failure(page, "turn_changed");
 				const followsUser = ({ key, position }: Turn) => position > user.position &&
@@ -916,6 +940,7 @@ export async function waitChat(
 							userKey: user.key,
 							assistantKey: reply.key,
 							text: reply.text,
+							...(reply.links && { links: reply.links }),
 						};
 					}
 				} else {
@@ -923,8 +948,8 @@ export async function waitChat(
 				}
 				await pauseForReply();
 			}
-		} catch {
-			if (!expired()) return failure(page, "page_unavailable");
+		} catch (error) {
+			if (!expired()) return failure(page, error instanceof ChatCdpTargetChanged ? "target_changed" : "page_unavailable");
 		}
 		return timeout;
 	};
