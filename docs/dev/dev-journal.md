@@ -1,3 +1,7 @@
+## 2026-12-11 · #2050 Dedicated Derpy target
+
+The #2050 Source slice adds the dedicated chat-cdp path contract. Offline fixtures cover same-target navigation at typing and during wait, one guarded insertion and the existing hub lock. The PM owns window provisioning and live acceptance.
+
 ## 2026-12-10 · #2022 Shared ChatGPT tab
 
 Source fixtures cover visible sidebar clicks in both directions, refusal of

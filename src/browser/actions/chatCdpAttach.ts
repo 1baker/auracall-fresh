@@ -14,6 +14,7 @@ import {
 	type EffortResult,
 	type ModelStep,
 	chatDom,
+	ChatCdpTargetChanged,
 	findChatTurns,
 	inspectChatTurns,
 	type ChatPage,
@@ -143,12 +144,12 @@ function providerOf(value: string): ChatCdpProvider | undefined {
 	if (url?.origin === SUPERHUMAN && (url.pathname === "/" || SUPERHUMAN_TASK.test(url.pathname))) return "superhuman";
 }
 
-function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatDom.toString(), expectedPath?: string): string {
+function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatDom.toString(), expectedPath?: string, guarded = false): string {
 	const { origin, selectors } = CHAT_CDP_PROVIDERS[provider];
 	return `(() => {
-		if (location.origin !== ${JSON.stringify(origin)}) throw Error("Chat target changed");
+		if (location.origin !== ${JSON.stringify(origin)}) ${guarded ? "return { chatCdpTargetChanged: true };" : 'throw Error("Chat target changed");'}
 		${provider === "superhuman" ? `if (location.pathname !== "/" && !${SUPERHUMAN_TASK}.test(location.pathname)) throw Error("Chat target changed");` : ""}
-		${expectedPath ? `if (location.pathname !== ${JSON.stringify(expectedPath)}) throw Error("Chat path changed");` : ""}
+		${expectedPath ? `if (location.pathname !== ${JSON.stringify(expectedPath)}) ${guarded ? "return { chatCdpTargetChanged: true };" : 'throw Error("Chat path changed");'}` : ""}
 		const identity = String(performance.timeOrigin);
 		const __name = (value) => value;
 		const visible = (node) => {
@@ -158,14 +159,14 @@ function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatD
 				style.display !== "none" && !node.closest("[hidden], [inert], [aria-hidden=true]");
 		};
 		const dom = (${scanner})(document, visible, ${JSON.stringify(selectors)},
-			${provider === "chatgpt"} && location.pathname.startsWith("/dots/"), (${findChatTurns.toString()}));
+			${provider === "chatgpt"} && location.pathname.startsWith("/dots/"), (${findChatTurns.toString()}), ${guarded});
 		${body}
 	})()`;
 }
 
 /** Attach to a single existing page. Releasing the client only disconnects its socket. */
 export async function withChatCdpPage<T>(
-	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; activateForClaudeSend?: boolean; refuseTabId?: string; expectedPath?: string; visibleDestination?: string },
+	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; activateForClaudeSend?: boolean; refuseTabId?: string; expectedPath?: string; guarded?: boolean; visibleDestination?: string },
 	use: (page: AttachedChatPage, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const target = typeof options.target === "string" ? options.target : parseChatTarget(options.target.href);
@@ -190,7 +191,7 @@ export async function withChatCdpPage<T>(
 		},
 	);
 	if (targets.length !== 1)
-		throw new ChatCdpCommandError(
+		throw options.guarded ? new ChatCdpTargetChanged() : new ChatCdpCommandError(
 			targets.length ? "ambiguous_target" : "target_not_found",
 			"Expected exactly one matching chat page. Supply the full CDP page ID with --tab.",
 		);
@@ -219,7 +220,7 @@ export async function withChatCdpPage<T>(
 	const evaluate = async <R>(body: string, scanner?: string, signal?: AbortSignal): Promise<R> => {
 		const result = await command(() =>
 			client.Runtime.evaluate({
-				expression: pageExpression(provider, body, scanner, options.expectedPath),
+				expression: pageExpression(provider, body, scanner, options.expectedPath, options.guarded),
 				returnByValue: true,
 				awaitPromise: false,
 			}),
@@ -227,6 +228,7 @@ export async function withChatCdpPage<T>(
 		);
 		if (result.exceptionDetails || result.result.value === undefined)
 			throw new ChatCdpCommandError("target_unavailable", "Chat page evaluation failed.");
+		if (options.guarded && result.result.value?.chatCdpTargetChanged === true) throw new ChatCdpTargetChanged();
 		return result.result.value as R;
 	};
 	type Point = { x: number; y: number };
@@ -611,7 +613,10 @@ export async function withChatCdpPage<T>(
 		effort: provider === "chatgpt" ? effort : provider === "claude" ? claudeEffort : undefined,
 		inspectMenu: inspectClaudeMenu,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
-		observe: (signal) => evaluate<ChatSnapshot>("return { ...dom.snapshot, document: identity };", undefined, signal),
+		observe: (signal) => evaluate<ChatSnapshot>(
+			`return { ...dom.snapshot, document: identity${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
+			undefined, signal,
+		),
 		type: async (prompt, identity, onInsert) => {
 			if (provider === "superhuman") {
 				onInsert();
@@ -625,15 +630,24 @@ export async function withChatCdpPage<T>(
 				`);
 				return;
 			}
-			await evaluate(`
+			const insertion = await evaluate<boolean>(`
 				if (identity !== ${JSON.stringify(identity)} ||
 					(${JSON.stringify(effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
 					throw Error("Composer changed");
 				}
 				dom.composer.focus();
 				if (document.activeElement !== dom.composer) throw Error("Composer is not focused");
-				return true;
+				${options.guarded ? `
+					if (location.origin !== ${JSON.stringify(origin)} || location.pathname !== ${JSON.stringify(options.expectedPath)})
+						return { chatCdpTargetChanged: true };
+					return document.execCommand("insertText", false, ${JSON.stringify(prompt)});
+				` : "return true;"}
 			`);
+			if (options.guarded) {
+				onInsert();
+				if (!insertion) throw new ChatCdpCommandError("target_unavailable", "Could not insert text into the guarded composer.");
+				return;
+			}
 			await command(() => {
 				onInsert();
 				return client.Input.insertText({ text: prompt });

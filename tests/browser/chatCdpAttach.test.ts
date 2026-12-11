@@ -68,6 +68,110 @@ function sharedTabFixture() {
 	return { home, binding, prompt, raw, derpyPath };
 }
 
+test("guarded send refuses navigation at the typing boundary", async () => {
+	const home = mkdtempSync(join(tmpdir(), "chat-cdp-guard-"));
+	vi.stubEnv("HOME", home);
+	const prompt = join(home, "prompt.txt");
+	writeFileSync(prompt, "Reply OK");
+	const path = "/c/fixture";
+	let location = new URL(path, tab.url);
+	const { document } = parseHTML(readFileSync(new URL("../fixtures/chat-cdp/current.html", import.meta.url), "utf8"));
+	const composer = document.querySelector<HTMLElement>('[role="textbox"]')!;
+	const insertText = vi.fn();
+	const dispatchKeyEvent = vi.fn();
+	const click = vi.fn();
+	const send = document.querySelector("button");
+	if (send) send.click = click;
+	for (const node of document.querySelectorAll("*")) {
+		node.getBoundingClientRect = vi.fn().mockReturnValue({ width: 10, height: 10 });
+	}
+	Object.defineProperty(document, "visibilityState", { value: "visible" });
+	cdp.list.mockResolvedValue([{ ...tab, url: location.href }]);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Input: { insertText, dispatchKeyEvent },
+		Runtime: { evaluate: async ({ expression }: { expression: string }) => {
+			if (expression.includes("Composer changed")) location = new URL("/c/other", tab.url);
+			return { result: { value: runInNewContext(expression, {
+				document, location, performance: { timeOrigin: 123 },
+				getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+			}) } };
+		} },
+	});
+	try {
+		expect(await runChatCdpFixture([
+			"send", "--tab=retained", "--expected-path", path, "--prompt-file", prompt,
+		])).toMatchObject({ state: "failed", reason: "target_changed" });
+		expect(cdp.attach).toHaveBeenCalledOnce();
+		expect(insertText).not.toHaveBeenCalled();
+		expect(dispatchKeyEvent).not.toHaveBeenCalled();
+		expect(click).not.toHaveBeenCalled();
+		expect(composer.textContent).toBe("");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("guarded wait uses the receipt target and refuses a conversation change", async () => {
+	const home = mkdtempSync(join(tmpdir(), "chat-cdp-wait-guard-"));
+	vi.stubEnv("HOME", home);
+	const path = "/c/fixture";
+	const receipt = join(home, "receipt.json");
+	writeFileSync(receipt, JSON.stringify({
+		state: "sent", document: "123", userKey: "user", action: "click", userText: "fixture",
+		baselineAssistantKeys: [], tabId: tab.id, port: 9333, expectedPath: path,
+	}));
+	cdp.list.mockResolvedValue([{ ...tab, url: new URL(path, tab.url).href }]);
+	const evaluate = vi.fn(async ({ expression }: { expression: string }) => ({
+		result: { value: runInNewContext(expression, {
+			location: new URL(expression.includes("dom.snapshot") ? "/c/other" : path, tab.url),
+			document: {},
+			performance: { timeOrigin: 123 },
+		}) },
+	}));
+	cdp.attach.mockResolvedValue({ close: vi.fn().mockResolvedValue(undefined), Runtime: { evaluate } });
+	try {
+		expect(await runChatCdpFixture(["wait", "--receipt", receipt, "--expected-path", "/c/other"]))
+			.toMatchObject({ state: "failed", reason: "target_changed" });
+		expect(cdp.attach).not.toHaveBeenCalled();
+		expect(await runChatCdpFixture(["wait", "--receipt", receipt, "--expected-path", path]))
+			.toMatchObject({ state: "failed", reason: "target_changed" });
+		expect(cdp.attach).toHaveBeenCalledOnce();
+		expect(evaluate.mock.calls.some(([{ expression }]) => expression.includes("dom.snapshot"))).toBe(true);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("guarded turns returns only the requested window of text and status alone carries no text", async () => {
+	const path = "/c/fixture";
+	const location = new URL(path, tab.url);
+	const { document } = parseHTML(`<main role="region" aria-label="Conversation">
+		<section data-turn-key="user"><div data-user-message-bubble="true">Fixture prompt</div></section>
+		<section data-turn-key="assistant"><div data-message-author-role="assistant">Fixture reply</div></section>
+	</main><form data-chatgpt-composer><div role="textbox" contenteditable="true"></div></form>`);
+	for (const node of document.querySelectorAll("*")) {
+		node.getBoundingClientRect = vi.fn().mockReturnValue({ width: 10, height: 10 });
+	}
+	cdp.list.mockResolvedValue([{ ...tab, url: location.href }]);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Runtime: { evaluate: async ({ expression }: { expression: string }) => ({
+			result: { value: runInNewContext(expression, {
+				document, location, performance: { timeOrigin: 123 },
+				getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+			}) },
+		}) },
+	});
+	const args = ["turns", "--tab=retained", "--expected-path", path];
+	expect(await runChatCdpFixture([...args, "--last=0"]))
+		.toEqual({ state: "idle", composer_empty: true, articles: 2,
+			last_turns: [{ user: true, chars: 14 }, { user: false, chars: 13 }], turns: [] });
+	expect(await runChatCdpFixture([...args, "--last=1"])).toMatchObject({
+		turns: [{ key: "assistant", user: false, text: "Fixture reply" }],
+	});
+});
+
 test.each(["owned", "mode", "hardlink", "symlink", "oversize", "duplicate", "unknown"])(
 	"standalone chat-cdp send refuses the %s hub binding before attach",
 	async (variant) => {
@@ -102,6 +206,10 @@ test.skipIf(process.platform !== "linux")("hub navigation requires the inherited
 	const key = createHash("sha256").update('[9333, "retained"]').digest("hex");
 	const fd = openSync(join(locks, `tab-${key}.lock`), "wx", 0o600);
 	try {
+		const hubSend = ["hub-send", "--target=current", "--provider=chatgpt", "--tab=retained",
+			"--port=9333", "--endpoint=chatgpt", `--hub-lock-fd=${fd}`,
+			"--prompt-file", join(home, ".config", "codex-ops", "fixture-prompt.txt")];
+		expect(await runChatCdpFixture(hubSend)).toMatchObject({ reason: "shared_tab_owned_by_hub" });
 		const args = ["hub-navigate", "--port=9333", "--tab=retained", "--endpoint=chatgpt", `--hub-lock-fd=${fd}`];
 		expect(await runChatCdpFixture(args)).toMatchObject({ reason: "shared_tab_owned_by_hub" });
 		expect(cdp.list).not.toHaveBeenCalled();
@@ -309,6 +417,9 @@ test.each([
 	{ urlTarget: true, hidden: false },
 	{ urlTarget: true, hidden: false, dotsControl: "external" },
 	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "matching" },
+	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "matching", guarded: true },
+	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "matching", guarded: true, guardedCode: "matching" },
+	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "matching", guarded: true, guardedCode: "changed" },
 	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "changed" },
 	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "old-key" },
 	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "assistant-only" },
@@ -323,7 +434,7 @@ test.each([
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong rendered blockquote" },
 	{ urlTarget: false, hidden: true, claude: true, quote: "single-line rendered blockquote", singleLine: true },
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong single-line rendered blockquote", singleLine: true },
-])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote, dots $dotsControl, receipt $dotsEcho)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine, dotsControl, dotsEcho }) => {
+])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote, dots $dotsControl, receipt $dotsEcho, guarded $guarded, code $guardedCode)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine, dotsControl, dotsEcho, guarded, guardedCode }) => {
 	const url = claude ? claudeUrl : urlTarget
 		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
 		: tab.url;
@@ -341,7 +452,11 @@ test.each([
 	if (quote || dotsEcho) Object.defineProperty(composer, "innerText", { get: () => composer.textContent });
 	const wrongEcho = quote?.startsWith("wrong") ?? false;
 	const quotedBody = singleLine ? "> First line" : "> First line\n> Second line";
-	const prompt = dotsEcho ? `Reply OK\n${quotedBody}` : quote ? `Reply OK\n\n${quotedBody}` : "Reply OK";
+	const codeHeader = "Fixture [dots-cli 0123456789abcdef0123456789abcdef]";
+	const codeBody = "left + right";
+	const fence = String.fromCharCode(96).repeat(3);
+	const prompt = guardedCode ? [codeHeader, "", fence, codeBody, fence].join("\n")
+		: dotsEcho ? `Reply OK\n${quotedBody}` : quote ? `Reply OK\n\n${quotedBody}` : "Reply OK";
 	const dotsUser = (key: string, content: string) =>
 		`<div data-message-id="${key}" aria-describedby="fixture-user-sender"><div data-fitted-message-text="true">${content}</div></div>`;
 	const dotsAssistant = (key: string) =>
@@ -356,7 +471,9 @@ test.each([
 	const submit = () => {
 		composer.textContent = "";
 		if (dotsEcho) {
-			const rendered = `<p>Reply OK</p>
+			const rendered = guardedCode
+				? `<p>${codeHeader}</p><pre><code>${guardedCode === "matching" ? codeBody : "left - right"}</code></pre>`
+				: `<p>Reply OK</p>
 
 <p>First line
 ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
@@ -390,7 +507,7 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 		};
 		if (dotsControl) {
 			const form = composer.parentElement;
-			assert(form?.matches("form"));
+			assert(form && form.matches("form"));
 			form.replaceWith(composer);
 			conversation.after(send);
 			send.setAttribute("disabled", "");
@@ -426,6 +543,12 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 		timeOrigin++;
 		return { loaderId: "fixture-new" };
 	});
+	const insertInPage = vi.fn((_operation: string, _ui: boolean, text: string) => {
+		composer.textContent = text;
+		dotsSend?.removeAttribute("disabled");
+		return true;
+	});
+	Object.defineProperty(document, "execCommand", { value: insertInPage });
 	const events: string[] = [];
 	cdp.attach.mockResolvedValue({
 		close,
@@ -481,6 +604,8 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 			port: 9333,
 			target: urlTarget && !dotsControl ? parseChatTarget(navigateNew ? "https://claude.ai/new" : url) : "current",
 			tabId: dotsControl || (claude && !urlTarget) ? tab.id : undefined,
+			expectedPath: guarded ? new URL(url).pathname : undefined,
+			guarded,
 		},
 		(page) =>
 			sendChat(page, prompt, {
@@ -492,10 +617,11 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 				trace,
 			}),
 	);
+	expect(insertInPage).toHaveBeenCalledTimes(guarded ? 1 : 0);
 	const blockedDots = Boolean(dotsControl && !clickExpected);
 	if (blockedDots) {
 		expect(result).toMatchObject({ state: "failed", reason: "send_not_ready" });
-	} else if (wrongEcho || (dotsEcho && dotsEcho !== "matching")) {
+	} else if (wrongEcho || guardedCode === "changed" || (dotsEcho && dotsEcho !== "matching")) {
 		expect(result).toMatchObject({ state: "uncertain", reason: "send_unconfirmed" });
 	} else {
 		expect(result).toMatchObject({
