@@ -894,6 +894,69 @@ test.each([
 		: { state, reason: "send_unconfirmed" });
 });
 
+test.each([
+	{
+		scenario: "a same-size window with a fresh key",
+		previousKey: "previous-user",
+		prompt: "SYNTHETIC_1\n\nSYNTHETIC_2\nSYNTHETIC_3\n\nSYNTHETIC_4\nSYNTHETIC_5\n\nSYNTHETIC_6",
+		state: "sent",
+		countIncreased: false,
+	},
+	{
+		scenario: "a fresh turn with nested rendered quotes",
+		previousKey: null,
+		prompt: "SYNTHETIC_1\n\n| SYNTHETIC_2\n| SYNTHETIC_3\n| > SYNTHETIC_4\n| SYNTHETIC_5\n| > SYNTHETIC_6",
+		state: "sent",
+		countIncreased: true,
+	},
+	{
+		scenario: "no new turn despite a matching prior echo",
+		previousKey: "SYNTHETIC_ID",
+		prompt: "SYNTHETIC_1\n\nSYNTHETIC_2\nSYNTHETIC_3\n\nSYNTHETIC_4\nSYNTHETIC_5\n\nSYNTHETIC_6",
+		state: "uncertain",
+		countIncreased: false,
+	},
+])("Claude confirms send with $scenario as $state", async ({ previousKey, prompt, state, countIncreased }) => {
+	const { document, visible } = fixture("claude-composer");
+	const editor = element(document, '[data-testid="chat-input"]');
+	const button = element(document, '[data-testid="chat-input-send"]');
+	const transcript = element(document, '[data-testid="pane-scroller"]');
+	// PM-scrubbed human transcript row from smoke 5 (#2155, amendment v2).
+	const capturedRow = readFileSync(new URL("./fixtures/claude-user-turn-2026-12-14.html", import.meta.url), "utf8");
+	if (previousKey) transcript.innerHTML = capturedRow.replace("SYNTHETIC_ID", previousKey);
+	const observe = async () => snapshotChat(document, visible, "document", false, "claude");
+	let elapsed = 0;
+	const dispatch = vi.fn(async () => {
+		editor.innerHTML = "<p><br></p><p><br></p>";
+		button.setAttribute("disabled", "");
+		transcript.innerHTML = capturedRow;
+	});
+	const result = await sendChat({
+		observe,
+		type: async (text) => {
+			element(editor, "p").textContent = text;
+			button.removeAttribute("disabled");
+		},
+		dispatch,
+		screenshot: async () => "fixture.png",
+	}, prompt, {
+		now: () => elapsed,
+		pause: async () => { elapsed += 100; },
+		timeoutMs: 300,
+	});
+
+	expect(dispatch).toHaveBeenCalledTimes(1);
+	expect(result).toMatchObject({
+		state,
+		...(state === "sent" ? { userKey: "SYNTHETIC_ID" } : { reason: "send_unconfirmed" }),
+		predicates: {
+			user_turn_count_increased: countIncreased,
+			prompt_matches: true,
+			fresh_user_echo: state === "sent",
+		},
+	});
+});
+
 test("Claude waits for the paired assistant to finish streaming and the idle Send control to return", async () => {
 	const { document, visible } = fixture("claude-conversation");
 	const userKey = "10000000-0000-4000-8000-000000000001";

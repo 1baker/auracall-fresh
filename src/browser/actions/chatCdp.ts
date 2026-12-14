@@ -590,7 +590,8 @@ function matchesEcho(snapshot: ChatSnapshot, turn: Turn, expected: string): bool
 	// Claude can omit the prompt file's final line ending from the echoed turn.
 	if (snapshot.claude && received === expected.replace(/\r?\n$/, "")) return true;
 	// The rendered turn omits the Markdown markers from blockquotes.
-	const rendered = expected.replace(/^ {0,3}>[ \t]+/gm, "");
+	const quotePrefix = snapshot.claude ? /^ {0,3}(?:[|>][ \t]+)+/gm : /^ {0,3}>[ \t]+/gm;
+	const rendered = expected.replace(quotePrefix, "");
 	return rendered !== expected && normalizePrompt(received) === normalizePrompt(rendered);
 }
 
