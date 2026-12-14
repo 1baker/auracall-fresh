@@ -1,3 +1,7 @@
+## 2026-12-14 · #2149 Chat tab readiness and diagnostics
+
+ChatGPT and Claude.ai sends activate their selected tab and wait up to ten seconds for a visible page with a composer before attempting entry. A failed readiness check returns `target_not_ready`. The ChatGPT hub can request the same check while obtaining its exact-path baseline. Uncertain send and missing cursor results carry boolean or enum observations without prompt or transcript text in the predicate record.
+
 ## 2026-12-14 · #2144 Claude send confirmation
 
 Claude send confirmation accepts a newline-only composer after dispatch when a fresh, matching user turn is visible in the same conversation. A draft or mismatched echo still leaves the send uncertain.

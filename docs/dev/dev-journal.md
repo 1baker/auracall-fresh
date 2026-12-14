@@ -1,3 +1,7 @@
+## 2026-12-14 · #2149 Chat tab readiness and diagnostics
+
+Source fixtures cover hidden targets, bounded activation, and redacted send and cursor predicates. The PM owns the retained-tab smoke. The causes of the original Claude.ai confirmation failure and ChatGPT blank page remain unknown.
+
 ## 2026-12-14 · #2144 Claude send confirmation
 
 Offline Claude DOM fixtures cover a fresh echo while extended thinking is active and the cleared composer still renders a newline. Live smoke belongs to the PM.

@@ -102,6 +102,30 @@ export type ChatCdpProvider = keyof typeof CHAT_CDP_PROVIDERS;
 
 type Action = "click" | "enter";
 export type ChatVisibility = "visible" | "hidden";
+export type ChatPredicates = {
+	visibility_state?: ChatVisibility;
+	composer_present?: boolean;
+	composer_empty?: boolean;
+	target_ready?: boolean;
+	document_matches?: boolean;
+	user_turn_count_increased?: boolean;
+	prompt_matches?: boolean;
+	fresh_user_echo?: boolean;
+	new_user_count_admissible?: boolean;
+	conversation_mode_matches?: boolean;
+	confirmation_within_deadline?: boolean;
+	cursor_present?: boolean;
+	observation_available?: boolean;
+};
+
+export function chatReadiness({ visibility, composer }: Pick<ChatSnapshot, "visibility" | "composer">) {
+	return {
+		visibility_state: visibility,
+		composer_present: composer !== null,
+		target_ready: visibility === "visible" && composer !== null,
+	};
+}
+
 type Turn = {
 	key: string; position: number; text: string; complete: boolean;
 	transcriptTurnKey?: string | null;
@@ -214,7 +238,7 @@ type SuperhumanSendBaseline = {
 	baselineUserCount: number;
 	baselineLastAssistantKey: string | null;
 };
-type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null } &
+type Uncertain = { state: "uncertain"; reason: "send_unconfirmed"; screenshotPath: string | null; predicates: ChatPredicates } &
 	Partial<SuperhumanSendBaseline>;
 type ApprovalFailure = {
 	state: "failed";
@@ -243,6 +267,7 @@ export type SentChat = {
 	userKey: string;
 	action: Action;
 	baselineAssistantKeys: string[];
+	predicates?: ChatPredicates;
 	userText: string;
 };
 type WaitReceipt = Omit<SentChat, "visibility"> | (
@@ -651,6 +676,7 @@ async function sendChatOnce(
 	let typedIn: string | undefined;
 	let lastSnapshot: ChatSnapshot | undefined;
 	let goBaseline: SuperhumanSendBaseline | undefined;
+	let predicates: ChatPredicates = { observation_available: false };
 	const observe = async (signal?: AbortSignal) => {
 		lastSnapshot = await page.observe(signal);
 		return lastSnapshot;
@@ -676,7 +702,7 @@ async function sendChatOnce(
 		};
 		if (reason === "send_unconfirmed") {
 			timing.trace?.("uncertain", receipt.visibility ?? undefined);
-			return { state: "uncertain", reason, ...receipt, ...goBaseline };
+			return { state: "uncertain", reason, ...receipt, ...goBaseline, predicates };
 		}
 		timing.trace?.(reason);
 		timing.trace?.("failed", receipt.visibility ?? undefined);
@@ -721,7 +747,10 @@ async function sendChatOnce(
 			const userChanged = before.dots
 				? typed.users.at(-1)?.key !== before.users.at(-1)?.key
 				: JSON.stringify(typed.users.map(({ key }) => key)) !== JSON.stringify(priorUsers);
-			if (userChanged || typed.busy || typed.superhuman?.userCount !== before.superhuman?.userCount) return finish("send_unconfirmed");
+			if (userChanged || typed.busy || typed.superhuman?.userCount !== before.superhuman?.userCount) {
+				predicates = { ...chatReadiness(typed), user_turn_count_increased: typed.users.length > before.users.length };
+				return finish("send_unconfirmed");
+			}
 			if (typed.composer !== prompt) return finish("composer_mismatch");
 			// A temporarily unmounted Send button does not authorize Enter.
 			if (typed.action !== "enter") needsButton = true;
@@ -788,12 +817,29 @@ async function sendChatOnce(
 			}
 			const documentMatches = current.document === before.document;
 			// Claude's cleared editor can render blank paragraphs as line breaks.
-		const composerEmpty = current.composer === "" ||
-			(current.claude === true && current.composer !== null && /^\n+$/.test(current.composer));
+			const composerEmpty = current.composer === "" ||
+				(current.claude === true && current.composer !== null && /^\n+$/.test(current.composer));
 			const go = current.superhuman;
 			const newest = go ? go.latestUser : current.users.at(-1);
 			const promptMatches = Boolean(newest && matchesEcho(current, newest, prompt));
-			let hasEcho: boolean;
+			const newUsers = current.users.filter(({ key }) => !priorUsers.includes(key));
+			const newGoUsers = go && goBaseline ? go.userCount - goBaseline.baselineUserCount : undefined;
+			const newUserCountAdmissible = newGoUsers !== undefined
+				? newGoUsers <= 1 : !goBaseline && (before.dots || newUsers.length <= 1);
+			const hasEcho = promptMatches && (newGoUsers !== undefined
+				? newGoUsers === 1 : Boolean(newest && !priorUsers.includes(newest.key)));
+			const conversationModeMatches = current.dots === before.dots;
+			predicates = {
+				...chatReadiness(current),
+				composer_empty: composerEmpty,
+				document_matches: documentMatches,
+				user_turn_count_increased: newGoUsers !== undefined
+					? newGoUsers > 0 : current.users.length > before.users.length,
+				prompt_matches: promptMatches,
+				fresh_user_echo: hasEcho,
+				new_user_count_admissible: newUserCountAdmissible,
+				conversation_mode_matches: conversationModeMatches,
+			};
 			if (goBaseline && go) {
 				const taskMatches = !goBaseline.taskId || go.taskId === goBaseline.taskId;
 				timing.trace?.("confirmation_sample", current.visibility, {
@@ -802,14 +848,11 @@ async function sendChatOnce(
 					promptMatches, composerEmpty, documentMatches, taskMatches,
 					userKeyPresent: Boolean(newest?.key),
 				});
-				if (!taskMatches || go.userCount > goBaseline.baselineUserCount + 1) break;
-				hasEcho = go.userCount === goBaseline.baselineUserCount + 1 && promptMatches;
-			} else {
-				if (goBaseline || (!before.dots && current.users.filter(({ key }) => !priorUsers.includes(key)).length > 1))
-					break;
-				hasEcho = Boolean(newest && promptMatches && !priorUsers.includes(newest.key));
+				if (!taskMatches) break;
 			}
-			if (timing.now() > deadline || !documentMatches || current.dots !== before.dots) break;
+			predicates.confirmation_within_deadline = timing.now() <= deadline;
+			if (!newUserCountAdmissible || !predicates.confirmation_within_deadline ||
+				!documentMatches || !conversationModeMatches) break;
 			if (composerEmpty && newest && hasEcho) {
 				timing.trace?.("sent");
 				return {
@@ -820,6 +863,7 @@ async function sendChatOnce(
 					action: ready.action,
 					userText: prompt,
 					baselineAssistantKeys: before.assistants.map(({ key }) => key),
+					...(!goBaseline && { predicates }),
 				};
 			}
 			await forceHiddenFrame(current.visibility);
@@ -967,7 +1011,8 @@ export async function waitChat(
 type CompleteTurn = { id: string; role: TurnRole; text: string; complete: true };
 type ReadTurnsResult =
 	| { turns: CompleteTurn[]; cursor: string }
-	| { state: "failed"; reason: "cursor_unavailable" | "target_changed" | "wait_timeout" };
+	| { state: "failed"; reason: "cursor_unavailable"; predicates: ChatPredicates }
+	| { state: "failed"; reason: "target_changed" | "wait_timeout" };
 
 /** Read a batch from one document without advancing past a partially rendered turn. */
 export async function readChatTurns(
@@ -1007,7 +1052,12 @@ export async function readChatTurns(
 							undefined,
 						)
 					: visible.find(({ key }) => key === since);
-			if (!cursor) return { state: "failed", reason: "cursor_unavailable" };
+			if (!cursor) {
+				return {
+					state: "failed", reason: "cursor_unavailable",
+					predicates: { ...chatReadiness(current), composer_empty: current.composer === "", cursor_present: false },
+				};
+			}
 			if (since === "latest") return { turns: [], cursor: cursor.key };
 
 			if (current.busy) {

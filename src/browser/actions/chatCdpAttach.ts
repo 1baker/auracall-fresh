@@ -14,10 +14,12 @@ import {
 	type EffortResult,
 	type ModelStep,
 	chatDom,
+	chatReadiness,
 	ChatCdpTargetChanged,
 	findChatTurns,
 	inspectChatTurns,
 	type ChatPage,
+	type ChatPredicates,
 	type ChatSnapshot,
 	type ChatTurnStructure,
 } from "./chatCdp.js";
@@ -53,6 +55,7 @@ type CommandFailure =
 	| "shared_tab_owned_by_hub"
 	| "target_not_found"
 	| "ambiguous_target"
+	| "target_not_ready"
 	| "target_unavailable"
 	| "connection_failed";
 
@@ -60,6 +63,7 @@ export class ChatCdpCommandError extends Error {
 	constructor(
 		readonly reason: CommandFailure,
 		message: string,
+		readonly predicates?: ChatPredicates,
 	) {
 		super(message);
 	}
@@ -166,7 +170,7 @@ function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatD
 
 /** Attach to a single existing page. Releasing the client only disconnects its socket. */
 export async function withChatCdpPage<T>(
-	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; activateForClaudeSend?: boolean; refuseTabId?: string; expectedPath?: string; guarded?: boolean; visibleDestination?: string },
+	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; requireReady?: boolean; refuseTabId?: string; expectedPath?: string; guarded?: boolean; visibleDestination?: string },
 	use: (page: AttachedChatPage, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const target = typeof options.target === "string" ? options.target : parseChatTarget(options.target.href);
@@ -778,11 +782,32 @@ export async function withChatCdpPage<T>(
 		} while (performance.now() < deadline);
 		throw new ChatCdpCommandError("target_unavailable", "The sidebar click did not reach the configured chat.");
 	};
+	const requiresReady = options.requireReady && provider !== "superhuman";
 	const useSelectedPage = async () => {
-		if (
-			(options.activateForMenus && provider !== "superhuman") ||
-			(options.activateForClaudeSend && provider === "claude")
-		) {
+		if (requiresReady) {
+			const deadline = new AbortController();
+			const timer = setTimeout(() => deadline.abort(), 10_000);
+			let predicates: ChatPredicates = { observation_available: false, target_ready: false };
+			try {
+				await evaluate("return true;", "() => null", deadline.signal);
+				await command(() => client.Page.bringToFront(), deadline.signal);
+				while (!deadline.signal.aborted) {
+					predicates = chatReadiness(await page.observe(deadline.signal));
+					if (predicates.target_ready && !deadline.signal.aborted) break;
+					await delay(100, undefined, { signal: deadline.signal });
+				}
+			} catch (error) {
+				if (error instanceof ChatCdpTargetChanged) throw error;
+				throw new ChatCdpCommandError("target_not_ready", "Could not establish chat target readiness.", predicates);
+			} finally {
+				clearTimeout(timer);
+			}
+			if (deadline.signal.aborted || !predicates.target_ready) {
+				throw new ChatCdpCommandError("target_not_ready", "Chat target did not become visible with a composer.", {
+					...predicates, target_ready: false,
+				});
+			}
+		} else if (options.activateForMenus && provider !== "superhuman") {
 			try {
 				await command(() => client.Page.bringToFront());
 			} catch {
@@ -792,7 +817,9 @@ export async function withChatCdpPage<T>(
 		return use(page, tab.id);
 	};
 	try {
-		await evaluate("return true;", "() => null");
+		if (!requiresReady || target !== "current" || options.visibleDestination) {
+			await evaluate("return true;", "() => null");
+		}
 		if (options.visibleDestination) {
 			if (provider !== "chatgpt" || !options.tabId || target !== "current")
 				throw new ChatCdpCommandError("invalid_target", "Visible navigation requires an exact retained ChatGPT tab.");
