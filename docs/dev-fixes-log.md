@@ -1,3 +1,7 @@
+## 2026-12-14 · #2144 Claude send confirmation
+
+Claude send confirmation accepts a newline-only composer after dispatch when a fresh, matching user turn is visible in the same conversation. A draft or mismatched echo still leaves the send uncertain.
+
 ## 2026-12-11 · #2050 Dedicated Derpy target
 
 Dedicated sends bind to the full target ID and check the pathname in the same page operation as insertion. Guarded receipts carry the pathname for wait. An explicit wait pathname must agree with that receipt.

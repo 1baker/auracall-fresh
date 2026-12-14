@@ -826,6 +826,56 @@ test("Claude recognizes the empty composer and waits for the Send control to ena
 	});
 });
 
+test.each([
+	{ scenario: "a matching echo and blank paragraphs", draft: "", echo: "Fixture prompt", state: "sent" },
+	{ scenario: "a matching echo and an unsent draft", draft: "Unsent draft", echo: "Fixture prompt", state: "uncertain" },
+	{ scenario: "a different echo and blank paragraphs", draft: "", echo: "Different prompt", state: "uncertain" },
+])("Claude send confirmation during thinking with $scenario yields $state", async ({ draft, echo, state }) => {
+	const { document, visible } = fixture("claude-composer");
+	const editor = element(document, '[data-testid="chat-input"]');
+	const button = element(document, '[data-testid="chat-input-send"]');
+	const transcript = element(document, '[data-testid="pane-scroller"]');
+	const observe = async () => snapshotChat(document, visible, "document", false, "claude");
+	const userKey = "10000000-0000-4000-8000-000000000001";
+	const dispatch = vi.fn(async () => {
+		editor.innerHTML = `<p>${draft || "<br>"}</p><p><br></p>`;
+		button.setAttribute("disabled", "");
+		transcript.innerHTML = `
+			<article data-transcript-row="true" data-perf-row="human" data-of="${userKey}">
+				<div data-testid="user-message"><p>${echo}</p></div>
+			</article>
+			<article data-transcript-row="true" data-perf-row="assistant" data-of="20000000-0000-4000-8000-000000000002">
+				<div data-testid="assistant-message" data-is-streaming="true" data-turn-key="${userKey}-hub">
+					<button>Reviewing…</button>
+				</div>
+			</article>`;
+	});
+	let elapsed = 0;
+	const result = await sendChat({
+		observe,
+		type: async (text) => {
+			element(editor, "p").textContent = text;
+			button.removeAttribute("disabled");
+		},
+		dispatch,
+		screenshot: async () => "fixture.png",
+	}, "Fixture prompt", {
+		now: () => elapsed,
+		pause: async () => { elapsed += 100; },
+		timeoutMs: 300,
+	});
+
+	expect(dispatch).toHaveBeenCalledTimes(1);
+	expect(await observe()).toMatchObject({
+		composer: `${draft}\n`,
+		users: [{ key: userKey, text: echo }],
+		busy: true,
+	});
+	expect(result).toMatchObject(state === "sent"
+		? { state, userKey, baselineAssistantKeys: [] }
+		: { state, reason: "send_unconfirmed" });
+});
+
 test("Claude waits for the paired assistant to finish streaming and the idle Send control to return", async () => {
 	const { document, visible } = fixture("claude-conversation");
 	const userKey = "10000000-0000-4000-8000-000000000001";
