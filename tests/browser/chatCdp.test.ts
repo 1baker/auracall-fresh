@@ -152,6 +152,19 @@ test("hidden duplicate composer does not displace the visible editor", async () 
 		state: "uncertain",
 		reason: "send_unconfirmed",
 		screenshotPath: "duplicate.png",
+		predicates: {
+			visibility_state: "visible",
+			composer_present: true,
+			composer_empty: true,
+			target_ready: true,
+			document_matches: true,
+			user_turn_count_increased: false,
+			prompt_matches: false,
+			fresh_user_echo: false,
+			new_user_count_admissible: true,
+			conversation_mode_matches: true,
+			confirmation_within_deadline: true,
+		},
 		composer_left_text: false,
 		cleared: false,
 		visibility: "visible",
@@ -287,9 +300,10 @@ test("an old equal prompt cannot qualify as a new send after the composer clears
 			timeoutMs: 500,
 		},
 	);
-	expect(result).toEqual({
+	expect(result).toMatchObject({
 		state: "uncertain",
 		reason: "send_unconfirmed",
+		predicates: { prompt_matches: true, fresh_user_echo: false },
 		screenshotPath: "old.png",
 		composer_left_text: false,
 		cleared: false,
@@ -645,7 +659,11 @@ test.each(["hidden", "unmounted"])("turns fails closed if the cursor is %s", asy
 			since,
 			"assistant",
 		),
-	).resolves.toEqual({ state: "failed", reason: "cursor_unavailable" });
+	).resolves.toMatchObject({
+		state: "failed",
+		reason: "cursor_unavailable",
+		predicates: { cursor_present: false, visibility_state: "visible" },
+	});
 });
 
 test("latest starts at the newest visible turn of either role without returning history", async () => {

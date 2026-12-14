@@ -90,6 +90,7 @@ test("guarded send refuses navigation at the typing boundary", async () => {
 	cdp.attach.mockResolvedValue({
 		close: vi.fn().mockResolvedValue(undefined),
 		Input: { insertText, dispatchKeyEvent },
+		Page: { bringToFront: vi.fn().mockResolvedValue(undefined) },
 		Runtime: { evaluate: async ({ expression }: { expression: string }) => {
 			if (expression.includes("Composer changed")) location = new URL("/c/other", tab.url);
 			return { result: { value: runInNewContext(expression, {
@@ -1098,7 +1099,13 @@ test.each([
 	{ since: "latest", expected: { turns: [], cursor: "second" }, status: undefined },
 	{
 		since: "hidden",
-		expected: { state: "failed", reason: "cursor_unavailable" },
+		expected: {
+		state: "failed", reason: "cursor_unavailable",
+		predicates: {
+			visibility_state: "visible", composer_present: true, target_ready: true,
+			composer_empty: true, cursor_present: false,
+		},
+	},
 		status: 1,
 	},
 	{
@@ -1828,4 +1835,54 @@ test("the CLI rejects an invalid effort before inspecting the prompt or attachin
 	expect(result.status).toBe(1);
 	expect(result.stderr).toContain("Allowed choices are current, light, standard, heavy, max");
 	expect(result.stderr).not.toContain('"stage":"attaching"');
+});
+
+test.each(["hidden", "hydrated"] as const)("bound ChatGPT send preflight with a %s DOM", async (scenario) => {
+	const path = "/c/readiness-fixture";
+	const location = new URL(path, tab.url);
+	const { document } = parseHTML("<html><body></body></html>");
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { get: () => visibility });
+	const bringToFront = vi.fn(async () => {
+		if (scenario === "hydrated") {
+			visibility = "visible";
+			document.body.innerHTML = '<main><form data-chatgpt-composer><div role="textbox" contenteditable="true"></div></form></main>';
+			for (const node of document.querySelectorAll("*")) {
+				node.getBoundingClientRect = vi.fn().mockReturnValue({ width: 10, height: 10 });
+			}
+		}
+	});
+	const use = vi.fn(async () => "ready");
+	cdp.list.mockResolvedValue([{ ...tab, url: location.href }]);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Page: { bringToFront },
+		Runtime: { evaluate: async ({ expression }: { expression: string }) => ({
+			result: { value: runInNewContext(expression, {
+				document, location, performance: { timeOrigin: 123 },
+				getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+			}) },
+		}) },
+	});
+	vi.useFakeTimers();
+	try {
+		const result = withChatCdpPage({
+			port: 9333, target: "current", tabId: tab.id, expectedPath: path, requireReady: true,
+		}, use);
+		const observed = result.catch((error: unknown) => error);
+		await vi.advanceTimersByTimeAsync(10_000);
+		if (scenario === "hidden") {
+			expect(await observed).toMatchObject({
+				reason: "target_not_ready",
+				predicates: { visibility_state: "hidden", composer_present: false, target_ready: false },
+			});
+			expect(use).not.toHaveBeenCalled();
+		} else {
+			expect(await observed).toBe("ready");
+			expect(use).toHaveBeenCalledOnce();
+		}
+		expect(bringToFront).toHaveBeenCalledOnce();
+	} finally {
+		vi.useRealTimers();
+	}
 });

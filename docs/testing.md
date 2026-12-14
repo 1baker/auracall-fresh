@@ -1,3 +1,5 @@
+- #2149 chat-cdp source fixtures. Run `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts` with a throwaway home. The fixtures check visible composer readiness before dispatch, target path guards, and redacted diagnostics on an unconfirmed send or missing cursor.
+
 - #2009 chat-cdp receipt fixtures. With a fresh temporary HOME, run
   `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts`.
   A synthetic /dots/ send verifies a rendered multi-paragraph echo, the new

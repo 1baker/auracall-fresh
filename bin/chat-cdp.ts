@@ -18,6 +18,7 @@ const sent = z.object({
 	port: z.number().int().min(1).max(65_535),
 	session: z.string().min(1).optional(),
 	expectedPath: z.string().optional(),
+	provider: z.enum(["chatgpt", "claude"]).optional(),
 });
 const waitReceipt = z.discriminatedUnion("state", [
 	sent,
@@ -95,8 +96,8 @@ function configureSend(command: Command, hub: boolean) {
 			const binding = await readSharedChatTab();
 			const target = parseChatTarget(options.target);
 			validateExpectedPath(options.expectedPath, options.tab);
-			if (options.expectedPath !== undefined && (target !== "current" || (options.provider && options.provider !== "chatgpt")))
-				throw new ChatCdpCommandError("invalid_target", "Guarded send requires an existing ChatGPT target.");
+			if (options.expectedPath !== undefined && (target !== "current" || options.provider === "superhuman"))
+				throw new ChatCdpCommandError("invalid_target", "Guarded send requires an existing ChatGPT or Claude target.");
 			if (hub && (target !== "current" || options.provider !== "chatgpt"))
 				throw new ChatCdpCommandError("invalid_target", "The hub uses the existing ChatGPT tab.");
 			const { session, port } = await resolveChatCdpEndpoint(options);
@@ -113,9 +114,8 @@ function configureSend(command: Command, hub: boolean) {
 			trace?.("attaching");
 			const result = await withChatCdpPage(
 				{
-					port, target, tabId: options.tab, provider: options.expectedPath === undefined ? options.provider : "chatgpt", expectedPath, refuseTabId, guarded: options.expectedPath !== undefined,
-					activateForMenus: options.model !== undefined || options.effort !== "current",
-					activateForClaudeSend: true,
+					port, target, tabId: options.tab, provider: options.provider ?? (options.expectedPath === undefined ? undefined : "chatgpt"), expectedPath, refuseTabId, guarded: options.expectedPath !== undefined,
+					requireReady: true,
 				},
 				async (page, tabId) => ({
 					...await sendChat(page, prompt, {
@@ -132,6 +132,7 @@ function configureSend(command: Command, hub: boolean) {
 					port,
 					session,
 					expectedPath: options.expectedPath,
+					...(options.expectedPath !== undefined && options.provider === "claude" && { provider: "claude" }),
 				}),
 			);
 			console.log(JSON.stringify(result));
@@ -182,7 +183,7 @@ program.command("wait")
 		}
 		const result = await withChatCdpPage({
 			port, target: "current", tabId: receipt.tabId, expectedPath, guarded: expectedPath !== undefined,
-			provider: receipt.state === "uncertain" ? receipt.provider : expectedPath !== undefined ? "chatgpt" : undefined,
+			provider: receipt.provider ?? (expectedPath !== undefined ? "chatgpt" : undefined),
 		},
 			(page) => waitChat(page, receipt, {
 				...timing,
@@ -200,18 +201,22 @@ program.command("turns")
 	.requiredOption("--tab <id>", "existing chat page target ID")
 	.option("--port <number>", portHelp)
 	.option("--since <message-id>", "visible message ID, or latest to initialize")
+	.option("--require-ready", "activate an exact ChatGPT target and wait for its composer before taking a send baseline")
 	.option("--last <count>", "read up to 40 visible turns from an exact ChatGPT path (0 for status only)")
 	.option("--expected-path <path>", "require this exact page path during the read")
 	.addOption(
 		new Option("--role <role>", "role of turns to return")
 			.choices(["assistant", "user"])
 	)
-	.action(async (options: { tab: string; since?: string; role?: "assistant" | "user"; last?: string; trace?: boolean; port?: string; expectedPath?: string }) => {
+	.action(async (options: { tab: string; since?: string; role?: "assistant" | "user"; last?: string; trace?: boolean; port?: string; expectedPath?: string; requireReady?: boolean }) => {
 		if (!options.tab.trim()) {
 			throw new ChatCdpCommandError(
 				"invalid_target",
 				"Expected an existing chat page target ID.",
 			);
+		}
+		if (options.requireReady && (!options.expectedPath || options.since !== "latest" || options.last !== undefined)) {
+			throw new ChatCdpCommandError("invalid_target", "Pre-send readiness requires an exact path and the latest baseline.");
 		}
 		if (options.last !== undefined) {
 			const count = Number(options.last);
@@ -236,11 +241,15 @@ program.command("turns")
 			}));
 			return;
 		}
+		validateExpectedPath(options.expectedPath, options.tab);
 		const { since, role } = options;
 		if (!since || !role) throw new ChatCdpCommandError("invalid_target", "Supply both --since and --role.");
 		const { port } = await resolveChatCdpEndpoint(options);
 		const result = await withChatCdpPage(
-			{ port, target: "current", tabId: options.tab, expectedPath: options.expectedPath },
+			{
+				port, target: "current", tabId: options.tab, expectedPath: options.expectedPath,
+				provider: options.requireReady ? "chatgpt" : undefined, requireReady: options.requireReady,
+			},
 			(page) => readChatTurns(page, since, role, {
 				...timing,
 				trace: options.trace ? traceSend : undefined,
@@ -290,7 +299,7 @@ try {
 		const reason = error instanceof ChatCdpTargetChanged ? "target_changed" :
 			error instanceof ChatCdpCommandError ? error.reason :
 			error instanceof z.ZodError ? "invalid_receipt" : "operation_failed";
-		const sendFailure = process.argv[2] === "send";
+		const sendFailure = ["send", "hub-send"].includes(process.argv[2]);
 		if (sendFailure && sendCommand.opts().trace) {
 			traceSend(reason);
 			traceSend("failed");
@@ -298,6 +307,7 @@ try {
 		console.log(JSON.stringify({
 			state: "failed",
 			reason,
+			...(error instanceof ChatCdpCommandError && error.predicates && { predicates: error.predicates }),
 			...((reason === "target_not_found" || reason === "shared_tab_owned_by_hub") &&
 				error instanceof ChatCdpCommandError && { message: error.message }),
 			screenshotPath: null,
