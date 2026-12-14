@@ -787,7 +787,9 @@ async function sendChatOnce(
 				continue;
 			}
 			const documentMatches = current.document === before.document;
-			const composerEmpty = current.composer === "";
+			// Claude's cleared editor can render blank paragraphs as line breaks.
+		const composerEmpty = current.composer === "" ||
+			(current.claude === true && current.composer !== null && /^\n+$/.test(current.composer));
 			const go = current.superhuman;
 			const newest = go ? go.latestUser : current.users.at(-1);
 			const promptMatches = Boolean(newest && matchesEcho(current, newest, prompt));
