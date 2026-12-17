@@ -1,3 +1,7 @@
+## 2026-12-17 · Recognize Claude replies when idle Send is hidden
+
+Claude can hide its disabled Send control when the editor is empty. Reply readback accepts this idle state only when the control is uniquely associated with the composer. Streaming and busy replies remain ineligible.
+
 ## 2026-12-17 · Avoid clipping hidden chat frame captures
 
 Use an unclipped, low-quality JPEG to force a frame during hidden-tab polling. Reject the frame operation if a viewport wider than one pixel drops to one pixel or less during capture.
