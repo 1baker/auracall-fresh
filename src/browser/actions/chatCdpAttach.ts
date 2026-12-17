@@ -1426,11 +1426,17 @@ export async function withChatCdpPage<T>(
 			}
 		},
 		forceFrame: async (signal) => {
+			const readWidth = () => evaluate<number>("return globalThis.innerWidth;", "() => null", signal);
+			const widthBefore = await readWidth();
 			await command(() => client.Page.captureScreenshot({
-				format: "png",
+				format: "jpeg",
+				quality: 1,
 				fromSurface: true,
-				clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
 			}), signal);
+			const widthAfter = await readWidth();
+			if (widthBefore > 1 && widthAfter <= 1) {
+				throw new ChatCdpCommandError("viewport_collapsed", "The viewport collapsed during frame capture.");
+			}
 		},
 		screenshot: async () => {
 			await evaluate("return true;", "() => null");

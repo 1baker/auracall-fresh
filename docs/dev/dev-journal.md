@@ -1,3 +1,7 @@
+## 2026-12-17 · Hidden chat frame capture
+
+The synthetic hidden-tab fixture reproduced the outgoing 1×1 clip request. The frame capture now uses an unclipped JPEG and checks viewport width before and after capture. Synthetic tests cover healthy, newly collapsed and already collapsed viewports. The cause of the live collapse remains unverified.
+
 ## 2026-12-17 · #2301 collapsed viewport guard
 
 The PM observed a 1×1 inner viewport and a zero-width composer. ChatGPT send now refuses a collapsed viewport or zero-size eligible editor at readiness and again before insertion. Synthetic fixtures cover width, height and editor geometry without focus or input. The r3 mismatch diagnostics remain available.
