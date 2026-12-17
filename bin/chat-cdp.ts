@@ -365,7 +365,7 @@ try {
 				cleared: false, before: null, after: null, nodes: [], buttons: [], fileInputs: [],
 				trace: {
 					selectedInput: null, selectionReason: reason, setFileInputFiles: "not_attempted",
-					events: null, addedNodes: [], alerts: [], observationMs: 0,
+					events: null, addedNodes: [], alerts: [], observationMs: 0, cardText: [], stateChanges: [], tempFile: null,
 				},
 			}),
 		}));

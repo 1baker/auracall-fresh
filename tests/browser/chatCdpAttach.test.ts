@@ -2148,7 +2148,7 @@ test("inspect-attachment refuses the hub tab before CDP access", async () => {
 	}
 });
 
-test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-card", "cdp-error", "live-input", "duplicate-input"] as const)(
+test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-card", "cdp-error", "live-input", "duplicate-input", "failed-state", "pending-timeout"] as const)(
 	"inspect-attachment reports a redacted diagnostic when removal is %s",
 	async (scenario) => {
 		const url = "https://claude.ai/new";
@@ -2190,7 +2190,9 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 		const type = vi.fn();
 		send.click = clickSend;
 		let card: Element | undefined;
+		let uploadedFile: string | undefined;
 		let observations = 0;
+		let elapsed = 0;
 		const remove = vi.fn(() => {
 			expect(observations).toBeGreaterThan(2);
 			if (scenario === "removed") card?.remove();
@@ -2200,6 +2202,7 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 			expect(files).toHaveLength(1);
 			const [file] = files;
 			assert(file);
+			uploadedFile = file;
 			expect(file.split("/").at(-1)).toBe("attachment-inspection.md");
 			expect(readFileSync(file)).toHaveLength(20_480);
 			if (scenario === "cdp-error") throw new Error("synthetic raw CDP error");
@@ -2217,14 +2220,33 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 			holder.innerHTML = '<section data-testid="attachment-chip" aria-busy="true" title="Markdown document"><span>attachment-inspection.md</span><small>20 KB</small><p>synthetic hidden prose</p></section><button aria-label="Manage files" data-testid="manage">Manage</button>';
 			card = holder.querySelector("section") ?? undefined;
 			assert(card);
+			if (scenario === "failed-state" || scenario === "pending-timeout") {
+				holder.setAttribute("data-cds", "MessageAttachments");
+				holder.setAttribute("data-cds-composer-attachments-row", "");
+				card.setAttribute("data-testid", "file-thumbnail");
+				card.setAttribute("data-cds", "MessageAttachmentsFile");
+				card.setAttribute("data-cds-attachment", "");
+				card.setAttribute("data-variant", "compact");
+				card.setAttribute("data-state", "pending");
+				card.innerHTML = '<div data-cds="Card"><div data-cds-card-body><span>attachment-inspection.md</span><div data-cds-tile-content><span data-cds="Badge">Upload rejected</span><span data-cds="FileName" aria-hidden>attachment-inspection.md</span><span aria-hidden>Retry later</span></div></div></div>';
+				const status = document.createElement("div");
+				status.setAttribute("aria-live", "polite");
+				status.textContent = "Could not upload. " + "A".repeat(350);
+				document.body.append(status);
+				const transcriptAlert = document.createElement("div");
+				transcriptAlert.setAttribute("role", "alert");
+				transcriptAlert.textContent = "synthetic transcript text";
+				document.querySelector('[data-testid="pane-scroller"]')?.append(transcriptAlert);
+			}
 			scope.append(holder);
 			const button = document.createElement("button");
-			button.setAttribute("aria-label", "Remove attachment");
+			button.setAttribute("aria-label", scenario === "failed-state" ? "Remove attachment-inspection.md" : "Remove attachment");
+			if (scenario === "failed-state") button.setAttribute("data-cds-attachment-remove", "");
 			button.setAttribute("data-testid", "remove");
 			button.click = remove;
 			(scenario === "outside" ? holder : card).append(button);
 			if (scenario === "ambiguous") card.append(button.cloneNode());
-			if (scenario === "removed" || scenario === "live-input") {
+			if (["removed", "live-input", "failed-state"].includes(scenario)) {
 				remove.mockImplementation(() => {
 					expect(observations).toBeGreaterThan(2);
 					holder.remove();
@@ -2240,7 +2262,15 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 			["Runtime"]: {
 				releaseObject: vi.fn(),
 				evaluate: async ({ expression, returnByValue }: { expression: string; returnByValue: boolean }) => {
-					if (card && ++observations === 3) card.removeAttribute("aria-busy");
+					if (card && ++observations === 3 && scenario !== "pending-timeout") {
+						card.removeAttribute("aria-busy");
+						if (scenario === "failed-state") {
+							assert(uploadedFile);
+							expect(readFileSync(uploadedFile)).toHaveLength(20_480);
+							card.setAttribute("data-state", "failed");
+						}
+					}
+					if (scenario === "pending-timeout" && card) elapsed = (observations - 1) * 30_000;
 					for (const node of document.querySelectorAll("*")) {
 						Object.defineProperty(node, "getBoundingClientRect", {
 							configurable: true, value: () => ({ width: 10, height: 10 }),
@@ -2255,7 +2285,9 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 			},
 		});
 		const noCard = ["missing-input", "no-card", "cdp-error", "duplicate-input"].includes(scenario);
-		const result = await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"]);
+		const clock = scenario === "pending-timeout" ? vi.spyOn(performance, "now").mockImplementation(() => elapsed) : undefined;
+		const result = await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"])
+			.finally(() => clock?.mockRestore());
 		expect(result.before.nodes).toEqual(expect.any(Array));
 		expect(clickAttach).not.toHaveBeenCalled();
 		if (scenario === "live-input") {
@@ -2283,8 +2315,7 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 					insideComposer: true, accept: ".md", fileCount: 1, eligible: true,
 				}));
 				expect(result.trace.events).toEqual({ input: 1, change: 0 });
-				expect(result.trace.alerts).toContainEqual({ role: "alert", textLength: 21 });
-				expect(JSON.stringify(result)).not.toContain("synthetic alert prose");
+				expect(result.trace.alerts).toContainEqual({ role: "alert", textLength: 21, text: "synthetic alert prose" });
 			}
 			expect(JSON.stringify(result)).not.toContain("synthetic raw CDP error");
 			expect(clickSend).not.toHaveBeenCalled();
@@ -2293,6 +2324,44 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 		}
 		expect(result.trace.events).toEqual({ input: 1, change: 1 });
 		expect(result.trace.addedNodes).toEqual(expect.arrayContaining([expect.objectContaining({ tag: "section" })]));
+		if (scenario === "pending-timeout") {
+			assert(uploadedFile);
+			try {
+				expect(result).toMatchObject({ state: "failed", reason: "attachment_unconfirmed", cleared: false });
+				expect(result.trace.observationMs).toBe(60_000);
+				expect(result.trace.stateChanges).toEqual([
+					{ state: "pending", timestamp: expect.any(String), tempFileExists: true },
+				]);
+				expect(result.trace.tempFile.retainedWhilePending).toBe(true);
+				expect(readFileSync(uploadedFile)).toHaveLength(20_480);
+				expect(remove).not.toHaveBeenCalled();
+				expect(clickSend).not.toHaveBeenCalled();
+			} finally {
+				rmSync(join(uploadedFile, ".."), { recursive: true, force: true });
+			}
+			return;
+		}
+		if (scenario === "failed-state") {
+			expect(result).toMatchObject({ state: "failed", reason: "attachment_failed", cleared: true });
+			expect(result.trace.stateChanges).toEqual([
+				{ state: "pending", timestamp: expect.any(String), tempFileExists: true },
+				{ state: "failed", timestamp: expect.any(String), tempFileExists: true },
+			]);
+			expect(result.trace.tempFile).toEqual({ pathPattern: "[temp-dir]/claude-brief-[redacted]/attachment-inspection.md", sizeBytes: 20_480, retainedWhilePending: false });
+			expect(result.trace.cardText).toContainEqual({ kind: "badge", text: "Upload rejected" });
+			expect(result.trace.cardText).toContainEqual({ kind: "file-name", text: "attachment-inspection.md" });
+			expect(result.trace.cardText).toContainEqual({ kind: "aria-hidden", text: "Retry later" });
+			expect(result.trace.alerts).toContainEqual({ role: "live-region", text: "Could not upload. " + "A".repeat(282), textLength: 368 });
+			expect(JSON.stringify(result)).not.toContain("synthetic transcript text");
+			const file = uploadedFile;
+			assert(file);
+			expect(JSON.stringify(result)).not.toContain(file);
+			expect(() => readFileSync(file)).toThrow(/ENOENT/);
+			expect(remove).toHaveBeenCalledOnce();
+			expect(clickSend).not.toHaveBeenCalled();
+			expect(type).not.toHaveBeenCalled();
+			return;
+		}
 		expect(result).toMatchObject(scenario === "removed" || scenario === "live-input"
 			? { state: "inspected", cleared: true }
 			: { state: "failed", reason: "attachment_remove_unconfirmed", cleared: false });

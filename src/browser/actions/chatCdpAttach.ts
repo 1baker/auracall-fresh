@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import CDP from "../cdp.js";
 import { withCdpCommandTimeout } from "../../../packages/browser-service/src/guardedCdp.js";
@@ -53,19 +53,24 @@ type AttachmentFileInput = {
 	accept: string | null; multiple: boolean; hidden: boolean; display: string;
 	attributes: Record<string, string>; fileCount: number | null; eligible: boolean;
 };
-type AttachmentAlert = { role: string; textLength: number };
+type AttachmentAlert = { role: string; textLength: number; text?: string };
+type AttachmentCardText = { kind: "badge" | "file-name" | "aria-hidden"; text: string };
+type AttachmentStateChange = { state: string; timestamp: string; tempFileExists: boolean | null };
 type AttachmentSnapshot = AttachmentStructure & { fileInputs: AttachmentFileInput[] };
 type AttachmentTrace = {
 	selectedInput: number | null; selectionReason: string;
 	setFileInputFiles: "not_attempted" | "error" | "ok";
 	events: { input: number; change: number } | null;
 	addedNodes: AttachmentStructure["nodes"]; alerts: AttachmentAlert[]; observationMs: number;
+	cardText: AttachmentCardText[]; stateChanges: AttachmentStateChange[];
+	tempFile: { pathPattern: string; sizeBytes: number; retainedWhilePending: boolean } | null;
 };
 type AttachmentInspection = AttachmentSnapshot & {
 	before: AttachmentSnapshot | null; after: AttachmentSnapshot | null; trace: AttachmentTrace;
 } & (
 	{ state: "inspected"; cleared: true } |
-	{ state: "failed"; reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed"; cleared: false }
+	{ state: "failed"; reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed"; cleared: false } |
+	{ state: "failed"; reason: "attachment_failed"; cleared: boolean }
 );
 type AttachedChatPage = ChatPage & {
 	inspect(): Promise<ChatTurnStructure[]>;
@@ -781,7 +786,10 @@ export async function withChatCdpPage<T>(
 	const attachmentDirectories: string[] = [];
 	const attachMarkdown = async (
 		prompt: string, baseline: Pick<ChatSnapshot, "document" | "claudeUrl">,
-		diagnostic?: { name: string; probeKey: string; selectedInput: number; trace: AttachmentTrace },
+		diagnostic?: {
+			name: string; probeKey: string; selectedInput: number; trace: AttachmentTrace;
+			onFile: (path: string, size: number) => void;
+		},
 	) => {
 		const bytes = Buffer.from(prompt, "utf8");
 		const directory = await mkdtemp(join(tmpdir(), "claude-brief-"));
@@ -790,6 +798,7 @@ export async function withChatCdpPage<T>(
 		const name = diagnostic?.name ?? `${basename(directory)}.md`;
 		const file = join(directory, name);
 		await writeFile(file, bytes, { mode: 0o600 });
+		diagnostic?.onFile(file, bytes.length);
 		const { result, exceptionDetails } = await command(() => client.Runtime.evaluate({
 			expression: pageExpression(provider, `
 				if (identity !== ${JSON.stringify(baseline.document)} ||
@@ -846,14 +855,15 @@ export async function withChatCdpPage<T>(
 		const probeKey = `chat-cdp-attachment-${randomUUID()}`;
 		const trace: AttachmentTrace = {
 			selectedInput: null, selectionReason: "composer_unavailable", setFileInputFiles: "not_attempted",
-			events: null, addedNodes: [], alerts: [], observationMs: 0,
+			events: null, addedNodes: [], alerts: [], observationMs: 0, cardText: [], stateChanges: [], tempFile: null,
 		};
 		type DraftState = AttachmentStructure & {
-			cardCount: number; fileSeen: boolean; pending: boolean; emptyText: boolean;
+			cardCount: number; fileSeen: boolean; cardState: string | null; pending: boolean; emptyText: boolean;
 		};
 		type DraftInspection = {
 			document: string; claudeUrl: string; draft: DraftState; fileInputs: AttachmentFileInput[];
 			events: AttachmentTrace["events"]; addedNodes: AttachmentTrace["addedNodes"]; alerts: AttachmentAlert[];
+			cardText: AttachmentCardText[];
 		};
 		let initial: Pick<ChatSnapshot, "document" | "claudeUrl"> | null = null;
 		const inspect = (removeIfUnchanged?: DraftState) => evaluate<DraftInspection | null>(String.raw`
@@ -914,8 +924,9 @@ export async function withChatCdpPage<T>(
 					testId: redactAttribute(node.getAttribute("data-testid")), insideCard: Boolean(card?.contains(node) && node !== card),
 				})),
 				cardCount: cards.length, fileSeen: named.length > 0,
+				cardState: redactAttribute(card?.getAttribute("data-state")),
 				pending: dom.snapshot.busy || entries.some(({ node }) => visible(node) && node.matches(
-					'[aria-busy="true"], [role="progressbar"], [data-state="uploading"], [data-state="error"]',
+					'[aria-busy="true"], [role="progressbar"], [data-state="pending"], [data-state="uploading"], [data-state="error"]',
 				)),
 				emptyText: dom.snapshot.composer === "",
 			};
@@ -923,12 +934,22 @@ export async function withChatCdpPage<T>(
 				document: identity, claudeUrl: location.href, draft, fileInputs,
 				events: probe?.events ?? null,
 				addedNodes: probe ? entries.filter(({ node }) => !probe.originalNodes.has(node)).map(describe) : [],
-				alerts: Array.from(document.querySelectorAll('[role="alert"], [role="status"], [aria-live], [data-sonner-toast], [data-testid*="toast" i]'))
-					.filter(visible)
+				cardText: Array.from(card?.querySelectorAll('[data-cds="Badge"], span[data-cds="FileName"], span[aria-hidden]') ?? [])
 					.map(node => ({
-						role: node.matches('[role="alert"]') ? "alert" : node.matches('[role="status"]') ? "status" : "live-region",
-						textLength: (node.textContent ?? "").trim().length,
+						kind: node.matches('[data-cds="Badge"]') ? "badge" : node.matches('[data-cds="FileName"]') ? "file-name" : "aria-hidden",
+						text: (node.textContent ?? "").trim().slice(0, 300),
 					})),
+				alerts: Array.from(document.querySelectorAll('[role="alert"], [role="status"], [aria-live], [data-sonner-toast], [data-testid*="toast" i]'))
+					.filter(node => !node.closest(excluded + ', [contenteditable="true"]') &&
+						(!dom.composer || !node.contains(dom.composer)) && !node.querySelector(excluded))
+					.map(node => {
+						const text = (node.textContent ?? "").trim();
+						return {
+							role: node.matches('[role="alert"]') ? "alert" : node.matches('[role="status"]') ? "status" : "live-region",
+							textLength: text.length,
+							...(node.matches('[role="alert"], [role="status"], [aria-live]') && { text: text.slice(0, 300) }),
+						};
+					}),
 			};
 			const expected = ${JSON.stringify(removeIfUnchanged ?? null)};
 			if (!expected) return inspection;
@@ -946,11 +967,16 @@ export async function withChatCdpPage<T>(
 		const toSnapshot = (observation: DraftInspection | null): AttachmentSnapshot | null => observation && ({
 			nodes: observation.draft.nodes, buttons: observation.draft.buttons, fileInputs: observation.fileInputs,
 		});
+		const tempFile: { path?: string } = {};
+		let lastCardState: string | null = null;
 		let before: AttachmentSnapshot | null = null;
 		let after: AttachmentSnapshot | null = null;
 		const evidence = () => ({ ...(after ?? before ?? { nodes: [], buttons: [], fileInputs: [] }), before, after, trace });
 		const failed = (reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed"): AttachmentInspection => ({
 			...evidence(), state: "failed", reason, cleared: false,
+		});
+		const uploadFailed = (cleared: boolean): AttachmentInspection => ({
+			...evidence(), state: "failed", reason: "attachment_failed", cleared,
 		});
 		try {
 			const baseline = await inspect();
@@ -974,50 +1000,76 @@ export async function withChatCdpPage<T>(
 			try {
 				await attachMarkdown("# Synthetic attachment\n\n".padEnd(20_480, "."), initial, {
 					name, probeKey, selectedInput: trace.selectedInput, trace,
+					onFile: (path, sizeBytes) => {
+						tempFile.path = path;
+						trace.tempFile = { pathPattern: `[temp-dir]/claude-brief-[redacted]/${name}`, sizeBytes, retainedWhilePending: false };
+					},
 				});
 			} catch {
 				if (trace.setFileInputFiles === "not_attempted") trace.selectionReason = "input_or_upload_preparation_unconfirmed";
 			}
 			const added = new Map<string, AttachmentStructure["nodes"][number]>();
 			const alerts = new Map<string, AttachmentAlert>();
+			const cardText = new Map<string, AttachmentCardText>();
+			let observationLimit = 10_000;
 			let previous: DraftState | null = null;
 			let settled: DraftState | null = null;
 			const start = performance.now();
-			while (trace.observationMs < 10_000) {
+			while (trace.observationMs < observationLimit) {
 				const current = await inspect();
 				if (!current) break;
 				after = toSnapshot(current);
 				trace.events = current.events;
 				for (const node of current.addedNodes) added.set(JSON.stringify(node), node);
 				for (const alert of current.alerts) alerts.set(JSON.stringify(alert), alert);
+				for (const item of current.cardText) cardText.set(JSON.stringify(item), item);
 				trace.addedNodes = [...added.values()];
 				trace.alerts = [...alerts.values()];
+				trace.cardText = [...cardText.values()];
 				const { draft } = current;
+				if (draft.cardState && draft.cardState !== lastCardState) {
+					const timestamp = new Date().toISOString();
+					const tempFileExists = tempFile.path ? await stat(tempFile.path).then(
+						() => true, (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? false : null,
+					) : null;
+					lastCardState = draft.cardState;
+					trace.stateChanges.push({ state: draft.cardState, timestamp, tempFileExists });
+				}
+				if (draft.cardState === "pending") observationLimit = 60_000;
 				settled = draft.fileSeen && !draft.pending && JSON.stringify(draft) === JSON.stringify(previous) ? draft : null;
 				previous = draft;
 				trace.observationMs = Math.round(performance.now() - start);
-				if (trace.setFileInputFiles === "not_attempted") break;
-				if (trace.observationMs < 10_000) await delay(250);
+				if (settled || trace.setFileInputFiles === "not_attempted") break;
+				if (trace.observationMs < observationLimit) await delay(1_000);
 			}
-			if (!settled || trace.setFileInputFiles !== "ok") return failed("attachment_unconfirmed");
+			if (!settled || trace.setFileInputFiles !== "ok")
+				return lastCardState === "failed" ? uploadFailed(false) : failed("attachment_unconfirmed");
+			const removalUnconfirmed = () => lastCardState === "failed" ? uploadFailed(false) : failed("attachment_remove_unconfirmed");
 			try {
-				if (!(await inspect(settled))) return failed("attachment_remove_unconfirmed");
+				if (!(await inspect(settled))) return removalUnconfirmed();
 				const deadline = performance.now() + 1_500;
 				do {
 					const current = await inspect();
 					if (!current) break;
 					if (JSON.stringify(current.draft) === JSON.stringify(baseline.draft) &&
 						current.fileInputs.every(input => !input.eligible || input.fileCount === 0))
-						return { ...evidence(), state: "inspected", cleared: true };
+						return lastCardState === "failed" ? uploadFailed(true) : { ...evidence(), state: "inspected", cleared: true };
 					await delay(250);
 				} while (performance.now() < deadline);
 			} catch {
 				// A lost acknowledgement leaves the outcome uncertain. Never repeat the click.
 			}
-			return failed("attachment_remove_unconfirmed");
+			return removalUnconfirmed();
 		} catch {
-			return failed("attachment_unconfirmed");
+			return lastCardState === "failed" ? uploadFailed(false) : failed("attachment_unconfirmed");
 		} finally {
+			if (lastCardState === "pending" && tempFile.path && trace.tempFile) {
+				const directory = attachmentDirectories.indexOf(dirname(tempFile.path));
+				if (directory >= 0) {
+					attachmentDirectories.splice(directory, 1);
+					trace.tempFile.retainedWhilePending = true;
+				}
+			}
 			if (trace.selectedInput !== null) {
 				await evaluate(`document[Symbol.for(${JSON.stringify(probeKey)})]?.cleanup(); return true;`, "() => null")
 					.catch(() => undefined);
