@@ -18,6 +18,7 @@ type ChatDomSelectors = {
 		allowedLabels: readonly string[];
 		modePrefix: string;
 	};
+	chatgptTranscript?: true;
 	transcript?: {
 		idAttribute: string;
 		pairAttribute: string;
@@ -57,7 +58,7 @@ export const CHAT_CDP_SELECTORS = {
 } as const;
 
 export const CHAT_CDP_PROVIDERS = {
-	chatgpt: { origin: "https://chatgpt.com", selectors: CHAT_CDP_SELECTORS },
+	chatgpt: { origin: "https://chatgpt.com", selectors: { ...CHAT_CDP_SELECTORS, chatgptTranscript: true } },
 	claude: {
 		origin: "https://claude.ai",
 		selectors: {
@@ -197,6 +198,7 @@ function matchesPastedLineCount(turn: Turn, expected: number): boolean {
 type Turn = {
 	key: string; position: number; text: string; complete: boolean;
 	transcriptTurnKey?: string | null;
+	chatgptTranscript?: true;
 	attachments?: ClaudeChip[];
 	code?: string[];
 	links?: [string, string][];
@@ -365,7 +367,12 @@ type WaitReceipt = Omit<SentChat, "visibility"> | (
 export type DoneChat = { state: "done"; userKey: string; assistantKey: string; text: string; links?: [string, string][] };
 
 type TurnRole = "user" | "assistant";
-type TurnNode = { node: Element; role: TurnRole; dots: boolean };
+type TurnNode = {
+	node: Element;
+	role: TurnRole;
+	dots: boolean;
+	chatgpt?: { key: string; state: string | null };
+};
 
 export function findChatTurns(
 	document: Document,
@@ -396,6 +403,20 @@ export function findChatTurns(
 				return [];
 			});
 		}
+	}
+	if (selectors.chatgptTranscript && !dots) {
+		const rows = Array.from(root.querySelectorAll(
+			'[data-turn-key] [data-turn-transcript="live"] :is([data-transcript-key^="user-message-"], [data-transcript-key^="assistant-message-"])',
+		)).filter(visible);
+		const turns = rows.flatMap<TurnNode>((node) => {
+			const group = node.closest("[data-turn-key]");
+			const key = group?.getAttribute("data-turn-key");
+			if (!key) return [];
+			const role = node.matches('[data-transcript-key^="user-message-"]') ? "user" : "assistant";
+			const state = node.closest("[data-talvt-turn-state]")?.getAttribute("data-talvt-turn-state") ?? null;
+			return [{ node, role, dots: false, chatgpt: { key: `${key}:${role}`, state } }];
+		});
+		if (turns.length) return turns;
 	}
 	return Array.from(root.querySelectorAll(`${selectors.user}, ${selectors.assistant}`))
 		.filter(visible)
@@ -511,8 +532,10 @@ export function chatDom(
 		: [];
 	const rowNodes = superhuman ? threadRows : observed.map(({ node }) => node);
 	const order = new Map(rowNodes.map((node, index) => [node, index]));
+	const stopVisible = Array.from((superhuman ? thread : document)?.querySelectorAll(selectors.stop) ?? []).some(visible);
 	const busy =
-		Array.from((superhuman ? thread : document)?.querySelectorAll(selectors.stop) ?? []).some(visible) ||
+		stopVisible ||
+		observed.some(({ chatgpt }) => chatgpt?.state === "in_progress") ||
 		(transcript && observed.some(({ node, role }) =>
 			role === "assistant" &&
 			node.querySelector(transcript.assistantMessage)?.getAttribute(transcript.streaming) === "true"
@@ -582,7 +605,21 @@ export function chatDom(
 	const turns = (role: TurnRole, userKeys = new Set<string>()): Turn[] => {
 		const matching = observed.filter((entry) => entry.role === role);
 		const unique = new Map<string, Turn>();
-		for (const { node, dots: senderLabelled } of matching) {
+		for (const { node, dots: senderLabelled, chatgpt } of matching) {
+			if (chatgpt) {
+				if (unique.has(chatgpt.key)) continue;
+				const content = role === "assistant" ? node.querySelector(".markdown") ?? node : node;
+				unique.set(chatgpt.key, {
+					key: chatgpt.key,
+					position: order.get(node) ?? -1,
+					text: text(content as HTMLElement),
+					complete: role === "assistant" && (
+						chatgpt.state === "complete" || (chatgpt.state === null && !stopVisible)
+					),
+					...(role === "user" && { chatgptTranscript: true as const }),
+				});
+				continue;
+			}
 			if (matching.some(({ node: candidate }) => candidate !== node && node.contains(candidate)))
 				continue;
 			if (superhuman) {
@@ -792,6 +829,7 @@ function matchesEcho(snapshot: ChatSnapshot, turn: Turn, expected: string): bool
 	}
 	if (snapshot.superhuman) return normalizeSuperhumanEcho(received) === normalizeSuperhumanEcho(expected);
 	if (received === expected) return true;
+	if (turn.chatgptTranscript) return normalizePrompt(received) === normalizePrompt(expected);
 	if (!snapshot.claude && !snapshot.dots) return false;
 	// Claude can omit the prompt file's final line ending from the echoed turn.
 	if (snapshot.claude && received === expected.replace(/\r?\n$/, "")) return true;
