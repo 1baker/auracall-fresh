@@ -15,6 +15,7 @@ const sent = z.object({
 	baselineAssistantKeys: z.array(z.string()),
 	userText: z.string().min(1),
 	attachmentName: z.string().regex(/^claude-brief-[A-Za-z0-9]+\.md$/).optional(),
+	attachmentPasteHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 	tabId: z.string().min(1),
 	port: z.number().int().min(1).max(65_535),
 	session: z.string().min(1).optional(),
@@ -138,9 +139,9 @@ function configureSend(command: Command, hub: boolean) {
 			);
 			console.log(JSON.stringify(result));
 			if (result.state !== "sent") {
-				const { reason, composer_mismatch, effort_predicate } = result;
-				if (composer_mismatch || effort_predicate) {
-					console.error(JSON.stringify({ reason, composer_mismatch, effort_predicate }));
+				const { reason, composer_mismatch, effort_predicate, paste_guard } = result;
+				if (composer_mismatch || effort_predicate || paste_guard) {
+					console.error(JSON.stringify({ reason, composer_mismatch, effort_predicate, paste_guard }));
 				}
 				process.exitCode = 1;
 			}
@@ -287,6 +288,29 @@ program.command("inspect")
 		console.log(JSON.stringify(result));
 	});
 
+program.command("inspect-attachment")
+	.description("Inspect a synthetic attachment on an empty Claude new-chat tab")
+	.addOption(new Option("--provider <provider>", "provider").choices(["claude"]).makeOptionMandatory())
+	.addOption(new Option("--mode <mode>", "attachment diagnostic mode").choices(["paste", "upload"]).default("paste"))
+	.requiredOption("--tab <id>", "full CDP page target ID")
+	.requiredOption("--port <number>", portHelp)
+	.action(async (options: { tab: string; port: string; provider: "claude"; mode: "paste" | "upload" }) => {
+		if (!/^[A-Za-z0-9_-]+$/.test(options.tab)) {
+			throw new ChatCdpCommandError("invalid_target", "Expected a full CDP page target ID.");
+		}
+		const { port } = await resolveChatCdpEndpoint(options);
+		const binding = await readSharedChatTab();
+		if (binding?.port === port && binding.tabId === options.tab) {
+			throw new ChatCdpCommandError("shared_tab_owned_by_hub", "The communications hub owns the shared tab.");
+		}
+		const inspection = await withChatCdpPage(
+			{ port, target: "current", tabId: options.tab, provider: options.provider, expectedPath: "/new", guarded: true },
+			(page) => page.inspectAttachment(options.mode),
+		);
+		console.log(JSON.stringify(inspection));
+		if (inspection.state === "failed") process.exitCode = 1;
+	});
+
 program.command("inspect-menu")
 	.description("Read normalized Claude model menu roles and labels")
 	.addOption(new Option("--provider <provider>", "provider").choices(["claude"]).makeOptionMandatory())
@@ -341,6 +365,13 @@ try {
 				error instanceof ChatCdpCommandError && { message: error.message }),
 			screenshotPath: null,
 			...(sendFailure && { composer_left_text: false, cleared: false, visibility: null }),
+			...(process.argv[2] === "inspect-attachment" && {
+				cleared: false, before: null, after: null, nodes: [], buttons: [], fileInputs: [],
+				trace: {
+					selectedInput: null, selectionReason: reason, setFileInputFiles: "not_attempted",
+					events: null, addedNodes: [], alerts: [], observationMs: 0, cardText: [], stateChanges: [], tempFile: null,
+				},
+			}),
 		}));
 		process.exitCode = 1;
 	}

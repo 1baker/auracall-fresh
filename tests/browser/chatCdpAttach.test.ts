@@ -658,101 +658,227 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 });
 
 test.each([
-	{ scenario: "long prompt", attachment: true, expected: "sent", dispatches: 1 },
-	{ scenario: "12,000 UTF-16 units remain typed", attachment: false, expected: "sent", dispatches: 1 },
-	{ scenario: "missing chip", attachment: true, chips: 0, expected: "failed", dispatches: 0 },
-	{ scenario: "extra chip", attachment: true, chips: 2, expected: "failed", dispatches: 0 },
-	{ scenario: "wrong filename", attachment: true, wrongName: true, expected: "failed", dispatches: 0 },
-	{ scenario: "wrong character count", attachment: true, wrongSize: true, expected: "failed", dispatches: 0 },
-	{ scenario: "wrong displayed byte size", attachment: true, wrongBytes: true, expected: "failed", dispatches: 0 },
-	{ scenario: "ambiguous file input", attachment: true, ambiguous: true, expected: "failed", dispatches: 0 },
-	{ scenario: "altered composer", attachment: true, altered: true, expected: "failed", dispatches: 0 },
-	{ scenario: "chip changes at dispatch", attachment: true, race: true, expected: "failed", dispatches: 0 },
-	{ scenario: "echo missing the attachment", attachment: true, missingEcho: true, expected: "uncertain", dispatches: 1 },
-])("Claude Markdown attachment: $scenario", async (fixture) => {
+	{ scenario: "one correctly rendered line", expected: "sent", sends: 1 },
+	{ scenario: "CRLF, blank lines, and one trailing break", multiline: true, expected: "sent", sends: 1 },
+	{ scenario: "12,000 units remain typed", short: true, expected: "sent", sends: 1 },
+	{ scenario: "wrong preview", wrongPreview: true, expected: "failed", sends: 0 },
+	{ scenario: "wrong line count", wrongCount: true, expected: "failed", sends: 0 },
+	{ scenario: "wrong badge count", wrongBadge: true, expected: "failed", sends: 0 },
+	{ scenario: "two cards", duplicate: true, expected: "failed", sends: 0 },
+	{ scenario: "missing card", missing: true, expected: "failed", sends: 0 },
+	{ scenario: "paste becomes inline text", inline: true, expected: "failed", sends: 0 },
+	{ scenario: "paste leaves composer text beside card", extraText: true, expected: "failed", sends: 0 },
+	{ scenario: "composer occupied before paste", preexisting: true, expected: "failed", sends: 0 },
+	{ scenario: "instruction changes", altered: true, expected: "failed", sends: 0 },
+	{ scenario: "preview changes before typing", preTypeRace: true, expected: "failed", sends: 0 },
+	{ scenario: "hidden Send at dispatch", sendAtDispatch: "hidden", expected: "uncertain", sends: 0 },
+	{ scenario: "disabled Send at dispatch", sendAtDispatch: "disabled", expected: "uncertain", sends: 0 },
+	{ scenario: "card vanishes at dispatch", race: true, expected: "failed", sends: 0 },
+	{ scenario: "echo lacks card", missingEcho: true, expected: "uncertain", sends: 1 },
+	{ scenario: "paste diagnostic", inspect: true, expected: "inspected", sends: 0 },
+	{ scenario: "paste diagnostic with a hidden disabled Send", inspect: true, hiddenDisabledSend: true, expected: "inspected", sends: 0 },
+	{ scenario: "paste diagnostic with a newline-only editor", inspect: true, newline: true, expected: "inspected", sends: 0 },
+	{ scenario: "long send with a newline-only editor", newline: true, expected: "sent", sends: 1 },
+	{ scenario: "paste diagnostic restores browser focus", inspect: true, needsActivation: true, expected: "inspected", sends: 0 },
+	{ scenario: "paste diagnostic with a hidden duplicate Send", inspect: true, duplicateSend: true, expected: "failed", sends: 0 },
+	{ scenario: "paste diagnostic reports missing scope", inspect: true, missingScope: true, newline: true, expected: "failed", sends: 0 },
+	{ scenario: "paste diagnostic reports failed focus", inspect: true, focusStuck: true, expected: "failed", sends: 0 },
+	{ scenario: "send reports failed focus to stderr", sendCli: true, focusStuck: true, expected: "failed", sends: 0 },
+	{ scenario: "paste diagnostic mismatched preview", inspect: true, wrongPreview: true, expected: "failed", sends: 0 },
+])("Claude pasted attachment: $scenario", async (fixture) => {
 	const { document, window } = parseHTML(readFileSync(
 		new URL("../fixtures/chat-cdp/claude-composer.html", import.meta.url), "utf8",
 	));
-	const composer = document.querySelector<HTMLElement>('[data-testid="chat-input"]')!;
-	const button = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]')!;
-	const transcript = document.querySelector('[data-testid="pane-scroller"]')!;
-	const scope = composer.parentElement!;
-	const input = document.createElement("input");
-	input.setAttribute("type", "file");
-	Object.defineProperty(input, "files", { value: [] });
-	scope.append(input);
-	if (fixture.ambiguous) scope.append(input.cloneNode());
+	const composer = document.querySelector<HTMLElement>('[data-testid="chat-input"]');
+	const send = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]');
+	const transcript = document.querySelector('[data-testid="pane-scroller"]');
+	const scope = composer?.parentElement;
+	assert(composer && send && transcript && scope);
 	Object.defineProperty(document, "visibilityState", { value: "visible" });
-	composer.focus = () => Object.defineProperty(document, "activeElement", { value: composer });
-	const short = "Grade the attached document exactly as instructed in it.";
-	const prompt = "🐈".repeat(6000) + (fixture.attachment ? "!" : "");
-	const chips: Element[] = [];
-	const addChip = (root: Element, name: string, chars: number) => {
-		const chip = document.createElement("div");
-		chip.setAttribute("data-testid", "attachment-chip");
-		chip.setAttribute("data-filename", name);
-		chip.textContent = `${name} · ${chars.toLocaleString("en-US")} characters`;
-		root.append(chip);
-		return chip;
-	};
-	let uploadedPath: string | undefined;
-	let uploadedName: string | undefined;
-	const upload = vi.fn(async ({ objectId, files }: { objectId: string; files: string[] }) => {
-		expect(objectId).toBe("fixture-input");
-		expect(files).toHaveLength(1);
-		uploadedPath = files[0]!;
-		uploadedName = uploadedPath.split("/").at(-1)!;
-		expect(uploadedName).toMatch(/\.md$/);
-		expect(readFileSync(uploadedPath, "utf8")).toBe(prompt);
-		for (let index = 0; index < (fixture.chips ?? 1); index++) {
-			const chip = addChip(scope, fixture.wrongName ? "other.md" : uploadedName, prompt.length + Number(Boolean(fixture.wrongSize)));
-			chip.setAttribute("data-file-size", String(Buffer.byteLength(prompt) + Number(Boolean(fixture.wrongBytes))));
-			chips.push(chip);
+	let activated = false;
+	const bringToFront = vi.fn(async () => { activated = true; });
+	composer.focus = () => {
+		if (!fixture.focusStuck && (!fixture.needsActivation || activated)) {
+			Object.defineProperty(document, "activeElement", { value: composer, configurable: true });
 		}
+	};
+	if (fixture.newline) {
+		composer.innerHTML = "<div><br></div>";
+		Object.defineProperty(composer, "innerText", { get: () => composer.textContent || "\n" });
+	}
+	if (fixture.missingScope) send.remove();
+	if (fixture.hiddenDisabledSend) {
+		send.style.visibility = "hidden";
+		send.setAttribute("disabled", "");
+	}
+	if (fixture.duplicateSend) {
+		const duplicate = send.cloneNode() as HTMLButtonElement;
+		duplicate.style.visibility = "hidden";
+		document.body.append(duplicate);
+	}
+	if (fixture.preexisting) composer.textContent = "Existing draft";
+	const instruction = "Grade the attached document exactly as instructed in it.";
+	const url = fixture.inspect ? "https://claude.ai/new" : claudeUrl;
+	const prompt = fixture.inspect ? "Synthetic paste evidence.\n" + "Line A.\nLine B.\n\nLine D.\n".repeat(1_250) : fixture.short ? "A".repeat(12_000) : fixture.multiline
+		? "Line A.\r\nLine B.\r\n\r\nLine D.\r\n" + "X".repeat(12_000) + "\r\n"
+		: "B".repeat(12_001);
+	const expectedPreview = fixture.inspect ? "Synthetic paste evidence. " + "Line A. Line B. Line D. ".repeat(8) + "Line A. Line B. Line D" : fixture.multiline ? "Line A. Line B. Line D. " + "X".repeat(216) : "B".repeat(240);
+	const cardLabel = fixture.inspect ? "Pasted text, 5,001 lines" : fixture.multiline ? "Pasted text, 5 lines" : "Pasted text, 1 line";
+	const cards: Element[] = [];
+	const row = document.createElement("div");
+	row.setAttribute("data-cds", "MessageAttachments");
+	row.setAttribute("data-cds-composer-attachments-row", "");
+	scope.append(row);
+	const edit = vi.fn();
+	const remove = vi.fn((card: Element) => card.remove());
+	const addCard = (root: Element) => {
+		const card = document.createElement("div");
+		card.setAttribute("data-testid", "file-thumbnail");
+		card.setAttribute("data-cds", "MessageAttachmentsQuote");
+		card.setAttribute("data-cds-attachment", "");
+		card.setAttribute("data-variant", "compact");
+		card.innerHTML = '<div data-cds="CardLink" role="button"></div><blockquote></blockquote><div data-cds="Badge"><bdi></bdi></div><button data-cds-attachment-remove></button><button data-fixture-edit></button>';
+		const label = fixture.wrongCount ? "Pasted text, 2 lines" : cardLabel;
+		card.querySelector('[data-cds="CardLink"]')!.textContent = label;
+		card.querySelector("blockquote")!.textContent = fixture.wrongPreview ? "Other content" : expectedPreview;
+		card.querySelector("bdi")!.textContent = fixture.wrongBadge ? "Pasted · 2 lines" : label.replace("Pasted text,", "Pasted ·");
+		const removeButton = card.querySelector<HTMLButtonElement>("[data-cds-attachment-remove]")!;
+		removeButton.setAttribute("aria-label", "Remove " + label);
+		removeButton.click = () => remove(card);
+		const editButton = card.querySelector<HTMLButtonElement>("[data-fixture-edit]")!;
+		editButton.setAttribute("aria-label", "Edit " + label);
+		editButton.click = edit;
+		root.append(card);
+		return card;
+	};
+	class FixtureClipboard extends Map<string, string> {
+		setData(format: string, value: string) { this.set(format, value); }
+		getData(format: string) { return this.get(format); }
+	}
+	const paste = vi.fn((event: Event) => {
+		const clipboard = (event as ClipboardEvent).clipboardData;
+		expect(clipboard?.getData("text/plain")).toBe(prompt);
+		if (fixture.inline || fixture.extraText) composer.textContent = prompt;
+		if (fixture.inline || fixture.missing) return;
+		cards.push(addCard(row));
+		if (fixture.duplicate) cards.push(addCard(row));
 	});
+	composer.addEventListener("paste", paste);
 	const type = vi.fn(async ({ text }: { text: string }) => {
-		if (uploadedPath) expect(readFileSync(uploadedPath, "utf8")).toBe(prompt);
 		composer.textContent = fixture.altered ? "Different instruction" : text;
-		button.removeAttribute("disabled");
+		send.removeAttribute("disabled");
 	});
-	const clicked = vi.fn(() => {
+	const sendClick = vi.fn(() => {
 		transcript.innerHTML = `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-testid="user-message"></div></article>`;
 		transcript.querySelector('[data-testid="user-message"]')!.textContent = composer.textContent;
 		composer.textContent = "";
-		for (const chip of chips) chip.remove();
-		if (uploadedName && !fixture.missingEcho) addChip(transcript.querySelector("article")!, uploadedName, prompt.length);
+		for (const card of cards) card.remove();
+		if (!fixture.short && !fixture.missingEcho) addCard(transcript.querySelector("article")!);
 	});
-	button.click = clicked;
-	cdp.list.mockResolvedValue([{ ...tab, url: claudeUrl }]);
+	send.click = sendClick;
+	const upload = vi.fn();
+	cdp.list.mockResolvedValue([{ ...tab, url }]);
 	cdp.attach.mockResolvedValue({
 		close: vi.fn().mockResolvedValue(undefined),
-		Page: { captureScreenshot: vi.fn().mockRejectedValue(new Error("Synthetic fixture")) },
+		Page: { bringToFront, captureScreenshot: vi.fn().mockRejectedValue(new Error("Synthetic fixture")) },
 		DOM: { setFileInputFiles: upload },
 		Runtime: {
-			releaseObject: vi.fn(),
-			evaluate: async ({ expression, returnByValue }: { expression: string; returnByValue: boolean }) => {
-				if (fixture.race && expression.includes("Send evidence changed")) chips[0]?.remove();
+			evaluate: async ({ expression }: { expression: string }) => {
+				if (expression.includes("Send evidence changed")) {
+					if (fixture.race) cards[0]?.remove();
+					if (fixture.sendAtDispatch === "hidden") send.style.visibility = "hidden";
+					if (fixture.sendAtDispatch === "disabled") send.setAttribute("disabled", "");
+				}
+				if (fixture.preTypeRace && expression.includes("Paste evidence changed before typing")) {
+					const preview = cards[0]?.querySelector("blockquote");
+					assert(preview);
+					preview.textContent = "Changed preview";
+				}
 				for (const node of document.querySelectorAll("*")) {
-					Object.defineProperty(node, "getBoundingClientRect", {
-						configurable: true, value: () => ({ width: 10, height: 10 }),
-					});
+					Object.defineProperty(node, "getBoundingClientRect", { configurable: true, value: () => ({ width: 10, height: 10 }) });
 				}
 				const value = runInNewContext(expression, {
-					document, window, location: new URL(claudeUrl), performance: { timeOrigin: 123 },
-					Element: window.Element, InputEvent: window.Event, getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+					document, window, location: new URL(url), performance: { timeOrigin: 123 },
+					Element: window.Element, InputEvent: window.Event, DataTransfer: FixtureClipboard,
+					ClipboardEvent: class extends window.Event {
+						clipboardData: FixtureClipboard;
+						constructor(event: string, init: EventInit & { clipboardData: FixtureClipboard }) {
+							super(event, init);
+							this.clipboardData = init.clipboardData;
+						}
+					},
+					getComputedStyle: (node: HTMLElement) => ({ visibility: node.style.visibility || "visible", display: "block" }),
 				});
-				return { result: !returnByValue && value === input ? { objectId: "fixture-input" } : { value } };
+				return { result: { value } };
 			},
 		},
 		Input: { insertText: type },
 	});
+	const scopeMissing = fixture.missingScope || fixture.duplicateSend;
+	const failedGuard = {
+		reason: scopeMissing ? "composer_scope_missing" : "editor_focus_unconfirmed",
+		predicates: {
+			composer_length: fixture.newline ? 1 : 0, scope_present: !scopeMissing,
+			composer_empty: true, busy: false, editor_focused: false, editor_present: true,
+			attachment_count: 0, document_matches: true, route_matches: true,
+			user_count_matches: true, user_keys_match: true,
+		},
+	};
+	if (fixture.sendCli) {
+		const directory = mkdtempSync(join(tmpdir(), "chat-cdp-paste-fixture-"));
+		try {
+			const promptPath = join(directory, "prompt.txt");
+			writeFileSync(promptPath, prompt);
+			const diagnosis = { reason: "attachment_unconfirmed", paste_guard: failedGuard };
+			expect(await runChatCdpFixture(["send", "--provider", "claude", "--tab", tab.id, "--port", "9333", "--prompt-file", promptPath], diagnosis))
+				.toMatchObject({ state: "failed", ...diagnosis });
+			expect(paste).not.toHaveBeenCalled();
+			expect(type).not.toHaveBeenCalled();
+			expect(sendClick).not.toHaveBeenCalled();
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+		return;
+	}
+	if (fixture.inspect) {
+		const result = await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"]);
+		if (fixture.focusStuck || scopeMissing) {
+			expect(result).toMatchObject({ state: "failed", reason: "attachment_unconfirmed", cleared: false, card: null, paste_guard: failedGuard });
+			expect(bringToFront).toHaveBeenCalledTimes(fixture.focusStuck ? 1 : 0);
+			expect(paste).not.toHaveBeenCalled();
+			expect(sendClick).not.toHaveBeenCalled();
+			return;
+		}
+		expect(bringToFront).toHaveBeenCalledTimes(fixture.needsActivation ? 1 : 0);
+		expect(result).toMatchObject({
+			state: fixture.expected, cleared: true,
+			...(fixture.wrongPreview && { reason: "attachment_unconfirmed" }),
+			card: {
+				...(fixture.wrongPreview
+					? { label: "[redacted]", preview: "[redacted]", lineCountText: null }
+					: { label: cardLabel, preview: expectedPreview, lineCountText: "Pasted · 5,001 lines" }),
+				nodes: expect.arrayContaining([expect.objectContaining({ tag: "blockquote", text: "[redacted]" })]),
+			},
+		});
+		expect(JSON.stringify(result)).not.toContain("Other content");
+		expect(paste).toHaveBeenCalledOnce();
+		expect(remove).toHaveBeenCalledOnce();
+		expect(row.children).toHaveLength(0);
+		expect(composer.textContent).toBe("");
+		expect(upload).not.toHaveBeenCalled();
+		expect(type).not.toHaveBeenCalled();
+		expect(edit).not.toHaveBeenCalled();
+		expect(sendClick).not.toHaveBeenCalled();
+		return;
+	}
 	let elapsed = 0;
-	const timing = { now: () => elapsed, pause: async () => { elapsed += 1000; }, timeoutMs: 1000 };
+	const timing = { now: () => elapsed, pause: async () => { elapsed += 1_000; }, timeoutMs: 1_000 };
 	const result = await withChatCdpPage({ port: 9333, target: "current", tabId: tab.id }, async page => {
 		const receipt = await sendChat(page, prompt, timing);
-		if (fixture.scenario === "long prompt" && receipt.state === "sent") {
-			expect(receipt).toMatchObject({ userText: short, attachmentName: uploadedName });
-			transcript.querySelector('[data-testid="attachment-chip"]')?.remove();
+		if (receipt.state === "sent" && !fixture.short) {
+			expect(receipt).toMatchObject({ userText: instruction, attachmentPasteHash: expect.stringMatching(/^[a-f0-9]{64}$/) });
+			expect(JSON.stringify(receipt)).not.toContain(expectedPreview);
+			transcript.querySelector("[data-cds='MessageAttachmentsQuote']")?.remove();
 			expect(await waitChat(page, receipt, timing)).toMatchObject({ state: "failed", reason: "turn_changed" });
 		}
 		return receipt;
@@ -762,10 +888,20 @@ test.each([
 		...(fixture.expected === "failed" && { reason: "attachment_unconfirmed" }),
 		...(fixture.expected === "uncertain" && { reason: "send_unconfirmed" }),
 	});
-	expect(upload).toHaveBeenCalledTimes(fixture.attachment && !fixture.ambiguous ? 1 : 0);
-	expect(clicked).toHaveBeenCalledTimes(fixture.dispatches);
-	if (fixture.expected === "sent") expect(type).toHaveBeenCalledExactlyOnceWith({ text: fixture.attachment ? short : prompt });
-	if (uploadedPath) expect(() => readFileSync(uploadedPath!)).toThrow(/ENOENT/);
+	expect(paste).toHaveBeenCalledTimes(fixture.short || fixture.preexisting ? 0 : 1);
+	expect(upload).not.toHaveBeenCalled();
+	expect(edit).not.toHaveBeenCalled();
+	expect(sendClick).toHaveBeenCalledTimes(fixture.sends);
+	expect(row.children).toHaveLength(fixture.sendAtDispatch ? 1 : 0);
+	if (fixture.preexisting) {
+		expect(composer.textContent).toBe("Existing draft");
+		expect(result).toMatchObject({
+			paste_guard: { reason: "composer_not_empty", predicates: { composer_length: 14, composer_empty: false } },
+		});
+	}
+	if (fixture.preTypeRace) expect(type).not.toHaveBeenCalled();
+	if (fixture.inline || fixture.extraText) expect(composer.textContent).toBe("");
+	if (fixture.expected === "sent") expect(type).toHaveBeenCalledExactlyOnceWith({ text: fixture.short ? prompt : instruction });
 });
 
 test.each([
@@ -2135,6 +2271,253 @@ test.each(["hidden", "hydrated"] as const)("bound ChatGPT send preflight with a 
 		vi.useRealTimers();
 	}
 });
+
+test("inspect-attachment refuses the hub tab before CDP access", async () => {
+	const { home } = sharedTabFixture();
+	try {
+		expect(await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"]))
+			.toMatchObject({ state: "failed", reason: "shared_tab_owned_by_hub" });
+		expect(cdp.list).not.toHaveBeenCalled();
+		expect(cdp.attach).not.toHaveBeenCalled();
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-card", "cdp-error", "live-input", "duplicate-input", "failed-state", "pending-timeout"] as const)(
+	"inspect-attachment reports a redacted diagnostic when removal is %s",
+	async (scenario) => {
+		const url = "https://claude.ai/new";
+		const fixture = readFileSync(new URL("../fixtures/chat-cdp/claude-composer.html", import.meta.url), "utf8");
+		const { document, window } = parseHTML(`<!doctype html><html><body>${fixture.replace("<!doctype html>", "")}</body></html>`);
+		const scope = document.querySelector('[data-testid="chat-input"]')?.parentElement;
+		const send = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]');
+		assert(scope && send);
+		const input = document.createElement("input");
+		input.setAttribute("type", "file");
+		Object.defineProperty(input, "files", { value: [], configurable: true });
+		input.setAttribute("data-testid", "file-upload");
+		if (scenario === "live-input") {
+			input.setAttribute("aria-label", "Upload files");
+			input.setAttribute("multiple", "");
+			input.setAttribute("accept", "");
+			input.style.display = "none";
+			document.body.append(input);
+		} else if (scenario !== "missing-input") {
+			input.setAttribute("accept", ".md");
+			scope.append(input);
+		}
+		const external = document.createElement("input");
+		external.setAttribute("type", "file");
+		external.setAttribute("multiple", "");
+		external.setAttribute("hidden", "");
+		external.setAttribute("aria-label", "Other upload");
+		Object.defineProperty(external, "files", { value: [] });
+		if (scenario === "duplicate-input") external.setAttribute("data-testid", "file-upload");
+		if (scenario !== "live-input") document.body.append(external);
+		Object.defineProperty(document, "visibilityState", { value: "visible" });
+		const attach = document.createElement("button");
+		attach.setAttribute("data-testid", "chat-input-attach");
+		attach.setAttribute("aria-label", "Add files, connectors, and more");
+		const clickAttach = vi.fn();
+		attach.click = clickAttach;
+		scope.append(attach);
+		const clickSend = vi.fn();
+		const type = vi.fn();
+		send.click = clickSend;
+		let card: Element | undefined;
+		let uploadedFile: string | undefined;
+		let observations = 0;
+		let elapsed = 0;
+		const remove = vi.fn(() => {
+			expect(observations).toBeGreaterThan(2);
+			if (scenario === "removed") card?.remove();
+		});
+		const upload = vi.fn(async ({ objectId, files }: { objectId: string; files: string[] }) => {
+			expect(objectId).toBe("fixture-input");
+			expect(files).toHaveLength(1);
+			const [file] = files;
+			assert(file);
+			uploadedFile = file;
+			expect(file.split("/").at(-1)).toBe("attachment-inspection.md");
+			expect(readFileSync(file)).toHaveLength(20_480);
+			if (scenario === "cdp-error") throw new Error("synthetic raw CDP error");
+			Object.defineProperty(input, "files", { value: [{}], configurable: true });
+			input.dispatchEvent(new window.Event("input", { bubbles: true }));
+			if (scenario === "no-card") {
+				const alert = document.createElement("div");
+				alert.setAttribute("role", "alert");
+				alert.textContent = "synthetic alert prose";
+				document.body.append(alert);
+				return;
+			}
+			input.dispatchEvent(new window.Event("change", { bubbles: true }));
+			const holder = document.createElement("div");
+			holder.innerHTML = '<section data-testid="attachment-chip" aria-busy="true" title="Markdown document"><span>attachment-inspection.md</span><small>20 KB</small><p>synthetic hidden prose</p></section><button aria-label="Manage files" data-testid="manage">Manage</button>';
+			card = holder.querySelector("section") ?? undefined;
+			assert(card);
+			if (scenario === "failed-state" || scenario === "pending-timeout") {
+				holder.setAttribute("data-cds", "MessageAttachments");
+				holder.setAttribute("data-cds-composer-attachments-row", "");
+				card.setAttribute("data-testid", "file-thumbnail");
+				card.setAttribute("data-cds", "MessageAttachmentsFile");
+				card.setAttribute("data-cds-attachment", "");
+				card.setAttribute("data-variant", "compact");
+				card.setAttribute("data-state", "pending");
+				card.innerHTML = '<div data-cds="Card"><div data-cds-card-body><span>attachment-inspection.md</span><div data-cds-tile-content><span data-cds="Badge">Upload rejected</span><span data-cds="FileName" aria-hidden>attachment-inspection.md</span><span aria-hidden>Retry later</span></div></div></div>';
+				const status = document.createElement("div");
+				status.setAttribute("aria-live", "polite");
+				status.textContent = "Could not upload. " + "A".repeat(350);
+				document.body.append(status);
+				const transcriptAlert = document.createElement("div");
+				transcriptAlert.setAttribute("role", "alert");
+				transcriptAlert.textContent = "synthetic transcript text";
+				document.querySelector('[data-testid="pane-scroller"]')?.append(transcriptAlert);
+			}
+			scope.append(holder);
+			const button = document.createElement("button");
+			button.setAttribute("aria-label", scenario === "failed-state" ? "Remove attachment-inspection.md" : "Remove attachment");
+			if (scenario === "failed-state") button.setAttribute("data-cds-attachment-remove", "");
+			button.setAttribute("data-testid", "remove");
+			button.click = remove;
+			(scenario === "outside" ? holder : card).append(button);
+			if (scenario === "ambiguous") card.append(button.cloneNode());
+			if (["removed", "live-input", "failed-state"].includes(scenario)) {
+				remove.mockImplementation(() => {
+					expect(observations).toBeGreaterThan(2);
+					holder.remove();
+					Object.defineProperty(input, "files", { value: [], configurable: true });
+				});
+			}
+		});
+		cdp.list.mockResolvedValue([{ ...tab, url }]);
+		cdp.attach.mockResolvedValue({
+			close: vi.fn().mockResolvedValue(undefined),
+			["DOM"]: { setFileInputFiles: upload },
+			["Input"]: { insertText: type },
+			["Runtime"]: {
+				releaseObject: vi.fn(),
+				evaluate: async ({ expression, returnByValue }: { expression: string; returnByValue: boolean }) => {
+					if (card && ++observations === 3 && scenario !== "pending-timeout") {
+						card.removeAttribute("aria-busy");
+						if (scenario === "failed-state") {
+							assert(uploadedFile);
+							expect(readFileSync(uploadedFile)).toHaveLength(20_480);
+							card.setAttribute("data-state", "failed");
+						}
+					}
+					if (scenario === "pending-timeout" && card) elapsed = (observations - 1) * 30_000;
+					for (const node of document.querySelectorAll("*")) {
+						Object.defineProperty(node, "getBoundingClientRect", {
+							configurable: true, value: () => ({ width: 10, height: 10 }),
+						});
+					}
+					const value = runInNewContext(expression, {
+						document, window, location: new URL(url), performance: { timeOrigin: 123 },
+						["Element"]: window.Element, getComputedStyle: (node: HTMLElement) => ({ visibility: "visible", display: node.style?.display || "block" }),
+					});
+					return { result: !returnByValue && value === input ? { objectId: "fixture-input" } : { value } };
+				},
+			},
+		});
+		const noCard = ["missing-input", "no-card", "cdp-error", "duplicate-input"].includes(scenario);
+		const clock = scenario === "pending-timeout" ? vi.spyOn(performance, "now").mockImplementation(() => elapsed) : undefined;
+		const result = await runChatCdpFixture(["inspect-attachment", "--mode", "upload", "--provider", "claude", "--tab", tab.id, "--port", "9333"])
+			.finally(() => clock?.mockRestore());
+		expect(result.before.nodes).toEqual(expect.any(Array));
+		expect(clickAttach).not.toHaveBeenCalled();
+		if (scenario === "live-input") {
+			expect(result.before.fileInputs).toEqual([expect.objectContaining({
+				insideComposer: false, insideComposerForm: false, insideComposerRegion: false, accept: "",
+				multiple: true, hidden: true, display: "none", fileCount: 0,
+				attributes: { "data-testid": "file-upload", "aria-label": "Upload files" },
+			})]);
+			expect(result.trace).toMatchObject({ selectedInput: 0, setFileInputFiles: "ok" });
+		} else {
+			expect(result.before.fileInputs).toContainEqual(expect.objectContaining({
+				insideComposer: false, insideComposerRegion: false, multiple: true, hidden: true,
+				fileCount: 0, attributes: expect.objectContaining({ "aria-label": "Other upload" }),
+			}));
+		}
+		expect(result.after.nodes).toEqual(expect.any(Array));
+		if (noCard) {
+			expect(result).toMatchObject({ state: "failed", reason: "attachment_unconfirmed" });
+			const noAttempt = scenario === "missing-input" || scenario === "duplicate-input";
+			expect(result.trace.setFileInputFiles).toBe(noAttempt ? "not_attempted" : scenario === "cdp-error" ? "error" : "ok");
+			if (noAttempt) expect(upload).not.toHaveBeenCalled();
+			expect(result.after.fileInputs).toHaveLength(scenario === "missing-input" ? 1 : 2);
+			if (scenario === "no-card") {
+				expect(result.after.fileInputs).toContainEqual(expect.objectContaining({
+					insideComposer: true, accept: ".md", fileCount: 1, eligible: true,
+				}));
+				expect(result.trace.events).toEqual({ input: 1, change: 0 });
+				expect(result.trace.alerts).toContainEqual({ role: "alert", textLength: 21, text: "synthetic alert prose" });
+			}
+			expect(JSON.stringify(result)).not.toContain("synthetic raw CDP error");
+			expect(clickSend).not.toHaveBeenCalled();
+			expect(type).not.toHaveBeenCalled();
+			return;
+		}
+		expect(result.trace.events).toEqual({ input: 1, change: 1 });
+		expect(result.trace.addedNodes).toEqual(expect.arrayContaining([expect.objectContaining({ tag: "section" })]));
+		if (scenario === "pending-timeout") {
+			assert(uploadedFile);
+			try {
+				expect(result).toMatchObject({ state: "failed", reason: "attachment_unconfirmed", cleared: false });
+				expect(result.trace.observationMs).toBe(60_000);
+				expect(result.trace.stateChanges).toEqual([
+					{ state: "pending", timestamp: expect.any(String), tempFileExists: true },
+				]);
+				expect(result.trace.tempFile.retainedWhilePending).toBe(true);
+				expect(readFileSync(uploadedFile)).toHaveLength(20_480);
+				expect(remove).not.toHaveBeenCalled();
+				expect(clickSend).not.toHaveBeenCalled();
+			} finally {
+				rmSync(join(uploadedFile, ".."), { recursive: true, force: true });
+			}
+			return;
+		}
+		if (scenario === "failed-state") {
+			expect(result).toMatchObject({ state: "failed", reason: "attachment_failed", cleared: true });
+			expect(result.trace.stateChanges).toEqual([
+				{ state: "pending", timestamp: expect.any(String), tempFileExists: true },
+				{ state: "failed", timestamp: expect.any(String), tempFileExists: true },
+			]);
+			expect(result.trace.tempFile).toEqual({ pathPattern: "[temp-dir]/claude-brief-[redacted]/attachment-inspection.md", sizeBytes: 20_480, retainedWhilePending: false });
+			expect(result.trace.cardText).toContainEqual({ kind: "badge", text: "Upload rejected" });
+			expect(result.trace.cardText).toContainEqual({ kind: "file-name", text: "attachment-inspection.md" });
+			expect(result.trace.cardText).toContainEqual({ kind: "aria-hidden", text: "Retry later" });
+			expect(result.trace.alerts).toContainEqual({ role: "live-region", text: "Could not upload. " + "A".repeat(282), textLength: 368 });
+			expect(JSON.stringify(result)).not.toContain("synthetic transcript text");
+			const file = uploadedFile;
+			assert(file);
+			expect(JSON.stringify(result)).not.toContain(file);
+			expect(() => readFileSync(file)).toThrow(/ENOENT/);
+			expect(remove).toHaveBeenCalledOnce();
+			expect(clickSend).not.toHaveBeenCalled();
+			expect(type).not.toHaveBeenCalled();
+			return;
+		}
+		expect(result).toMatchObject(scenario === "removed" || scenario === "live-input"
+			? { state: "inspected", cleared: true }
+			: { state: "failed", reason: "attachment_remove_unconfirmed", cleared: false });
+		expect(result.nodes).toEqual(expect.arrayContaining([
+			expect.objectContaining({ tag: "section", attributes: { "data-testid": "attachment-chip", title: "Markdown document" } }),
+			expect.objectContaining({ tag: "span", text: ["attachment-inspection.md"] }),
+			expect.objectContaining({ tag: "small", text: ["20 KB"] }),
+		]));
+		expect(result.buttons).toEqual(expect.arrayContaining([
+			expect.objectContaining({ ariaLabel: "Remove attachment", testId: "remove", insideCard: scenario !== "outside" }),
+			expect.objectContaining({ ariaLabel: "Manage files", testId: "manage", insideCard: false }),
+		]));
+		expect(JSON.stringify(result)).not.toContain("synthetic hidden prose");
+		expect(upload).toHaveBeenCalledOnce();
+		expect(remove).toHaveBeenCalledTimes(["removed", "unchanged", "live-input"].includes(scenario) ? 1 : 0);
+		expect(clickSend).not.toHaveBeenCalled();
+		expect(type).not.toHaveBeenCalled();
+	},
+	20_000,
+);
 
 test.each(["exact", "mismatch", "root"] as const)("Go readiness guards the %s path", async (scenario) => {
 	const taskPath = goPath;

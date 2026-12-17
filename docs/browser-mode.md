@@ -421,6 +421,17 @@ trace records omit prompt and reply text. Failure receipts include a screenshot 
 when capture succeeds. The receipt and screenshot can contain conversation
 text. Keep them local.
 
+For Claude.ai, prompts longer than 12,000 UTF-16 units are pasted once into
+the empty composer. The command checks that Claude created a single pasted-text
+card with the expected preview and line count, then types and verifies the short
+instruction before sending. If these checks fail, it reports
+`attachment_unconfirmed` and attempts to remove the card created by the paste.
+
+Run `chat-cdp inspect-attachment --provider claude --tab <id> --port <p>` on a
+fresh, empty Claude.ai tab to inspect a synthetic pasted-text card and verify its
+removal. The diagnostic never sends. Use `--mode upload` to inspect the synthetic
+file-upload path instead.
+
 For Superhuman Go, select `--provider superhuman`. Use `current` for the
 existing page, `new` or `https://go.superhuman.com/` for the composer at the
 root, or the exact `/tasks/<uuid>` path or URL for a task. The command uses
