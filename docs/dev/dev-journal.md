@@ -1,3 +1,7 @@
+## 2026-12-17 · #2287 Superhuman echo confirmation
+
+Synthetic Go task and plain composer fixtures exercise fresh echo matching and different-prompt refusals after a single mocked dispatch. Live acceptance remains with the PM.
+
 ## 2026-12-17 · Claude paste send confirmation
 
 Offline fixtures cover immediate and delayed paste thumbnails on a new keyed human row, plus stale, mismatched, unkeyed, and streaming-only observations. The matching fixture also collects a synthetic reply using the send receipt.

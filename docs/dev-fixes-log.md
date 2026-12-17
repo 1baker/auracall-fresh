@@ -1,3 +1,7 @@
+## 2026-12-17 · #2287 Superhuman echo confirmation
+
+Superhuman compares the fresh user echo without its screen-reader-only label and ignores trailing blank quote-marker lines on both sides. Text on quoted lines still participates in confirmation.
+
 ## 2026-12-17 · Claude paste send confirmation
 
 Claude paste sends confirm when a fresh keyed human transcript row shows one settled paste thumbnail with the expected line count. Confirmation polls for a late card until the existing deadline. Without the matching row and card, delivery stays uncertain and the dispatch is never repeated.

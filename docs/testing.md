@@ -1,3 +1,5 @@
+- Superhuman #2287 source fixtures exercise task and plain composer echoes with screen-reader-only labels, quoted multiline prompts and trailing blank quote lines. Changed prompts stay uncertain after one mocked dispatch. Run both chat-cdp suites with a throwaway home.
+
 - Claude paste confirmation fixtures model keyed human rows with immediate or delayed thumbnails, reject stale or mismatched evidence, and assert a single dispatch. Use the chat-cdp fixture suites below with a throwaway home.
 
 - Go task chat-cdp fixtures cover both transcript roles, ambiguous scrollports, and the exact-path readiness check with a mocked CDP connection. Run `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts` with a throwaway home.
