@@ -1,3 +1,7 @@
+## 2026-12-17 · Avoid clipping hidden chat frame captures
+
+Use an unclipped, low-quality JPEG to force a frame during hidden-tab polling. Reject the frame operation if a viewport wider than one pixel drops to one pixel or less during capture.
+
 ## 2026-12-17 · Refuse ChatGPT sends on collapsed viewports
 
 ChatGPT CLI sends return `viewport_collapsed` before typing when the viewport is at most one pixel in either dimension or the uniquely matched eligible composer has a zero-size dimension. The pre-typing check also catches collapse after readiness.

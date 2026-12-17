@@ -1465,6 +1465,7 @@ test.each([
 				document,
 				location: new URL(url),
 				performance: { timeOrigin: 123 },
+				innerWidth: 1440,
 				getComputedStyle: () => ({ visibility: "visible", display: "block" }),
 			}),
 		},
@@ -1539,7 +1540,7 @@ test.each([
 			for (const [index, timestamp] of frameTimes.entries()) {
 				if (index > 0) expect(timestamp - frameTimes[index - 1]).toBe(1000);
 				expect(captureScreenshot).toHaveBeenNthCalledWith(index + 1, {
-					format: "png", fromSurface: true, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
+					format: "jpeg", quality: 1, fromSurface: true,
 				});
 			}
 			expect(trace.mock.calls.map(([line]) => JSON.parse(line)).filter(({ stage }) => stage)).toEqual(
@@ -1559,6 +1560,47 @@ test.each([
 		output.mockRestore();
 		trace.mockRestore();
 	}
+});
+
+test.each([
+	{ scenario: "healthy viewport", before: 1440, after: 1440, rejects: false },
+	{ scenario: "newly collapsed viewport", before: 1440, after: 1, rejects: true },
+	{ scenario: "already collapsed viewport", before: 1, after: 1, rejects: false },
+])("forceFrame checks width before and after capture ($scenario)", async ({ before, after, rejects }) => {
+	let innerWidth = before;
+	const observedWidths: number[] = [];
+	const captureScreenshot = vi.fn(async () => {
+		innerWidth = after;
+		return { data: "fixture-frame-bytes" };
+	});
+	const evaluate = vi.fn(async ({ expression }: { expression: string }) => {
+		const value = runInNewContext(expression, {
+			document: {},
+			innerWidth,
+			location: new URL(tab.url),
+			performance: { timeOrigin: 123 },
+		});
+		if (typeof value === "number") observedWidths.push(value);
+		return { result: { value } };
+	});
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Runtime: { evaluate },
+		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
+		Page: { captureScreenshot },
+	});
+
+	await withChatCdpPage({ port: 9333, target: "current" }, async (page) => {
+		const frame = page.forceFrame!(new AbortController().signal);
+		if (rejects) {
+			await expect(frame).rejects.toMatchObject({ reason: "viewport_collapsed" });
+		} else {
+			await expect(frame).resolves.toBeUndefined();
+		}
+	});
+	expect(observedWidths).toEqual([before, after]);
+	expect(captureScreenshot).toHaveBeenCalledOnce();
 });
 
 test.each([
@@ -1775,10 +1817,9 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 		});
 		const key = vi.fn();
 		const insert = vi.fn();
-		const clip = { x: 0, y: 0, width: 1, height: 1, scale: 1 };
 		let frameReply: Element | null = null;
 		const screenshot = vi.fn(async (params: unknown) => {
-			expect(params).toEqual({ format: "png", fromSurface: true, clip });
+			expect(params).toEqual({ format: "jpeg", quality: 1, fromSurface: true });
 			if (target === "framed" && appendLateEcho) {
 				appendLateEcho();
 				appendLateEcho = undefined;
@@ -1803,6 +1844,7 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 								document,
 								location,
 								performance: { timeOrigin },
+								innerWidth: 1440,
 								getComputedStyle: () => ({ visibility: "visible", display: "block" }),
 								HTMLTextAreaElement: window.HTMLTextAreaElement,
 								InputEvent: window.Event,
