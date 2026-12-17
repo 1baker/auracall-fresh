@@ -34,7 +34,7 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllEnvs());
 
-async function runChatCdpFixture(args: string[]) {
+async function runChatCdpFixture(args: string[], diagnostic?: object) {
 	const argv = process.argv;
 	const exitCode = process.exitCode;
 	const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -45,6 +45,11 @@ async function runChatCdpFixture(args: string[]) {
 		process.argv = ["node", "chat-cdp", ...args];
 		await import("../../bin/chat-cdp.js");
 		expect(stdout).toHaveBeenCalledOnce();
+		if (diagnostic) {
+			expect(process.exitCode).toBe(1);
+			const lines = stderr.mock.calls.map(([line]) => JSON.parse(line));
+			expect(lines.filter(line => line.reason)).toEqual([diagnostic]);
+		}
 		return JSON.parse(stdout.mock.calls[0][0]);
 	} finally {
 		process.argv = argv;
@@ -1628,6 +1633,22 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 );
 
 test.each([
+	{ scenario: "CLI reports composer mismatch without draft text", cli: true, mismatch: true, current: true, start: 2, moves: [], final: 2, reason: "composer_mismatch" },
+	{ scenario: "Astra heavy", astra: true, heavy: true, start: 2, moves: [1], restore: false, final: 3 },
+	{ scenario: "Astra max", astra: true, max: true, start: 2, moves: [2], restore: false, final: 4 },
+	{ scenario: "Astra reaches reordered Max without sampling Pro", astra: true, max: true, maxAtEnd: true, start: 1, moves: [4], restore: false, final: 5 },
+	{ scenario: "Astra confirms the selected label again after typing", astra: true, max: true, changedLabel: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "Astra refuses an unsupported slider range", astra: true, heavy: true, unsupportedRange: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "slider_range" },
+	{ scenario: "Astra resolves a reordered Heavy", astra: true, heavy: true, reordered: true, start: 2, moves: [2], restore: false, final: 4 },
+	{ scenario: "Astra label without ordinal", astra: true, heavy: true, labelOnly: true, cli: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "ordinal_missing" },
+	{ scenario: "Astra ordinal contradicts index", astra: true, heavy: true, badOrdinal: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "ordinal_mismatch" },
+	{ scenario: "Astra omits the requested label", astra: true, heavy: true, missingLabel: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "Astra duplicates the requested label", astra: true, heavy: true, duplicate: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "Astra selected label contradicts index", astra: true, max: true, wrongSelectedLabel: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "Astra Max is locked", astra: true, max: true, blocked: true, locked: true, start: 2, moves: [], final: 2, reason: "effort_unavailable", predicate: "locked" },
+	{ scenario: "Astra Max usage limited", astra: true, max: true, quota: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_limited", predicate: "usage_limited" },
+	{ scenario: "Astra selection changes after typing", astra: true, heavy: true, reset: true, start: 2, moves: [1], restore: false, final: 2, reason: "effort_unconfirmed", predicate: "selection_changed" },
+	{ scenario: "Astra route changes after typing", astra: true, heavy: true, navigate: true, start: 2, moves: [1], final: 2, reason: "effort_unconfirmed", predicate: "route_changed" },
 	{ scenario: "explicit max drags to Pro", max: true, start: 2, moves: [2], restore: false, final: 4 },
 	{ scenario: "explicit Pro is selected but usage is limited", max: true, quota: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_limited" },
 	{ scenario: "explicit Pro is locked by the usage limit", max: true, quota: true, blocked: true, locked: true, start: 2, moves: [2], restore: false, final: 2, reason: "effort_limited" },
@@ -1668,9 +1689,27 @@ test.each([
 		popup.toggleAttribute("hidden", !open);
 	};
 	const labels = ["Fixture 1", "Light", "Standard", "Extra High", "Pro"];
+	if (fixture.astra) {
+		labels[4] = "Max";
+		labels.push("Pro");
+		if (fixture.reordered) [labels[3], labels[4]] = [labels[4]!, "Heavy"];
+		if (fixture.maxAtEnd) [labels[3], labels[4], labels[5]] = ["Pro", "Heavy", "Max"];
+		if (fixture.missingLabel) labels[3] = "";
+		if (fixture.duplicate) labels[5] = "Heavy";
+		slider.setAttribute("aria-valuemax", fixture.unsupportedRange ? "6" : "5");
+		for (const [index, label] of labels.entries()) {
+			const stop = document.createElement("button");
+			stop.setAttribute("data-value", String(index));
+			if (fixture.locked && index === 4) stop.setAttribute("aria-disabled", "true");
+			stop.textContent = label;
+			popup.querySelector('[role="menu"]')!.append(stop);
+		}
+	}
+	const stepWidth = 100 / (labels.length - 1);
 	const show = (value: number, refreshLabel = true) => {
 		slider.setAttribute("aria-valuenow", String(value));
-		if (refreshLabel) status.textContent = `${labels[value]}, ${value + 1} of 5${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
+		if (refreshLabel) status.textContent = fixture.labelOnly ? labels[value]! :
+			`${fixture.wrongSelectedLabel && value === 4 ? "Extra High" : labels[value]}, ${value + (fixture.badOrdinal ? 2 : 1)} of ${labels.length}${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
 	};
 	if (fixture.simple) button.removeAttribute("aria-controls");
 	if (fixture.live) {
@@ -1684,7 +1723,7 @@ test.each([
 	}
 	show(fixture.start ?? 4);
 	if (fixture.quota) popup.querySelector("p")!.textContent = "Usage limit reached";
-	if (fixture.locked) {
+	if (fixture.locked && !fixture.astra) {
 		const tick = document.createElement("button");
 		tick.setAttribute("data-value", fixture.max ? "4" : "2");
 		tick.setAttribute("aria-disabled", "true");
@@ -1722,7 +1761,7 @@ test.each([
 						value: () => {
 							const width = node === slider.parentElement ? 100 : fixture.live && node === slider ? 0 : 10;
 							const left = node === slider
-								? Number(slider.getAttribute("aria-valuenow")) * 25 - width / 2 : 0;
+								? Number(slider.getAttribute("aria-valuenow")) * stepWidth - width / 2 : 0;
 							return { width, height: 10, left, top: 0 };
 						},
 					});
@@ -1737,8 +1776,9 @@ test.each([
 		Input: {
 			insertText: async ({ text }: { text: string }) => {
 				typed();
-				composer.textContent = text;
+				composer.textContent = fixture.mismatch ? "Reply NO" : text;
 				if (fixture.reset || fixture.navigate) show(fixture.start ?? 4);
+				if (fixture.changedLabel) status.textContent = "Pro, 5 of 6";
 				if (fixture.navigate) location = new URL("/c/fixture-other", tab.url);
 			},
 			dispatchMouseEvent: async ({ type, x, buttons }: { type: string; x: number; buttons?: number }) => {
@@ -1748,6 +1788,7 @@ test.each([
 					pressedAt = x;
 				} else if (type === "mouseMoved" && pressedAt !== undefined) {
 					expect(buttons).toBe(1);
+					if (fixture.maxAtEnd) expect(labels[Math.round(x / stepWidth)]).not.toBe("Pro");
 					movedTo = x;
 				} else if (type === "mouseReleased") {
 					expect(pressedAt).toBeDefined();
@@ -1763,8 +1804,8 @@ test.each([
 					}
 					expect(x).toBe(movedTo);
 					movedTo = undefined;
-					expect(Math.round(start / 25)).toBe(Number(slider.getAttribute("aria-valuenow")));
-					const target = Math.round(x / 25);
+					expect(Math.round(start / stepWidth)).toBe(Number(slider.getAttribute("aria-valuenow")));
+					const target = Math.round(x / stepWidth);
 					moves.push(target - Number(slider.getAttribute("aria-valuenow")));
 					if (!fixture.blocked && !(fixture.restoreFails && submitted.mock.calls.length)) show(target, !fixture.stale);
 				}
@@ -1775,27 +1816,48 @@ test.each([
 				submitted();
 				if (fixture.sentRoute) location = new URL("/c/fixture-sent", tab.url);
 				expect(document.activeElement).toBe(composer);
-				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? String(fixture.start ?? 4) : fixture.max ? "4" : "2");
+				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? String(fixture.start ?? 4) : fixture.maxAtEnd ? "5" : fixture.max || fixture.reordered ? "4" : fixture.heavy ? "3" : "2");
 				composer.textContent = "";
 				conversation.innerHTML = '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
 			},
 		},
 	});
-	const result = await withChatCdpPage({ port: 9333, target: "current", activateForMenus: "background" in fixture }, (page) =>
+	const sendWithAdapter = () => withChatCdpPage({ port: 9333, target: "current", activateForMenus: "background" in fixture }, (page) =>
 		sendChat(page, "Reply OK", {
 			now: () => performance.now(), timeoutMs: 100, pause: async () => {}, trace: (stage, _visibility, detail) => {
 				trace.push(stage);
 				if (stage === "effort_probe" && detail) probes.push(detail);
 			},
-			effort: fixture.current ? undefined : fixture.max ? "max" : "standard", effortRestore: fixture.restore,
+			effort: fixture.current ? undefined : fixture.max ? "max" : fixture.heavy ? "heavy" : "standard", effortRestore: fixture.restore,
 		}));
-	expect(bringToFront).toHaveBeenCalledTimes("background" in fixture ? 1 : 0);
+	const diagnostic = fixture.cli ? fixture.mismatch ? {
+		reason: "composer_mismatch",
+		composer_mismatch: {
+			expected_length: 8, observed_length: 8, offset: 6, expected_code_point: 79, observed_code_point: 78,
+		},
+	} : { reason: fixture.reason, effort_predicate: fixture.predicate } : undefined;
+	const sendWithCli = async () => {
+		const directory = mkdtempSync(join(tmpdir(), "chat-cdp-prompt-"));
+		try {
+			const file = join(directory, "prompt.txt");
+			writeFileSync(file, "Reply OK");
+			return await runChatCdpFixture([
+				"send", "--tab", tab.id, "--prompt-file", file, "--effort", fixture.heavy ? "heavy" : "current",
+			], diagnostic);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	};
+	const result = await (fixture.cli ? sendWithCli() : sendWithAdapter());
+	if (diagnostic) expect(result).toMatchObject(diagnostic);
+	expect(bringToFront).toHaveBeenCalledTimes("background" in fixture || fixture.cli ? 1 : 0);
 	if (fixture.reason) {
 		expect(result).toMatchObject({ state: "failed", reason: fixture.reason });
 		expect(submitted).not.toHaveBeenCalled();
-		if (fixture.reset) expect(result).toMatchObject({ cleared: true, composer_left_text: false, effort_restored: true });
+		if (fixture.predicate) expect(result).toMatchObject({ effort_predicate: fixture.predicate });
+		if (fixture.reset && !fixture.astra) expect(result).toMatchObject({ cleared: true, composer_left_text: false, effort_restored: true });
 		if (fixture.navigate) expect(result.effort_restored).toBe(false);
-		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate ? 1 : 0);
+		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel ? 1 : 0);
 	} else {
 		expect(result).toMatchObject({ state: "sent" });
 		expect(submitted).toHaveBeenCalledTimes(1);
@@ -1820,7 +1882,7 @@ test.each([
 	}
 	if (fixture.blocked) {
 		expect(probes[0]).toMatchObject(fixture.locked
-			? { value: fixture.start ?? 4, locked: true, branch: fixture.max ? "usage_limit" : "target_locked" }
+			? { value: fixture.start ?? 4, locked: true, branch: fixture.astra ? fixture.predicate : fixture.max ? "usage_limit" : "target_locked" }
 			: { value: 4, locked: false, branch: "drag_unconfirmed" });
 	}
 	expect(moves).toEqual(fixture.moves);

@@ -2,8 +2,8 @@
 
 Use `chat-cdp send --effort <level>` with the selected ChatGPT or Claude.ai tab and prompt file. Pass the full CDP page ID to `--tab`.
 The effort default, `current`, keeps the current effort. Explicit
-levels use the normal ChatGPT composer's five-position slider. Project and dots
-composers may have no effort control.
+levels use the normal ChatGPT composer's five- or six-position slider. Project
+and dots composers may have no effort control.
 
 Commands that attach to a tab resolve the Agent Browser session in
 `CHAT_CDP_SESSION` (default `chromiumq-2`). The CLI reads the existing browser
@@ -18,7 +18,7 @@ Before opening model or effort controls, the CLI brings the selected ChatGPT
 or Claude.ai page to the front. Claude menu inspection also activates the
 selected page.
 
-| Level | Slider index | Use |
+| Level | Five-position slider index | Use |
 | --- | ---: | --- |
 | `current` | — | Keep the current selection |
 | `light` | 1 | Formatting, extraction and routine checks |
@@ -29,7 +29,9 @@ selected page.
 ChatGPT uses CDP mouse events to drag the slider. Selecting Pro requires
 explicit `--effort max` in the CLI or `effort: "max"` in MCP `chat_send`.
 Use Pro only for the final iteration of a deliverable. Use Extra High or
-lower for drafts.
+lower for drafts. On the six-position slider, `heavy` selects the unique
+Extra High or Heavy stop, and `max` selects the unique Max stop. The six-position
+adapter excludes Pro from selection.
 
 For Claude.ai, CLI `--model` and MCP `chat_send` field `model` accept
 the aliases `fable-5.2`, `opus-5.5`, `sonnet-5.5`, and `haiku-5.5`, or any
@@ -61,10 +63,16 @@ restoration is attempted.
 
 For ChatGPT, the command compares the slider's numeric value with its visible position
 announcement before typing, then verifies the position again before dispatch.
+On a six-position slider it also checks that the visible selected label
+matches the labelled stop at that position.
 `effort_set` precedes `typed`. A missing or unreachable position returns
 `effort_unavailable`. Inconsistent evidence returns `effort_unconfirmed`.
 At Pro, a visible “Usage limit reached” notice on a confirmed or locked
 Pro position returns `effort_limited`. These results stop before dispatch.
+Effort refusals include an `effort_predicate` code in the receipt and a
+diagnostic JSON line on stderr. `composer_mismatch` reports UTF-16 lengths,
+the first differing offset, and the code points there (or `eof`) on both
+streams.
 
 The command restores the prior effort value after the attempt by default
 when the prior value is below Pro.

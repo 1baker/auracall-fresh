@@ -1,3 +1,7 @@
+## 2026-12-17 · Chat composer and effort proof
+
+Claude composer read-back reconstructs inline hard breaks before exact comparison. Six-position ChatGPT sliders require both an ordinal and a visible label consistent with the owned stop before dispatch. The receipt and stderr carry a diagnostic for composer and effort refusals.
+
 ## 2026-12-14 · #2149 Chat tab readiness and diagnostics
 
 ChatGPT and Claude.ai sends activate their selected tab and wait up to ten seconds for a visible page with a composer before attempting entry. A failed readiness check returns `target_not_ready`. The ChatGPT hub can request the same check while obtaining its exact-path baseline. Uncertain send and missing cursor results carry boolean or enum observations without prompt or transcript text in the predicate record.

@@ -1210,3 +1210,67 @@ test("stale effort proof prevents typing and dispatch", async () => {
 	expect(type).not.toHaveBeenCalled();
 	expect(dispatch).not.toHaveBeenCalled();
 });
+
+const syntheticQuote = ">> “Synthetic”\n>\n> *sample*";
+const syntheticTail = "\n\n| A | B |\n| - | - |\n| X | Y |\n>";
+const syntheticBody = "Inventory line for synthetic fixture 0123456789.\n".repeat(390).trimEnd();
+const syntheticPrompt = syntheticQuote + "\n\n" + syntheticBody + syntheticTail;
+
+test.each([
+	{ scenario: "literal paragraphs" },
+	{ scenario: "inline breaks", inline: true },
+	{ scenario: "changed punctuation", edit: [3, 4, '"'] as const, offset: 3, expected: 0x201c, observed: 0x22 },
+	{ scenario: "missing interior marker", edit: [15, 16, ""] as const, offset: 15, expected: 0x3e, observed: 0x0a },
+	{ scenario: "missing terminal marker", edit: [-1] as const, offset: syntheticPrompt.length - 1, expected: 0x3e },
+	{ scenario: "truncated tail", edit: [-syntheticTail.length] as const, offset: syntheticPrompt.length - syntheticTail.length, expected: 0x0a },
+])("Claude checks a long composer with $scenario before dispatch", async (row) => {
+	const { document, visible } = fixture("claude-composer");
+	const editor = element(document, '[data-testid="chat-input"]');
+	const button = element(document, '[data-testid="chat-input-send"]');
+	const dispatch = vi.fn(async () => {
+		editor.replaceChildren(document.createElement("p"));
+		button.setAttribute("disabled", "");
+		const transcript = element(document, '[data-testid="pane-scroller"]');
+		transcript.innerHTML = '<article data-transcript-row="true" data-perf-row="human" data-of="fixture-turn"><div data-testid="user-message"><p></p></div></article>';
+		element(transcript, "p").textContent = syntheticPrompt;
+	});
+	element(editor, "p").append(document.createElement("br"));
+	const actual = row.edit
+		? syntheticPrompt.slice(0, row.edit[0]) + (row.edit.length === 3 ? row.edit[2] + syntheticPrompt.slice(row.edit[1]) : "")
+		: syntheticPrompt;
+	let elapsed = 0;
+	const result = await sendChat({
+		observe: async () => snapshotChat(document, visible, "document", false, "claude"),
+		type: async () => {
+			editor.replaceChildren();
+			const groups = actual.split("\n");
+			if (row.inline) groups.splice(0, 3, groups.slice(0, 3).join("\n"));
+			for (const group of groups) {
+				const paragraph = document.createElement("p");
+				if (!group) paragraph.append(document.createElement("br"));
+				else group.split("\n").forEach((line, index) => {
+					if (index) paragraph.append(document.createElement("br"));
+					paragraph.append(document.createTextNode(line));
+				});
+				editor.append(paragraph);
+			}
+			button.removeAttribute("disabled");
+		},
+		dispatch,
+		screenshot: async () => "fixture.png",
+	}, syntheticPrompt, { now: () => elapsed, pause: async () => { elapsed += 100; }, timeoutMs: 300 });
+	expect(syntheticPrompt.length).toBeGreaterThan(19_000);
+	if (row.edit) {
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			state: "failed", reason: "composer_mismatch",
+			composer_mismatch: {
+				expected_length: syntheticPrompt.length, observed_length: actual.length, offset: row.offset,
+				expected_code_point: row.expected, observed_code_point: row.observed ?? "eof",
+			},
+		});
+	} else {
+		expect(dispatch).toHaveBeenCalledExactlyOnceWith("click", syntheticPrompt, expect.any(Object));
+		expect(result).toMatchObject({ state: "sent", action: "click" });
+	}
+});

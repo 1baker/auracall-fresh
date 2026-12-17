@@ -136,7 +136,13 @@ function configureSend(command: Command, hub: boolean) {
 				}),
 			);
 			console.log(JSON.stringify(result));
-			if (result.state !== "sent") process.exitCode = 1;
+			if (result.state !== "sent") {
+				const { reason, composer_mismatch, effort_predicate } = result;
+				if (composer_mismatch || effort_predicate) {
+					console.error(JSON.stringify({ reason, composer_mismatch, effort_predicate }));
+				}
+				process.exitCode = 1;
+			}
 		});
 }
 
