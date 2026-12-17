@@ -1079,9 +1079,23 @@ test.each(["AI Rewriter", "Grammarly", "Go"])("Superhuman finds the %s composer"
 	});
 });
 
+test("Superhuman selects the visible agent composer alongside hidden Go", () => {
+	const { document } = parseHTML(`
+		<div data-testid="go-one-chat-input">
+			<textarea hidden placeholder="Chat with Go">Hidden draft</textarea>
+			<textarea placeholder="Chat with AI Rewriter">Visible draft</textarea>
+			<button aria-label="Send message"></button>
+		</div>
+	`);
+	const snapshot = snapshotChat(document, (node) => !node.closest("[hidden]"), "document", false, "superhuman");
+
+	expect(chatReadiness(snapshot)).toMatchObject({ composer_present: true, target_ready: true });
+	expect(snapshot).toMatchObject({ composer: "Visible draft", action: "click" });
+});
+
 test.each([
 	["duplicate matches", '<div data-testid="go-one-chat-input"><textarea placeholder="Chat with AI Rewriter"></textarea><textarea placeholder="Chat with Go"></textarea></div>'],
-	["a hidden duplicate", '<div data-testid="go-one-chat-input"><textarea placeholder="Chat with Grammarly"></textarea><textarea hidden placeholder="Chat with Grammarly"></textarea></div>'],
+	["a hidden-only match", '<div data-testid="go-one-chat-input"><textarea hidden placeholder="Chat with Grammarly"></textarea></div>'],
 	["a match outside the composer", '<textarea placeholder="Chat with Grammarly"></textarea>'],
 ])("Superhuman reports no ready composer with %s", (_case, html) => {
 	const { document } = parseHTML(html);
@@ -1091,6 +1105,23 @@ test.each([
 		composer_present: false,
 		target_ready: false,
 	});
+});
+
+const goSendButton = '<button aria-label="Send message"></button>';
+const goAgentEditor = '<textarea placeholder="Chat with AI Rewriter">Visible draft</textarea>';
+
+test.each([
+	["sibling container", `<div data-testid="go-one-chat-input">${goAgentEditor}</div>
+		<div data-testid="go-one-chat-input">${goSendButton}</div>`],
+	["parent container", `<div data-testid="go-one-chat-input">
+		<div data-testid="go-one-chat-input">${goAgentEditor}</div>${goSendButton}</div>`],
+	["nested container", `<div data-testid="go-one-chat-input">${goAgentEditor}
+		<div data-testid="go-one-chat-input">${goSendButton}</div></div>`],
+])("Superhuman ignores Send from a %s", (_scope, html) => {
+	const { document } = parseHTML(html);
+	const snapshot = snapshotChat(document, () => true, "document", false, "superhuman");
+
+	expect(snapshot).toMatchObject({ composer: "Visible draft", action: null });
 });
 
 test("Superhuman wait fails immediately on an unknown enabled thread control", async () => {
