@@ -85,7 +85,7 @@ export const CHAT_CDP_PROVIDERS = {
 			composer: ['[data-testid="go-one-chat-input"] textarea[placeholder^="Chat with "]'],
 			send: ['[data-testid="go-one-chat-input"] button[aria-label="Send message"]'],
 			stop: '[data-testid="AssistantChatMessage"]:not([data-message-state="final"])',
-			region: '[data-testid="chat-scrollport"][role="log"]',
+			region: '[data-testid="chat-scrollport"]:is([role="log"], [role="region"])',
 			user: 'div[data-testid="UserChatMessage"]',
 			assistant: 'div[data-testid="AssistantChatMessage"]',
 			superhuman: {

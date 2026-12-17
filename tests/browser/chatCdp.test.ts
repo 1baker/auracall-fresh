@@ -1332,3 +1332,28 @@ test.each([
 		expect(result).toMatchObject({ state: "sent", action: "click" });
 	}
 });
+
+test.each([
+	{ role: "log", duplicate: false, thread: true, cursor: true },
+	{ role: "region", duplicate: false, thread: true, cursor: true },
+	{ role: "region", duplicate: true, thread: true, cursor: false },
+	{ role: "region", duplicate: false, thread: false, cursor: false },
+])("Go turn baseline with scrollport $role (duplicate: $duplicate, thread: $thread)", async (scenario) => {
+	const { document, visible } = fixture("superhuman-two-exchanges");
+	Object.defineProperty(document, "visibilityState", { value: "hidden" });
+	const scrollport = element(document, '[data-testid="chat-scrollport"]');
+	scrollport.setAttribute("role", scenario.role);
+	if (scenario.duplicate) {
+		scrollport.insertAdjacentHTML("beforeend", '<div data-testid="chat-scrollport" role="log"></div>');
+	}
+	if (!scenario.thread) {
+		element(document, '[data-testid="chat-messages"]').removeAttribute("data-testid");
+	}
+	const page = { observe: async () => snapshotChat(document, visible, "document", false, "superhuman") };
+	const result = await readChatTurns(page, "latest", "assistant");
+	if (scenario.cursor) {
+		expect(result).toEqual({ turns: [], cursor: "20000000-0000-4000-8000-000000000002" });
+	} else {
+		expect(result).toMatchObject({ reason: "cursor_unavailable" });
+	}
+});

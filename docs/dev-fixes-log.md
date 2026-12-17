@@ -1,3 +1,7 @@
+## 2026-12-17 · Go task transcript readiness
+
+Go task transcript reads accept a unique visible scrollport with either the log or region role. The pre-send baseline can request readiness for an exact Go task path and tab ID before reading the latest cursor.
+
 ## 2026-12-17 · Chat composer and effort proof
 
 Claude composer read-back reconstructs inline hard breaks before exact comparison. Six-position ChatGPT sliders require both an ordinal and a visible label consistent with the owned stop before dispatch. The receipt and stderr carry a diagnostic for composer and effort refusals.
