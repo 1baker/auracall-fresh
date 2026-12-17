@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import CDP from "../cdp.js";
 import { withCdpCommandTimeout } from "../../../packages/browser-service/src/guardedCdp.js";
@@ -13,6 +13,8 @@ import {
 	CLAUDE_MODELS,
 	type ChatCdpProvider,
 	matchesClaudeAttachment,
+	verifyClaudePaste,
+	type ClaudeAttachment,
 	type EffortMode,
 	type EffortProbe,
 	type EffortResult,
@@ -72,11 +74,15 @@ type AttachmentInspection = AttachmentSnapshot & {
 	{ state: "failed"; reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed"; cleared: false } |
 	{ state: "failed"; reason: "attachment_failed"; cleared: boolean }
 );
+type PasteInspection = {
+	card: (ClaudeAttachment & { nodes: { tag: string; role: string | null; attributes: Record<string, string>; text: string }[] }) | null;
+	cleared: boolean;
+} & ({ state: "inspected" } | { state: "failed"; reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed" });
 type AttachedChatPage = ChatPage & {
 	inspect(): Promise<ChatTurnStructure[]>;
 	inspectMenu(): Promise<ClaudeMenuItem[]>;
 	inspectEffort(): Promise<EffortInspection>;
-	inspectAttachment(): Promise<AttachmentInspection>;
+	inspectAttachment(mode: "paste" | "upload"): Promise<PasteInspection | AttachmentInspection>;
 };
 
 export type ChatTarget = "current" | "new" | URL;
@@ -782,11 +788,10 @@ export async function withChatCdpPage<T>(
 			};
 		}
 	};
-	let attachmentUrl: string | undefined;
 	const attachmentDirectories: string[] = [];
 	const attachMarkdown = async (
 		prompt: string, baseline: Pick<ChatSnapshot, "document" | "claudeUrl">,
-		diagnostic?: {
+		diagnostic: {
 			name: string; probeKey: string; selectedInput: number; trace: AttachmentTrace;
 			onFile: (path: string, size: number) => void;
 		},
@@ -795,10 +800,10 @@ export async function withChatCdpPage<T>(
 		const directory = await mkdtemp(join(tmpdir(), "claude-brief-"));
 		// A File selected through CDP can still be read after Chrome acknowledges the command.
 		attachmentDirectories.push(directory);
-		const name = diagnostic?.name ?? `${basename(directory)}.md`;
+		const { name } = diagnostic;
 		const file = join(directory, name);
 		await writeFile(file, bytes, { mode: 0o600 });
-		diagnostic?.onFile(file, bytes.length);
+		diagnostic.onFile(file, bytes.length);
 		const { result, exceptionDetails } = await command(() => client.Runtime.evaluate({
 			expression: pageExpression(provider, `
 				if (identity !== ${JSON.stringify(baseline.document)} ||
@@ -806,29 +811,24 @@ export async function withChatCdpPage<T>(
 					!(${CLAUDE_PATH}).test(location.pathname) ||
 					dom.snapshot.composer !== "" || dom.snapshot.busy || dom.snapshot.draftAttachments.length)
 					return null;
-				const inputs = ${diagnostic
-					? `[...document.querySelectorAll(${JSON.stringify(CLAUDE_INSPECTION_INPUT)})]`
-					: `[...dom.claudeComposerScope?.querySelectorAll('input[type="file"]') ?? []]
-						.filter(node => !node.matches(":disabled") && !node.closest('dialog, [role="dialog"], article, [data-testid="pane-scroller"]'))`};
+				const inputs = [...document.querySelectorAll(${JSON.stringify(CLAUDE_INSPECTION_INPUT)})];
 				if (inputs.length !== 1 || inputs[0].files?.length !== 0) return null;
 				const input = inputs[0];
-				${diagnostic ? `
-					if ([...document.querySelectorAll('input[type="file"]')].indexOf(input) !== ${diagnostic.selectedInput}) return null;
-					const key = Symbol.for(${JSON.stringify(diagnostic.probeKey)});
-					const events = { input: 0, change: 0 };
-					const onInput = () => { events.input++; };
-					const onChange = () => { events.change++; };
-					input.addEventListener("input", onInput, true);
-					input.addEventListener("change", onChange, true);
-					document[key] = {
-						events, originalNodes: new WeakSet(document.querySelectorAll("*")),
-						cleanup: () => {
-							input.removeEventListener("input", onInput, true);
-							input.removeEventListener("change", onChange, true);
-							delete document[key];
-						},
-					};
-				` : ""}
+				if ([...document.querySelectorAll('input[type="file"]')].indexOf(input) !== ${diagnostic.selectedInput}) return null;
+				const key = Symbol.for(${JSON.stringify(diagnostic.probeKey)});
+				const events = { input: 0, change: 0 };
+				const onInput = () => { events.input++; };
+				const onChange = () => { events.change++; };
+				input.addEventListener("input", onInput, true);
+				input.addEventListener("change", onChange, true);
+				document[key] = {
+					events, originalNodes: new WeakSet(document.querySelectorAll("*")),
+					cleanup: () => {
+						input.removeEventListener("input", onInput, true);
+						input.removeEventListener("change", onChange, true);
+						delete document[key];
+					},
+				};
 				return input;
 			`, undefined, options.expectedPath, options.guarded),
 			returnByValue: false,
@@ -838,11 +838,9 @@ export async function withChatCdpPage<T>(
 		}
 		const objectId = result.objectId;
 		try {
-			if (diagnostic) diagnostic.trace.setFileInputFiles = "error";
+			diagnostic.trace.setFileInputFiles = "error";
 			await command(() => client.DOM.setFileInputFiles({ objectId, files: [file] }));
-			if (diagnostic) diagnostic.trace.setFileInputFiles = "ok";
-			attachmentUrl = baseline.claudeUrl;
-			return { name, bytes: bytes.length, characters: prompt.length };
+			diagnostic.trace.setFileInputFiles = "ok";
 		} finally {
 			await command(() => client.Runtime.releaseObject({ objectId })).catch(() => undefined);
 		}
@@ -1077,6 +1075,143 @@ export async function withChatCdpPage<T>(
 		}
 	};
 
+	const pasteKey = `chat-cdp-paste-${randomUUID()}`;
+	const pasteProbe = `document[Symbol.for(${JSON.stringify(pasteKey)})]`;
+	let pasteUrl: string | undefined;
+	const pasteClaude = async (prompt: string, baseline: ChatSnapshot): Promise<ChatSnapshot> => {
+		pasteUrl = baseline.claudeUrl;
+		const started = await evaluate<boolean>(`
+			const editor = dom.composer;
+			if (identity !== ${JSON.stringify(baseline.document)} || location.href !== ${JSON.stringify(pasteUrl)} ||
+				!dom.claudeComposerScope || !editor || dom.snapshot.composer !== "" || dom.snapshot.busy ||
+				dom.claudeAttachmentNodes.length || ${pasteProbe}) return false;
+			const userKeys = ${JSON.stringify(JSON.stringify(baseline.users.map(({ key }) => key)))};
+			if (JSON.stringify(dom.snapshot.users.map(({ key }) => key)) !== userKeys) return false;
+			editor.focus();
+			if (document.activeElement !== editor) return false;
+			const clipboard = new DataTransfer();
+			clipboard.setData("text/plain", ${JSON.stringify(prompt)});
+			const key = Symbol.for(${JSON.stringify(pasteKey)});
+			const ownedPaste = new ClipboardEvent("paste", { clipboardData: clipboard, bubbles: true, cancelable: true, composed: true });
+			const probe = { userKeys, cards: null, initialAttachments: null, interrupted: false };
+			const interrupt = event => {
+				if (event !== ownedPaste && (event.type === "paste" || event.isTrusted)) probe.interrupted = true;
+			};
+			const events = ["paste", "drop", "click", "keydown"];
+			for (const type of events) document.addEventListener(type, interrupt, true);
+			document[key] = {
+				probe,
+				cleanup: () => {
+					for (const type of events) document.removeEventListener(type, interrupt, true);
+					delete document[key];
+				},
+			};
+			editor.dispatchEvent(ownedPaste);
+			return true;
+		`);
+		if (!started) throw new ChatCdpCommandError("attachment_unconfirmed", "Could not paste into the guarded Claude composer.");
+		const deadline = performance.now() + 3_000;
+		const readPaste = () => evaluate<ChatSnapshot | null>(`
+			const probe = ${pasteProbe}?.probe;
+			if (!probe || probe.interrupted || identity !== ${JSON.stringify(baseline.document)} ||
+				location.href !== ${JSON.stringify(pasteUrl)} || !dom.claudeComposerScope ||
+				JSON.stringify(dom.snapshot.users.map(({ key }) => key)) !== probe.userKeys) return null;
+			if (!probe.cards && dom.claudeAttachmentNodes.length) {
+				probe.cards = [...dom.claudeAttachmentNodes];
+				probe.initialAttachments = JSON.stringify(dom.snapshot.draftAttachments);
+			}
+			return { ...dom.snapshot, document: identity, claudeUrl: location.href };
+		`);
+		let snapshot = await readPaste();
+		while (snapshot?.composer === "" && !snapshot.draftAttachments?.length && performance.now() < deadline) {
+			await delay(100);
+			snapshot = await readPaste();
+		}
+		if (!snapshot) throw new ChatCdpTargetChanged();
+		return snapshot;
+	};
+	const clearClaudePaste = async () => {
+		const checked = await evaluate<boolean>(`
+			const probe = ${pasteProbe}?.probe;
+			if (!probe || probe.interrupted || location.href !== ${JSON.stringify(pasteUrl)} ||
+				JSON.stringify(dom.snapshot.users.map(({ key }) => key)) !== probe.userKeys ||
+				!dom.claudeComposerScope || dom.snapshot.busy) return false;
+			for (const [index, card] of dom.claudeAttachmentNodes.entries()) {
+				const label = dom.snapshot.draftAttachments[index]?.paste?.label;
+				if (!card.isConnected || !probe.cards?.includes(card) || !label?.startsWith("Pasted text")) continue;
+				const controls = card.querySelectorAll("button[data-cds-attachment-remove]");
+				const remove = controls.length === 1 ? controls[0] : null;
+				if (!remove || !visible(remove) || remove.matches(':disabled, [aria-disabled="true"]') ||
+					remove === dom.send || remove.getAttribute("aria-label") !== "Remove " + label ||
+					(remove.form && remove.type !== "button") || remove.hasAttribute("form")) continue;
+				remove.click();
+			}
+			return true;
+		`);
+		if (!checked) return false;
+		const deadline = performance.now() + 1_500;
+		do {
+			const remaining = await evaluate<number | null>(`
+				const probe = ${pasteProbe}?.probe;
+				if (!probe || probe.interrupted || location.href !== ${JSON.stringify(pasteUrl)} ||
+					JSON.stringify(dom.snapshot.users.map(({ key }) => key)) !== probe.userKeys) return null;
+				return dom.claudeAttachmentNodes.length;
+			`);
+			if (remaining === null) return false;
+			if (remaining === 0) return true;
+			await delay(100);
+		} while (performance.now() < deadline);
+		return false;
+	};
+	const inspectClaudePaste = async (): Promise<PasteInspection> => {
+		if (provider !== "claude" || options.expectedPath !== "/new") {
+			throw new ChatCdpCommandError("invalid_target", "Expected a guarded Claude new-chat tab.");
+		}
+		const prompt = "Synthetic paste evidence.\n" + "Line A.\nLine B.\n\nLine D.\n".repeat(1_250);
+		const baseline = await page.observe();
+		let card: PasteInspection["card"] = null;
+		let verified = false;
+		let cleared = false;
+		try {
+			const pasted = await pasteClaude(prompt, baseline);
+			verified = Boolean(verifyClaudePaste(prompt, pasted));
+			const observed = pasted.draftAttachments?.length === 1 ? pasted.draftAttachments[0]?.paste : undefined;
+			if (observed) {
+				const safeText = verified ? observed : { label: "[redacted]", preview: "[redacted]", lineCountText: null };
+				card = await evaluate<PasteInspection["card"]>(String.raw`
+					const [node] = dom.claudeAttachmentNodes;
+					const probe = ${pasteProbe}?.probe;
+					if (!node || probe?.interrupted || !probe?.cards?.includes(node) ||
+						!(${matchesClaudeAttachment.toString()})(dom.snapshot.draftAttachments, ${JSON.stringify(observed)})) return null;
+					const redact = value => value.replace(
+						/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|\b[a-f0-9]{32,}\b|https?:\/\/\S+/gi, "[redacted]",
+					);
+					return {
+						...${JSON.stringify(safeText)},
+						nodes: [node, ...node.querySelectorAll("*")].map(element => ({
+							tag: element.localName, role: element.getAttribute("role"),
+							attributes: Object.fromEntries(Array.from(element.attributes)
+								.filter(({ name }) => /^(?:data-|aria-)|^title$/.test(name))
+								.map(({ name, value }) => [name, redact(value)])),
+							text: element.textContent?.trim() ? "[redacted]" : "",
+						})),
+					};
+				`);
+			}
+			if (pasted.composer !== "") await page.clearPrompt?.(prompt, baseline.document);
+		} catch {
+			// Route and draft guards own cleanup when a paste cannot be confirmed.
+		} finally {
+			if (await clearClaudePaste().catch(() => false)) {
+				const after = await page.observe().catch(() => null);
+				cleared = Boolean(after?.composer === "" && after.draftAttachments?.length === 0 &&
+					after.document === baseline.document && after.claudeUrl === baseline.claudeUrl);
+			}
+		}
+		return verified && card && cleared ? { state: "inspected", cleared, card } : {
+			state: "failed", reason: verified && card ? "attachment_remove_unconfirmed" : "attachment_unconfirmed", cleared, card,
+		};
+	};
 	const page: AttachedChatPage = {
 		model: provider === "claude" ? claudeModel : undefined,
 		effort: provider === "chatgpt" ? effort : provider === "claude" ? claudeEffort : undefined,
@@ -1092,8 +1227,9 @@ export async function withChatCdpPage<T>(
 			return inspection;
 		},
 		inspectMenu: inspectClaudeMenu,
-		inspectAttachment,
-		attachMarkdown: provider === "claude" ? attachMarkdown : undefined,
+		inspectAttachment: (mode) => mode === "upload" ? inspectAttachment() : inspectClaudePaste(),
+		pasteClaude: provider === "claude" ? pasteClaude : undefined,
+		clearClaudePaste: provider === "claude" ? clearClaudePaste : undefined,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: (signal) => evaluate<ChatSnapshot>(
 			`return { ...dom.snapshot, document: identity${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
@@ -1114,9 +1250,16 @@ export async function withChatCdpPage<T>(
 			}
 			const insertion = await evaluate<boolean>(`
 				if (identity !== ${JSON.stringify(identity)} ||
-					(${JSON.stringify(attachmentUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(attachmentUrl ?? effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
+					(${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
 					throw Error("Composer changed");
 				}
+				${pasteUrl !== undefined ? `
+					const probe = ${pasteProbe}?.probe;
+					if (!probe || probe.interrupted || !probe.cards?.includes(dom.claudeAttachmentNodes[0]) ||
+						JSON.stringify(dom.snapshot.draftAttachments) !== probe.initialAttachments ||
+						JSON.stringify(dom.snapshot.users.map(({ key }) => key)) !== probe.userKeys)
+						throw Error("Paste evidence changed before typing");
+				` : ""}
 				dom.composer.focus();
 				if (document.activeElement !== dom.composer) throw Error("Composer is not focused");
 				${options.guarded ? `
@@ -1138,7 +1281,8 @@ export async function withChatCdpPage<T>(
 		clearPrompt: (prompt, originalDocument) => evaluate<boolean>(`
 			const editor = dom.composer;
 			if (identity !== ${JSON.stringify(originalDocument)} || !editor ||
-				(${JSON.stringify(attachmentUrl)} !== undefined && location.href !== ${JSON.stringify(attachmentUrl)}) ||
+				(${JSON.stringify(pasteUrl)} !== undefined && location.href !== ${JSON.stringify(pasteUrl)}) ||
+				(${JSON.stringify(pasteUrl)} !== undefined && (!${pasteProbe} || ${pasteProbe}.probe.interrupted)) ||
 				dom.snapshot.composer !== ${JSON.stringify(prompt)}) return false;
 			if (editor.tagName === "TEXTAREA") {
 				Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(editor, "");
@@ -1157,13 +1301,14 @@ export async function withChatCdpPage<T>(
 				: `JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}`;
 			const dispatched = await evaluate<boolean>(`
 				${attachment ? `
-					if (identity === ${JSON.stringify(baseline.document)} && location.href === ${JSON.stringify(attachmentUrl)} &&
-						(dom.snapshot.composer !== ${JSON.stringify(prompt)} ||
-							!(${matchesClaudeAttachment.toString()})(dom.snapshot.draftAttachments, ${JSON.stringify(attachment)})))
-						return false;
+					const probe = ${pasteProbe}?.probe;
+					if (identity !== ${JSON.stringify(baseline.document)} || location.href !== ${JSON.stringify(pasteUrl)} ||
+						!probe || probe.interrupted || !probe.cards?.includes(dom.claudeAttachmentNodes[0]) ||
+						dom.snapshot.composer !== ${JSON.stringify(prompt)} ||
+						!(${matchesClaudeAttachment.toString()})(dom.snapshot.draftAttachments, ${JSON.stringify(attachment)})) return false;
 				` : ""}
 				if (identity !== ${JSON.stringify(baseline.document)} ||
-					(${JSON.stringify(attachmentUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(attachmentUrl ?? effortUrl ?? modelUrl)}) || dom.action !== ${JSON.stringify(action)} ||
+					(${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)}) || dom.action !== ${JSON.stringify(action)} ||
 					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
 					dom.snapshot.dots !== ${baseline.dots} ||
 					dom.snapshot.superhuman?.userCount !== ${JSON.stringify(baseline.superhuman?.userCount)} ||
@@ -1351,6 +1496,13 @@ export async function withChatCdpPage<T>(
 		}
 		return await useSelectedPage();
 	} finally {
+		if (pasteUrl !== undefined) {
+			// A successful send can move /new to /chat on the same document.
+			await command(() => client.Runtime.evaluate({
+				expression: pageExpression(provider, `${pasteProbe}?.cleanup(); return true;`, "() => null"),
+				returnByValue: true,
+			})).catch(() => undefined);
+		}
 		await client.close().catch(() => undefined);
 		for (const directory of attachmentDirectories) {
 			await rm(directory, { recursive: true, force: true }).catch(() => {

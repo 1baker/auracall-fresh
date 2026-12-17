@@ -15,6 +15,7 @@ const sent = z.object({
 	baselineAssistantKeys: z.array(z.string()),
 	userText: z.string().min(1),
 	attachmentName: z.string().regex(/^claude-brief-[A-Za-z0-9]+\.md$/).optional(),
+	attachmentPasteHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 	tabId: z.string().min(1),
 	port: z.number().int().min(1).max(65_535),
 	session: z.string().min(1).optional(),
@@ -286,11 +287,12 @@ program.command("inspect")
 	});
 
 program.command("inspect-attachment")
-	.description("Inspect a synthetic Markdown attachment on an empty Claude new-chat tab")
+	.description("Inspect a synthetic attachment on an empty Claude new-chat tab")
 	.addOption(new Option("--provider <provider>", "provider").choices(["claude"]).makeOptionMandatory())
+	.addOption(new Option("--mode <mode>", "attachment diagnostic mode").choices(["paste", "upload"]).default("paste"))
 	.requiredOption("--tab <id>", "full CDP page target ID")
 	.requiredOption("--port <number>", portHelp)
-	.action(async (options: { tab: string; port: string; provider: "claude" }) => {
+	.action(async (options: { tab: string; port: string; provider: "claude"; mode: "paste" | "upload" }) => {
 		if (!/^[A-Za-z0-9_-]+$/.test(options.tab)) {
 			throw new ChatCdpCommandError("invalid_target", "Expected a full CDP page target ID.");
 		}
@@ -301,7 +303,7 @@ program.command("inspect-attachment")
 		}
 		const inspection = await withChatCdpPage(
 			{ port, target: "current", tabId: options.tab, provider: options.provider, expectedPath: "/new", guarded: true },
-			(page) => page.inspectAttachment(),
+			(page) => page.inspectAttachment(options.mode),
 		);
 		console.log(JSON.stringify(inspection));
 		if (inspection.state === "failed") process.exitCode = 1;
