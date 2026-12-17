@@ -2148,7 +2148,7 @@ test("inspect-attachment refuses the hub tab before CDP access", async () => {
 	}
 });
 
-test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-card", "cdp-error"] as const)(
+test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-card", "cdp-error", "live-input", "duplicate-input"] as const)(
 	"inspect-attachment reports a redacted diagnostic when removal is %s",
 	async (scenario) => {
 		const url = "https://claude.ai/new";
@@ -2160,16 +2160,32 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 		const input = document.createElement("input");
 		input.setAttribute("type", "file");
 		Object.defineProperty(input, "files", { value: [], configurable: true });
-		if (scenario !== "missing-input") scope.append(input);
-		input.setAttribute("accept", ".md");
+		input.setAttribute("data-testid", "file-upload");
+		if (scenario === "live-input") {
+			input.setAttribute("aria-label", "Upload files");
+			input.setAttribute("multiple", "");
+			input.setAttribute("accept", "");
+			input.style.display = "none";
+			document.body.append(input);
+		} else if (scenario !== "missing-input") {
+			input.setAttribute("accept", ".md");
+			scope.append(input);
+		}
 		const external = document.createElement("input");
 		external.setAttribute("type", "file");
 		external.setAttribute("multiple", "");
 		external.setAttribute("hidden", "");
 		external.setAttribute("aria-label", "Other upload");
 		Object.defineProperty(external, "files", { value: [] });
-		document.body.append(external);
+		if (scenario === "duplicate-input") external.setAttribute("data-testid", "file-upload");
+		if (scenario !== "live-input") document.body.append(external);
 		Object.defineProperty(document, "visibilityState", { value: "visible" });
+		const attach = document.createElement("button");
+		attach.setAttribute("data-testid", "chat-input-attach");
+		attach.setAttribute("aria-label", "Add files, connectors, and more");
+		const clickAttach = vi.fn();
+		attach.click = clickAttach;
+		scope.append(attach);
 		const clickSend = vi.fn();
 		const type = vi.fn();
 		send.click = clickSend;
@@ -2208,7 +2224,7 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 			button.click = remove;
 			(scenario === "outside" ? holder : card).append(button);
 			if (scenario === "ambiguous") card.append(button.cloneNode());
-			if (scenario === "removed") {
+			if (scenario === "removed" || scenario === "live-input") {
 				remove.mockImplementation(() => {
 					expect(observations).toBeGreaterThan(2);
 					holder.remove();
@@ -2232,23 +2248,35 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 					}
 					const value = runInNewContext(expression, {
 						document, window, location: new URL(url), performance: { timeOrigin: 123 },
-						["Element"]: window.Element, getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+						["Element"]: window.Element, getComputedStyle: (node: HTMLElement) => ({ visibility: "visible", display: node.style?.display || "block" }),
 					});
 					return { result: !returnByValue && value === input ? { objectId: "fixture-input" } : { value } };
 				},
 			},
 		});
-		const noCard = ["missing-input", "no-card", "cdp-error"].includes(scenario);
+		const noCard = ["missing-input", "no-card", "cdp-error", "duplicate-input"].includes(scenario);
 		const result = await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"]);
 		expect(result.before.nodes).toEqual(expect.any(Array));
-		expect(result.before.fileInputs).toContainEqual(expect.objectContaining({
-			insideComposer: false, insideComposerRegion: false, multiple: true, hidden: true,
-			fileCount: 0, attributes: { "aria-label": "Other upload" },
-		}));
+		expect(clickAttach).not.toHaveBeenCalled();
+		if (scenario === "live-input") {
+			expect(result.before.fileInputs).toEqual([expect.objectContaining({
+				insideComposer: false, insideComposerForm: false, insideComposerRegion: false, accept: "",
+				multiple: true, hidden: true, display: "none", fileCount: 0,
+				attributes: { "data-testid": "file-upload", "aria-label": "Upload files" },
+			})]);
+			expect(result.trace).toMatchObject({ selectedInput: 0, setFileInputFiles: "ok" });
+		} else {
+			expect(result.before.fileInputs).toContainEqual(expect.objectContaining({
+				insideComposer: false, insideComposerRegion: false, multiple: true, hidden: true,
+				fileCount: 0, attributes: expect.objectContaining({ "aria-label": "Other upload" }),
+			}));
+		}
 		expect(result.after.nodes).toEqual(expect.any(Array));
 		if (noCard) {
 			expect(result).toMatchObject({ state: "failed", reason: "attachment_unconfirmed" });
-			expect(result.trace.setFileInputFiles).toBe(scenario === "missing-input" ? "not_attempted" : scenario === "cdp-error" ? "error" : "ok");
+			const noAttempt = scenario === "missing-input" || scenario === "duplicate-input";
+			expect(result.trace.setFileInputFiles).toBe(noAttempt ? "not_attempted" : scenario === "cdp-error" ? "error" : "ok");
+			if (noAttempt) expect(upload).not.toHaveBeenCalled();
 			expect(result.after.fileInputs).toHaveLength(scenario === "missing-input" ? 1 : 2);
 			if (scenario === "no-card") {
 				expect(result.after.fileInputs).toContainEqual(expect.objectContaining({
@@ -2265,7 +2293,7 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 		}
 		expect(result.trace.events).toEqual({ input: 1, change: 1 });
 		expect(result.trace.addedNodes).toEqual(expect.arrayContaining([expect.objectContaining({ tag: "section" })]));
-		expect(result).toMatchObject(scenario === "removed"
+		expect(result).toMatchObject(scenario === "removed" || scenario === "live-input"
 			? { state: "inspected", cleared: true }
 			: { state: "failed", reason: "attachment_remove_unconfirmed", cleared: false });
 		expect(result.nodes).toEqual(expect.arrayContaining([
@@ -2279,7 +2307,7 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 		]));
 		expect(JSON.stringify(result)).not.toContain("synthetic hidden prose");
 		expect(upload).toHaveBeenCalledOnce();
-		expect(remove).toHaveBeenCalledTimes(scenario === "removed" || scenario === "unchanged" ? 1 : 0);
+		expect(remove).toHaveBeenCalledTimes(["removed", "unchanged", "live-input"].includes(scenario) ? 1 : 0);
 		expect(clickSend).not.toHaveBeenCalled();
 		expect(type).not.toHaveBeenCalled();
 	},

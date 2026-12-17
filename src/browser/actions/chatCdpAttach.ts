@@ -36,6 +36,7 @@ const CLAUDE_PATH = /^(?:\/new|\/chat\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{1
 const SUPERHUMAN = CHAT_CDP_PROVIDERS.superhuman.origin;
 const SUPERHUMAN_TASK = /^\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
 const HOST = "127.0.0.1";
+const CLAUDE_INSPECTION_INPUT = 'input[type="file"][data-testid="file-upload"]';
 
 type ClaudeMenuItem = { role: "menuitem" | "menuitemradio"; text: string };
 type EffortInspection = {
@@ -796,8 +797,10 @@ export async function withChatCdpPage<T>(
 					!(${CLAUDE_PATH}).test(location.pathname) ||
 					dom.snapshot.composer !== "" || dom.snapshot.busy || dom.snapshot.draftAttachments.length)
 					return null;
-				const inputs = [...dom.claudeComposerScope?.querySelectorAll('input[type="file"]') ?? []]
-					.filter(node => !node.matches(":disabled") && !node.closest('dialog, [role="dialog"], article, [data-testid="pane-scroller"]'));
+				const inputs = ${diagnostic
+					? `[...document.querySelectorAll(${JSON.stringify(CLAUDE_INSPECTION_INPUT)})]`
+					: `[...dom.claudeComposerScope?.querySelectorAll('input[type="file"]') ?? []]
+						.filter(node => !node.matches(":disabled") && !node.closest('dialog, [role="dialog"], article, [data-testid="pane-scroller"]'))`};
 				if (inputs.length !== 1 || inputs[0].files?.length !== 0) return null;
 				const input = inputs[0];
 				${diagnostic ? `
@@ -902,7 +905,7 @@ export async function withChatCdpPage<T>(
 				display: getComputedStyle(node).display,
 				attributes: attributes(node, /^(?:aria-|data-testid$)/),
 				fileCount: node.files?.length ?? null,
-				eligible: Boolean(sourceRoot?.contains(node) && !node.matches(":disabled") && !node.closest(excluded)),
+				eligible: node.matches(${JSON.stringify(CLAUDE_INSPECTION_INPUT)}),
 			}));
 			const draft = {
 				nodes: entries.map(describe),
@@ -959,12 +962,12 @@ export async function withChatCdpPage<T>(
 			if (!baseline.draft.emptyText || baseline.draft.pending || baseline.draft.cardCount || baseline.draft.fileSeen) {
 				trace.selectionReason = "composer_not_empty_or_idle";
 			} else if (eligible.length !== 1) {
-				trace.selectionReason = eligible.length ? "ambiguous_composer_inputs" : "no_eligible_composer_input";
+				trace.selectionReason = eligible.length ? "ambiguous_file_upload_inputs" : "file_upload_input_missing";
 			} else if (eligible[0].fileCount !== 0) {
-				trace.selectionReason = "composer_file_input_not_empty";
+				trace.selectionReason = "file_upload_input_not_empty";
 			} else {
 				trace.selectedInput = eligible[0].index;
-				trace.selectionReason = "single_empty_enabled_composer_input";
+				trace.selectionReason = "single_empty_file_upload_input";
 			}
 			if (trace.selectedInput === null) return failed("attachment_unconfirmed");
 			after = null;
