@@ -198,7 +198,7 @@ function matchesPastedLineCount(turn: Turn, expected: number): boolean {
 type Turn = {
 	key: string; position: number; text: string; complete: boolean;
 	transcriptTurnKey?: string | null;
-	chatgptTranscript?: true;
+	chatgptTranscript?: "full" | "collapsed";
 	attachments?: ClaudeChip[];
 	code?: string[];
 	links?: [string, string][];
@@ -611,9 +611,16 @@ export function chatDom(
 				const contentSelector = role === "assistant" ? ".markdown" : "[data-accepted-prompt-id]";
 				let content = (node.querySelector(contentSelector) ?? node) as HTMLElement;
 				const screenReaderLabel = '[class*="sr-only"]';
-				if (content.querySelector(screenReaderLabel)) {
-					// Exclude transcript labels without changing the page being observed.
+				const toggleSelector = 'button, [role="button"], summary';
+				const toggleIndex = role === "user"
+					? Array.from(content.querySelectorAll(toggleSelector)).findIndex((toggle) =>
+						visible(toggle) && (toggle.textContent?.trim() || toggle.getAttribute("aria-label")) === "Show more")
+					: -1;
+				const collapsed = toggleIndex >= 0;
+				if (collapsed || content.querySelector(screenReaderLabel)) {
+					// Exclude transcript controls and labels without changing the observed page.
 					content = content.cloneNode(true) as HTMLElement;
+					if (collapsed) content.querySelectorAll(toggleSelector)[toggleIndex]?.remove();
 					content.querySelectorAll(screenReaderLabel).forEach((label) => label.remove());
 				}
 				unique.set(chatgpt.key, {
@@ -623,7 +630,7 @@ export function chatDom(
 					complete: role === "assistant" && (
 						chatgpt.state === "complete" || (chatgpt.state === null && !stopVisible)
 					),
-					...(role === "user" && { chatgptTranscript: true as const }),
+					...(role === "user" && { chatgptTranscript: collapsed ? "collapsed" : "full" }),
 				});
 				continue;
 			}
@@ -835,8 +842,16 @@ function matchesEcho(snapshot: ChatSnapshot, turn: Turn, expected: string): bool
 		}
 	}
 	if (snapshot.superhuman) return normalizeSuperhumanEcho(received) === normalizeSuperhumanEcho(expected);
+	if (turn.chatgptTranscript) {
+		const echo = normalizePrompt(received);
+		const prompt = normalizePrompt(expected);
+		if (turn.chatgptTranscript === "full") return echo === prompt;
+		// Only bridge-tagged prompts have an identity that can bind a partial echo.
+		const header = /^\[from [^·\]]+ · [\w.-]+ · \d+\]>/.exec(prompt)?.[0];
+		return Boolean(header && echo.startsWith(header) && prompt.startsWith(echo) &&
+			echo.length >= Math.min(prompt.length, 2_000));
+	}
 	if (received === expected) return true;
-	if (turn.chatgptTranscript) return normalizePrompt(received) === normalizePrompt(expected);
 	if (!snapshot.claude && !snapshot.dots) return false;
 	// Claude can omit the prompt file's final line ending from the echoed turn.
 	if (snapshot.claude && received === expected.replace(/\r?\n$/, "")) return true;

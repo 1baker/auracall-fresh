@@ -137,6 +137,60 @@ test.each([
 	});
 });
 
+const gradingHeader = "[from claude · fixture-request.123 · 0]>";
+const gradingPrompt = `${gradingHeader} ${"Synthetic grading text. ".repeat(110)}Final paragraph.`;
+const gradingPrefix = gradingPrompt.slice(0, 2_200);
+
+test.each([
+	{ scenario: "matching collapsed prefix", prompt: gradingPrompt, echo: gradingPrefix, control: "button", sent: true },
+	{ scenario: "different request ID", prompt: gradingPrompt, echo: gradingPrefix.replace(".123", ".456"), control: "button", sent: false },
+	{ scenario: "diverging text", prompt: gradingPrompt, echo: gradingPrefix.replace("Synthetic", "Different"), control: "role", sent: false },
+	{ scenario: "too short", prompt: gradingPrompt, echo: gradingPrefix.slice(0, 1_999), control: "button", sent: false },
+	{ scenario: "short uncollapsed echo", prompt: "Short fixture prompt", echo: "Short fixture prompt", control: null, sent: true },
+])("ChatGPT checks $scenario before confirming a transcript echo", async ({ prompt, echo, control, sent }) => {
+	const { document } = parseHTML(`
+		<main></main>
+		<form><div id="prompt-textarea" contenteditable="true"></div><button aria-label="Send"></button></form>
+	`);
+	const main = element(document, "main");
+	const composer = element(document, "#prompt-textarea");
+	const observe = async () => snapshotChat(document, () => true, "document");
+	const click = vi.fn();
+	let now = 0;
+	const timing = {
+		now: () => now,
+		pause: async () => { now += 250; },
+		timeoutMs: 1_000,
+		stableMs: 250,
+	};
+	const page = {
+		observe,
+		type: async (value: string) => { composer.textContent = value; },
+		dispatch: async () => {
+			composer.textContent = "";
+			main.innerHTML = chatGptTranscriptPair("new", "complete", echo, "Final reply");
+			if (!control) return;
+			const toggle = document.createElement(control === "button" ? "button" : "span");
+			if (control === "role") toggle.setAttribute("role", "button");
+			toggle.textContent = "Show more";
+			toggle.addEventListener("click", click);
+			element(main, "[data-accepted-prompt-id]").append(toggle);
+		},
+		screenshot: async () => "transcript-fixture.png",
+	};
+	const result = await sendChat(page, prompt, timing);
+	expect(result).toMatchObject(sent
+		? { state: "sent", userKey: "new:user" }
+		: { state: "uncertain", reason: "send_unconfirmed", predicates: { fresh_user_echo: false } });
+	if (result.state === "sent") {
+		expect(await waitChat(page, result, timing)).toMatchObject({ state: "done", text: "Final reply" });
+	}
+	if (control) {
+		expect(element(main, "button, [role=button]").textContent).toBe("Show more");
+	}
+	expect(click).not.toHaveBeenCalled();
+});
+
 test("ChatGPT suggestion decoration leaves an otherwise empty composer empty", () => {
 	const { document } = parseHTML(`
 		<div id="prompt-textarea" class="ProseMirror" contenteditable="true">
