@@ -2409,6 +2409,76 @@ test.each(["hidden", "hydrated"] as const)("bound ChatGPT send preflight with a 
 	}
 });
 
+test.each(["collapsed viewport", "zero editor rect", "late collapse", "collapsed new target"] as const)(
+	"ChatGPT send refuses a %s before touching the composer",
+	async (scenario) => {
+		const home = mkdtempSync(join(tmpdir(), "chat-cdp-viewport-"));
+		vi.stubEnv("HOME", home);
+		const prompt = join(home, "prompt.txt");
+		writeFileSync(prompt, "Reply OK");
+		const path = "/c/viewport-fixture";
+		const location = new URL(path, tab.url);
+		const { document } = parseHTML(
+			'<main role="region" aria-label="Conversation"></main>' +
+			'<form data-chatgpt-composer><div class="ProseMirror" role="textbox" contenteditable="true"></div>' +
+			'<button aria-label="Send">Send</button></form>',
+		);
+		const composer = document.querySelector<HTMLElement>('[role="textbox"]')!;
+		const send = document.querySelector("button")!;
+		const focus = vi.fn();
+		const insertText = vi.fn();
+		const execCommand = vi.fn();
+		const dispatchKeyEvent = vi.fn();
+		const click = vi.fn();
+		const screenshot = vi.fn();
+		const bringToFront = vi.fn();
+		const navigate = vi.fn().mockResolvedValue({ errorText: "Fixture refuses navigation" });
+		composer.focus = focus;
+		document.execCommand = execCommand;
+		send.click = click;
+		if (scenario !== "late collapse") composer.textContent = "Existing draft";
+		const initialDraft = composer.innerHTML;
+		let collapsed = false;
+		Object.defineProperty(document, "visibilityState", { value: "visible" });
+		for (const node of document.querySelectorAll("*")) {
+			node.getBoundingClientRect = vi.fn(() => ({
+				width: node === composer && scenario === "zero editor rect" ? 0 : 10,
+				height: 10,
+			})) as unknown as typeof node.getBoundingClientRect;
+		}
+		cdp.list.mockResolvedValue([{ ...tab, url: location.href }]);
+		cdp.attach.mockResolvedValue({
+			close: vi.fn().mockResolvedValue(undefined),
+			Page: { bringToFront, navigate, captureScreenshot: screenshot },
+			Input: { insertText, dispatchKeyEvent },
+			Runtime: { evaluate: async ({ expression }: { expression: string }) => {
+				if (scenario === "late collapse" && expression.includes("Composer changed")) collapsed = true;
+				return { result: { value: runInNewContext(expression, {
+					document, location, performance: { timeOrigin: 123 },
+					innerWidth: scenario === "collapsed viewport" || scenario === "collapsed new target" ? 1 : 1440,
+					innerHeight: scenario === "late collapse" && collapsed ? 1 : 900,
+					getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+				}) } };
+			} },
+		});
+		try {
+			const result = await runChatCdpFixture([
+				"send", "--tab=retained", "--prompt-file", prompt,
+				...(scenario === "collapsed new target" ? ["--target=new"] : ["--expected-path", path]),
+			], undefined, "failure");
+			expect(result).toMatchObject({ state: "failed", reason: "viewport_collapsed", cleared: false });
+			expect(composer.innerHTML).toBe(initialDraft);
+			expect(bringToFront).toHaveBeenCalledTimes(scenario === "late collapse" ? 1 : 0);
+			for (const effect of [focus, insertText, execCommand, dispatchKeyEvent, click, screenshot, navigate]) {
+				expect(effect).not.toHaveBeenCalled();
+			}
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	},
+	15_000,
+);
+
 test("inspect-attachment refuses the hub tab before CDP access", async () => {
 	const { home } = sharedTabFixture();
 	try {
