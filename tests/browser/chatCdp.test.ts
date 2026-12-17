@@ -23,6 +23,185 @@ function fixture(name: string) {
 	return { document, visible };
 }
 
+function chatGptTranscriptPair(key: string, state: string, user: string, assistant: string) {
+	return `
+		<div data-turn-key="${key}">
+			<div data-talvt-turn-state="${state}">
+				<div data-turn-transcript="live">
+					<div data-transcript-key="user-message-${key}-0"><span class="sr-only">You said:</span><div class="group/user-message" data-accepted-prompt-id="${key}">${user}</div></div>
+					<div data-transcript-key="assistant-message-0"><span class="sr-only">ChatGPT said:</span><div class="markdown"><span class="sr-only">ChatGPT said:</span>${assistant}</div></div>
+				</div>
+			</div>
+		</div>`;
+}
+
+test("ChatGPT discovers both transcript roles with stable distinct IDs", () => {
+	const { document } = parseHTML(`<main>${chatGptTranscriptPair("pair", "complete", "Question", "Answer")}</main>`);
+	expect(snapshotChat(document, () => true, "document")).toMatchObject({
+		busy: false,
+		users: [{ key: "pair:user", position: 0, text: "Question" }],
+		assistants: [{ key: "pair:assistant", position: 1, text: "Answer", complete: true }],
+	});
+});
+
+test("ChatGPT transcript rows without content wrappers omit screen-reader labels without changing the DOM", () => {
+	const { document } = parseHTML(`
+		<div data-turn-key="pair" data-talvt-turn-state="complete">
+			<div data-turn-transcript="live">
+				<div data-transcript-key="user-message-pair-0"><span class="sr-only">You said:</span>Question</div>
+				<div data-transcript-key="assistant-message-0"><span class="sr-only">ChatGPT said:</span>Answer</div>
+			</div>
+		</div>
+	`);
+	expect(snapshotChat(document, () => true, "document")).toMatchObject({
+		users: [{ text: "Question" }],
+		assistants: [{ text: "Answer" }],
+	});
+	expect(Array.from(document.querySelectorAll(".sr-only"), (node) => node.textContent)).toEqual([
+		"You said:", "ChatGPT said:",
+	]);
+});
+
+test("ChatGPT falls back to legacy role markup", () => {
+	const { document } = parseHTML(`
+		<article data-message-author-role="user" data-message-id="u">Question</article>
+		<article data-message-author-role="assistant" data-message-id="a" data-message-status="finished_successfully">Answer</article>
+	`);
+	expect(snapshotChat(document, () => true, "document")).toMatchObject({
+		users: [{ key: "u", text: "Question" }],
+		assistants: [{ key: "a", text: "Answer", complete: true }],
+	});
+});
+
+test.each([
+	{ scenario: "fresh matching echo", echo: "  New   question ", sent: true },
+	{ scenario: "fresh mismatching echo", echo: "Different question", sent: false },
+	{ scenario: "stale matching echo", echo: null, sent: false },
+])("ChatGPT transcript confirmation handles $scenario", async ({ echo, sent }) => {
+	const { document } = parseHTML(`
+		<main>${chatGptTranscriptPair("prior", "complete", "New question", "Previous answer")}</main>
+		<form><div id="prompt-textarea" contenteditable="true"></div><button aria-label="Send"></button></form>
+	`);
+	const main = element(document, "main");
+	const composer = element(document, "#prompt-textarea");
+	const button = element(document, "button");
+	const observe = async () => snapshotChat(document, () => true, "document");
+	const page = {
+		observe,
+		type: async (prompt: string) => { composer.textContent = prompt; },
+		dispatch: async () => {
+			composer.textContent = "";
+			if (echo !== null) main.insertAdjacentHTML("beforeend", chatGptTranscriptPair("new", "in_progress", echo, "Partial"));
+		},
+		screenshot: async () => "transcript-fixture.png",
+	};
+	let now = 0;
+	const timing = {
+		now: () => now,
+		pause: async () => { now += 250; },
+		timeoutMs: 1_500,
+		stableMs: 250,
+	};
+	const result = await sendChat(page, "New question", timing);
+	if (!sent) {
+		expect(result).toMatchObject({
+			state: "uncertain", reason: "send_unconfirmed",
+			predicates: { prompt_matches: echo === null, fresh_user_echo: false },
+		});
+		return;
+	}
+
+	expect(result).toMatchObject({ state: "sent", userKey: "new:user", baselineAssistantKeys: ["prior:assistant"] });
+	if (result.state !== "sent") throw Error("Expected confirmation");
+	expect(await observe()).toMatchObject({
+		busy: true,
+		assistants: [
+			{ key: "prior:assistant", complete: true },
+			{ key: "new:assistant", complete: false },
+		],
+	});
+	expect(await waitChat(page, result, timing)).toMatchObject({ state: "uncertain", reason: "wait_timeout" });
+
+	const state = element(main, '[data-turn-key="new"] [data-talvt-turn-state]');
+	state.setAttribute("data-talvt-turn-state", "complete");
+	element(state, ".markdown").innerHTML = '<span class="sr-only">ChatGPT said:</span>Final answer';
+	button.setAttribute("aria-label", "Stop");
+	expect(await observe()).toMatchObject({ busy: true });
+	button.setAttribute("aria-label", "Send");
+	expect(await waitChat(page, result, timing)).toEqual({
+		state: "done", userKey: "new:user", assistantKey: "new:assistant", text: "Final answer",
+	});
+	expect(await readChatTurns(page, "new:user", "assistant", timing)).toEqual({
+		turns: [{ id: "new:assistant", role: "assistant", text: "Final answer", complete: true }],
+		cursor: "new:assistant",
+	});
+});
+
+const gradingHeader = "[from claude · fixture-request.123 · 0]";
+const gradingLines = [
+	"Synthetic grading text. ".repeat(80).trimEnd(),
+	"More synthetic grading text. ".repeat(80).trimEnd(),
+	"Final paragraph.",
+].map((line) => `> ${line}`);
+const gradingPrompt = `${gradingHeader}\n${gradingLines.join("\n")}`;
+const gradingPrefix = `${gradingHeader}${gradingLines.join("\n")}`.slice(0, 2_600);
+
+test.each([
+	{ scenario: "matching collapsed prefix", prompt: gradingPrompt, echo: gradingPrefix, control: "button", sent: true },
+	{ scenario: "different request ID", prompt: gradingPrompt, echo: gradingPrefix.replace(".123", ".456"), control: "button", sent: false },
+	{ scenario: "diverging text", prompt: gradingPrompt, echo: gradingPrefix.replace("Synthetic", "Different"), control: "role", sent: false },
+	{ scenario: "too short", prompt: gradingPrompt, echo: gradingPrefix.slice(0, 2_200), control: "button", sent: false },
+	{ scenario: "short uncollapsed echo", prompt: "Short fixture prompt", echo: "Short fixture prompt", control: null, sent: true },
+])("ChatGPT checks $scenario before confirming a transcript echo", async ({ prompt, echo, control, sent }) => {
+	const { document } = parseHTML(`
+		<main></main>
+		<form><div id="prompt-textarea" contenteditable="true"></div><button aria-label="Send"></button></form>
+	`);
+	const main = element(document, "main");
+	const composer = element(document, "#prompt-textarea");
+	const observe = async () => snapshotChat(document, () => true, "document");
+	const click = vi.fn();
+	let now = 0;
+	const timing = {
+		now: () => now,
+		pause: async () => { now += 250; },
+		timeoutMs: 1_000,
+		stableMs: 250,
+	};
+	const page = {
+		observe,
+		type: async (value: string) => {
+			composer.replaceChildren(...value.split("\n").map((line) => {
+				const paragraph = document.createElement("p");
+				paragraph.textContent = line;
+				return paragraph;
+			}));
+		},
+		dispatch: async () => {
+			composer.textContent = "";
+			main.innerHTML = chatGptTranscriptPair("new", "complete", echo, "Final reply");
+			if (!control) return;
+			const toggle = document.createElement(control === "button" ? "button" : "span");
+			if (control === "role") toggle.setAttribute("role", "button");
+			toggle.textContent = "Show more";
+			toggle.addEventListener("click", click);
+			element(main, "[data-accepted-prompt-id]").append(toggle);
+		},
+		screenshot: async () => "transcript-fixture.png",
+	};
+	const result = await sendChat(page, prompt, timing);
+	expect(result).toMatchObject(sent
+		? { state: "sent", userKey: "new:user" }
+		: { state: "uncertain", reason: "send_unconfirmed", predicates: { fresh_user_echo: false } });
+	if (result.state === "sent") {
+		expect(await waitChat(page, result, timing)).toMatchObject({ state: "done", text: "Final reply" });
+	}
+	if (control) {
+		expect(element(main, "button, [role=button]").textContent).toBe("Show more");
+	}
+	expect(click).not.toHaveBeenCalled();
+});
+
 test("ChatGPT suggestion decoration leaves an otherwise empty composer empty", () => {
 	const { document } = parseHTML(`
 		<div id="prompt-textarea" class="ProseMirror" contenteditable="true">
