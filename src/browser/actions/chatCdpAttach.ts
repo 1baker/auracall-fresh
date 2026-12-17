@@ -12,6 +12,7 @@ import {
 	CLAUDE_MODELS,
 	type ChatCdpProvider,
 	type EffortResult,
+	type EffortPredicate,
 	type ModelStep,
 	chatDom,
 	chatReadiness,
@@ -237,7 +238,7 @@ export async function withChatCdpPage<T>(
 	};
 	type Point = { x: number; y: number };
 	const mouseMove = (point: Point) => command(() => client.Input.dispatchMouseEvent({ type: "mouseMoved", ...point }));
-	const mouseGesture = async (start: Point, end?: Point, hoverMs = 0) => {
+	const mouseGesture = async (start: Point, end?: Point, hoverMs = 0, intermediate = true) => {
 		await mouseMove(start);
 		if (hoverMs) await delay(hoverMs);
 		await command(() => client.Input.dispatchMouseEvent({
@@ -245,7 +246,7 @@ export async function withChatCdpPage<T>(
 		}));
 		try {
 			if (end) {
-				for (const fraction of [0.5, 1]) {
+				for (const fraction of intermediate ? [0.5, 1] : [1]) {
 					await command(() => client.Input.dispatchMouseEvent({
 						type: "mouseMoved", x: start.x + (end.x - start.x) * fraction,
 						y: start.y + (end.y - start.y) * fraction, button: "left", buttons: 1,
@@ -267,14 +268,21 @@ export async function withChatCdpPage<T>(
 		};
 	`;
 	let effortUrl: string | undefined;
+	const evaluateEffort = async <R>(body: string, scanner?: string): Promise<R> => {
+		const result = await evaluate<R | "route_changed">(body, scanner);
+		if (result === "route_changed") throw new ChatCdpTargetChanged();
+		return result;
+	};
 	// Bind effort proof to the URL as well as the document. ChatGPT changes
 	// conversation routes without replacing the document.
+	let effortSelection: { range: number; index: number; label: string | null } | undefined;
 	const effort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode, probe) => {
+		if (mode === "set") effortSelection = undefined;
 		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : undefined;
 		const guard = `
 			if (identity !== ${JSON.stringify(originalDocument)} ||
 				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
-				throw Error("Effort target changed");
+				return "route_changed";
 		`;
 		const controls = `
 			const buttons = [...document.querySelectorAll('button[aria-label="Select ChatGPT model"][aria-haspopup="menu"]')].filter(visible);
@@ -289,19 +297,21 @@ export async function withChatCdpPage<T>(
 		let buttonEnabled = false;
 		let snapshot = {
 			expanded: false, sliderFound: false, value: null as number | null,
-			proven: false, locked: false, limited: false, start: null as Point | null, end: null as Point | null,
+			range: null as number | null, targetIndex: null as number | null, targetLabel: null as string | null,
+			predicate: null as EffortPredicate | null, proven: false, locked: false, limited: false, start: null as Point | null, end: null as Point | null,
 		};
 		const report = () => probe?.({
 			mode, sessionFound, buttonVisible, buttonEnabled,
 			expanded: snapshot.expanded, sliderFound: snapshot.sliderFound, value: snapshot.value,
 			positionMatched: snapshot.proven, locked: snapshot.locked, branch,
 		});
-		const fail = (path: string, reason: NonNullable<EffortResult["reason"]> = "effort_unconfirmed"): EffortResult => {
+		const fail = (predicate: EffortPredicate, reason: NonNullable<EffortResult["reason"]> = "effort_unconfirmed",
+			path: string = predicate): EffortResult => {
 			branch = path;
-			return { reason };
+			return { reason, predicate };
 		};
 		try {
-			const opening = await evaluate<{ url: string; composerFocused: boolean; buttonVisible: boolean; buttonEnabled: boolean; openAt: Point | null }>(`
+			const opening = await evaluateEffort<{ url: string; composerFocused: boolean; buttonVisible: boolean; buttonEnabled: boolean; openAt: Point | null }>(`
 				${guard}
 				${controls}
 				const buttonEnabled = Boolean(button && !button.disabled && button.getAttribute("aria-disabled") !== "true");
@@ -323,9 +333,9 @@ export async function withChatCdpPage<T>(
 			if (mode === "set") effortUrl = session.url;
 			if (opening.openAt) await mouseGesture(opening.openAt);
 			const scan = async () => {
-				snapshot = await evaluate<typeof snapshot>(`
+				snapshot = await evaluateEffort<typeof snapshot>(`
 				${guard}
-				if (location.href !== ${JSON.stringify(session?.url)}) throw Error("Effort menu moved");
+				if (location.href !== ${JSON.stringify(session?.url)}) return "route_changed";
 				${controls}
 				const popupSelector = '[data-radix-popper-content-wrapper], [role="menu"]';
 				const controlledId = button?.getAttribute("aria-controls");
@@ -341,36 +351,66 @@ export async function withChatCdpPage<T>(
 						getComputedStyle(node).visibility === "visible" && getComputedStyle(node).display !== "none"))
 					: [];
 				const slider = sliders.length === 1 ? sliders[0] : null;
-				const popup = slider?.closest("[data-radix-popper-content-wrapper]") ??
-					popovers.find(node => slider && node.contains(slider));
+				const owner = popovers.find(node => slider && node.contains(slider));
+				const popup = slider?.closest("[data-radix-popper-content-wrapper]") ?? owner;
 				const disabled = node => node.matches('[disabled], [aria-disabled="true"], [data-disabled]');
-				const locked = Boolean(slider && (disabled(slider) ||
-					[...popup.querySelectorAll('[data-value="${target}"]')].some(node => visible(node) && disabled(node))));
+				const max = slider?.getAttribute("aria-valuemax");
+				const range = slider?.getAttribute("aria-valuemin") === "0" && (max === "4" || max === "5") ? Number(max) : null;
 				const raw = slider?.getAttribute("aria-valuenow") ?? "";
-				const value = /^[0-4]$/.test(raw) && slider.getAttribute("aria-valuemin") === "0" &&
-					slider.getAttribute("aria-valuemax") === "4" ? Number(raw) : null;
-				const labels = [...popup?.querySelectorAll("*") ?? []].filter(node =>
+				const value = range !== null && /^[0-5]$/.test(raw) && Number(raw) <= range ? Number(raw) : null;
+				const labels = [...(range === 5 ? owner : popup)?.querySelectorAll("*") ?? []].filter(node =>
 					visible(node) && (node.getAttribute("role") === "status" || !node.children.length));
-				const limited = ${target === 4} && labels.some(node =>
-					/^Usage limit reached\\b/i.test((node.textContent ?? "").trim()));
-				const positions = new Set(labels.flatMap(node => {
-					const match = (node.textContent ?? "").trim().match(/(?:^|[,\\s])([1-5])\\s+of\\s+5(?:$|[.!?](?:\\s|$))/i);
-					return match ? [Number(match[1])] : [];
-				}));
+				const text = node => (node.textContent ?? "").trim();
+				const rows = labels.flatMap(node => {
+					const label = text(node);
+					const match = label.match(/(?:^|[,\\s])([0-9])\\s+of\\s+([0-9])(?:$|[.!?](?:\\s|$))/i);
+					return match ? [{ ordinal: Number(match[1]), count: Number(match[2]),
+						label: label.slice(0, match.index).replace(/,?\\s*$/, "").trim().toLowerCase() }] : [];
+				});
+				const positions = new Set(rows.map(row => row.ordinal));
+				const stops = range === 5 ? [...owner.querySelectorAll("[data-value]")].filter(node =>
+					visible(node) && /^[0-5]$/.test(node.getAttribute("data-value") ?? "")) : [];
+				const indexOf = node => Number(node.getAttribute("data-value"));
+				const labelOf = node => text(node).toLowerCase();
+				const requested = ${target};
+				const semantic = range === 5 && ${mode === "set" || mode === "verify"};
+				const candidates = stops.filter(node => {
+					if (semantic && requested === 3) return ["extra high", "heavy"].includes(labelOf(node));
+					if (semantic && requested === 4) return labelOf(node) === "max";
+					return indexOf(node) === requested;
+				});
+				const stop = candidates.length === 1 ? candidates[0] : null;
+				const targetIndex = range === 5 ? (stop ? indexOf(stop) : null) : requested;
+				const targetLabel = stop ? labelOf(stop) : null;
+				const selected = stops.filter(node => indexOf(node) === value);
+				const selectedLabels = new Set(rows.map(row => row.label));
+				let predicate = null;
+				if (range === null) predicate = "slider_range";
+				else if (value === null) predicate = "slider_value";
+				else if (positions.size === 0) predicate = "ordinal_missing";
+				else if (positions.size !== 1 || !positions.has(value + 1) ||
+					rows.some(row => row.count !== range + 1)) predicate = "ordinal_mismatch";
+				else if (range === 5 && (targetIndex === null || !targetLabel || targetLabel === "pro" ||
+					stops.filter(node => indexOf(node) === targetIndex).length !== 1 ||
+					selected.length !== 1 || !labelOf(selected[0]) ||
+					selectedLabels.size !== 1 || !selectedLabels.has(labelOf(selected[0])))) predicate = "label_mismatch";
+				const locked = Boolean(slider && (disabled(slider) ||
+					[...popup.querySelectorAll('[data-value="' + targetIndex + '"]')].some(node => visible(node) && disabled(node))));
+				const limited = requested === 4 && labels.some(node => /^Usage limit reached\\b/i.test(text(node)));
 				${pointHelper}
 				const thumb = slider?.getBoundingClientRect();
 				const track = slider?.parentElement?.closest('[data-orientation="horizontal"]');
 				const rail = track?.getBoundingClientRect();
 				let start = null, end = null;
-				if (value !== null && rail?.width > (thumb?.width ?? 0) && rail.height > 0) {
+				if (value !== null && targetIndex !== null && rail?.width > (thumb?.width ?? 0) && rail.height > 0) {
 					const y = rail.top + rail.height / 2;
 					const xAt = index => rail.left + Math.max(0.5, Math.min(rail.width - 0.5,
-						rail.width * (getComputedStyle(track).direction === "rtl" ? 4 - index : index) / 4));
+						rail.width * (getComputedStyle(track).direction === "rtl" ? range - index : index) / range));
 					start = center(slider) ?? { x: xAt(value), y };
-					end = { x: xAt(${target}), y };
+					end = { x: xAt(targetIndex), y };
 				}
-				return { expanded, sliderFound: Boolean(slider), value, proven: value !== null && positions.size === 1 && positions.has(value + 1),
-					locked, limited, start, end };
+				return { expanded, sliderFound: Boolean(slider), value, range, targetIndex, targetLabel,
+					predicate, proven: predicate === null, locked, limited, start, end };
 			`, "() => null");
 				return snapshot;
 			};
@@ -383,52 +423,70 @@ export async function withChatCdpPage<T>(
 				return current;
 			};
 			const apply = async (): Promise<EffortResult> => {
-				let current = await sample(mode === "verify" ? target : undefined);
+				const current = await sample(mode === "verify" ? effortSelection?.index : undefined);
 				if (!current.sliderFound) return fail(current.expanded ? "slider_missing" : "menu_not_expanded",
 					mode === "set" ? "effort_unavailable" : "effort_unconfirmed");
-				if (current.value === null) return fail("invalid_slider_value");
-				if (!current.proven) return fail("position_unconfirmed");
-				if (mode === "verify" && current.value !== target) return fail("effort_changed");
-				if (current.value !== target) {
+				if (current.predicate) return fail(current.predicate);
+				const { range, targetIndex, targetLabel } = current;
+				if (range === null || targetIndex === null || current.value === null) return fail("slider_value");
+				const unchangedTarget = (next: typeof snapshot) =>
+					next.range === range && next.targetIndex === targetIndex && next.targetLabel === targetLabel;
+				if (effortSelection && mode !== "set" && range !== effortSelection.range) return fail("slider_range");
+				if (mode === "verify" && (!effortSelection || targetIndex !== effortSelection.index || targetLabel !== effortSelection.label))
+					return fail("label_mismatch");
+				if (mode === "verify" && current.value !== targetIndex) return fail("selection_changed");
+				if (range === 5 && current.locked)
+					return current.limited ? fail("usage_limited", "effort_limited") : fail("locked", "effort_unavailable");
+				let confirmed = current;
+				if (current.value !== targetIndex) {
 					if (!current.start || !current.end) return fail("slider_geometry_unconfirmed");
-					if (mode === "set") previous = current.value;
-					await mouseGesture(current.start, current.end);
-					const next = await sample(target);
-					if (next.value === current.value && next.locked) {
-						return next.limited ? fail("usage_limit", "effort_limited") : fail("target_locked", "effort_unavailable");
+					if (mode === "set") {
+						previous = current.value;
+						effortSelection = { range, index: targetIndex, label: targetLabel };
 					}
-					if (!next.proven || next.value !== target) return fail("drag_unconfirmed");
-					current = next;
+					// Avoid a midway pointer sample on a different six-stop detent.
+					await mouseGesture(current.start, current.end, 0, range === 4);
+					confirmed = await sample(targetIndex);
+					if (confirmed.locked && (range === 5 || confirmed.value === current.value)) {
+						return confirmed.limited ? fail("usage_limited", "effort_limited", "usage_limit") :
+							fail("locked", "effort_unavailable", "target_locked");
+					}
+					if (!confirmed.sliderFound) return fail("slider_missing");
+					if (confirmed.predicate) return fail(confirmed.predicate);
+					if (!unchangedTarget(confirmed)) return fail("label_mismatch");
+					if (confirmed.value !== targetIndex) return fail("selection_changed", "effort_unconfirmed", "drag_unconfirmed");
 				}
-				if (current.value !== target) return fail("target_unconfirmed");
-				if (current.limited && (mode === "set" || mode === "verify")) return fail("usage_limit", "effort_limited");
+				if (confirmed.limited && (mode === "set" || mode === "verify")) return fail("usage_limited", "effort_limited", "usage_limit");
+				if (mode === "set") effortSelection = { range, index: targetIndex, label: targetLabel };
 				branch = "confirmed";
 				return {};
 			};
 			result = await apply();
-		} catch {
-			result = { reason: "effort_unconfirmed" };
+		} catch (error) {
+			result = fail(error instanceof ChatCdpTargetChanged ? "route_changed" : "evaluation_failed");
 		}
 		if (session) {
 			try {
-				const closeAt = await evaluate<Point | null>(`
+				const closeAt = await evaluateEffort<Point | null>(`
 					${guard}
 					${controls}
-					if (location.href !== ${JSON.stringify(session.url)} || !button) throw Error("Effort menu moved");
+					if (location.href !== ${JSON.stringify(session.url)}) return "route_changed";
+					if (!button) throw Error("Effort menu missing");
 					${pointHelper}
 					return button.getAttribute("aria-expanded") === "true" ? center(button) : null;
 				`, "() => null");
 				if (closeAt) await mouseGesture(closeAt);
-				await evaluate(`
+				await evaluateEffort(`
 					${guard}
 					${controls}
-					if (location.href !== ${JSON.stringify(session.url)} || !button ||
+					if (location.href !== ${JSON.stringify(session.url)}) return "route_changed";
+					if (!button ||
 						button.getAttribute("aria-expanded") === "true") throw Error("Effort menu remains open");
 					if (${session.composerFocused}) dom.composer?.focus();
 					return true;
 				`);
-			} catch {
-				if (!result.reason) result = fail("menu_close_unconfirmed");
+			} catch (error) {
+				if (!result.reason) result = fail(error instanceof ChatCdpTargetChanged ? "route_changed" : "menu_close_unconfirmed");
 			}
 		}
 		report();
@@ -563,13 +621,13 @@ export async function withChatCdpPage<T>(
 	const claudeLevels = ["Extra", "Low", "Medium", "High", "Max"] as const;
 	const claudeEffort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode) => {
 		const targetLabel = claudeLevels[target];
-		if (!targetLabel || targetLabel === "Max") return { reason: "effort_unavailable" };
+		if (!targetLabel || targetLabel === "Max") return { reason: "effort_unavailable", predicate: "unsupported_level" };
 		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : mode === "set" ? modelUrl : undefined;
-		const scan = () => evaluate<{ url: string; value: number; button: Point | null;
+		const scan = () => evaluateEffort<{ url: string; value: number; button: Point | null;
 			submenu: Point | null; option: Point | null }>(`
 			if (identity !== ${JSON.stringify(originalDocument)} ||
 				(${JSON.stringify(expectedUrl)} !== undefined && location.href !== ${JSON.stringify(expectedUrl)}))
-				throw Error("Effort target changed");
+				return "route_changed";
 			${pointHelper}
 			${claudeControls}
 			const value = ${JSON.stringify(claudeLevels)}.indexOf(effortLabel);
@@ -583,7 +641,7 @@ export async function withChatCdpPage<T>(
 		const ready = async (predicate: (state: Awaited<ReturnType<typeof scan>>) => boolean, url: string) => {
 			for (let attempt = 0; attempt <= 5; attempt++) {
 				const state = await scan();
-				if (state.url !== url) throw Error("Effort menu moved");
+				if (state.url !== url) throw new ChatCdpTargetChanged();
 				if (predicate(state)) return state;
 				if (attempt < 5) await delay(50);
 			}
@@ -592,24 +650,30 @@ export async function withChatCdpPage<T>(
 		try {
 			const state = await scan();
 			const { url, value, button } = state;
-			if (!button || value < 0) return { reason: mode === "set" ? "effort_unavailable" : "effort_unconfirmed" };
-			if (mode === "verify") return value === target ? {} : { reason: "effort_unconfirmed" };
+			if (!button || value < 0) return {
+				reason: mode === "set" ? "effort_unavailable" : "effort_unconfirmed",
+				predicate: button ? "label_mismatch" : "button_missing",
+			};
+			if (mode === "verify") return value === target ? {} : { reason: "effort_unconfirmed", predicate: "selection_changed" };
 			if (mode === "set") effortUrl = url;
 			if (value === target) return {};
 			if (!state.submenu && !state.option) await mouseGesture(button);
 			const menu = await ready(current => Boolean(current.submenu || current.option), url);
-			if (!menu) return { reason: "effort_unavailable" };
+			if (!menu) return { reason: "effort_unavailable", predicate: "menu_not_expanded" };
 			if (!menu.option && menu.submenu) {
 				await mouseMove(menu.submenu);
 			}
 			const options = await ready(current => Boolean(current.option), url);
-			if (!options?.option) return { reason: "effort_unavailable" };
+			if (!options?.option) return { reason: "effort_unavailable", predicate: "label_mismatch" };
 			if (mode === "set") previous = value;
 			await mouseGesture(options.option);
 			return await ready(current => current.value === target && !current.submenu && !current.option, url)
-				? { previous } : { previous, reason: "effort_unconfirmed" };
-		} catch {
-			return { previous, reason: "effort_unconfirmed" };
+				? { previous } : { previous, reason: "effort_unconfirmed", predicate: "selection_changed" };
+		} catch (error) {
+			return {
+				previous, reason: "effort_unconfirmed",
+				predicate: error instanceof ChatCdpTargetChanged ? "route_changed" : "evaluation_failed",
+			};
 		}
 	};
 	const page: AttachedChatPage = {

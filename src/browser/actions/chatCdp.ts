@@ -163,7 +163,12 @@ export const CLAUDE_MODELS = {
 export type EffortFailure = "effort_unavailable" | "effort_unconfirmed" | "effort_limited";
 type ModelFailure = "model_unavailable" | "model_unconfirmed";
 export type ModelStep = "button" | "menu_open" | "more" | "item";
-export type EffortResult = { reason?: EffortFailure; previous?: number };
+export type EffortPredicate =
+	| "button_missing" | "button_disabled_or_ambiguous" | "menu_not_expanded" | "slider_missing"
+	| "slider_range" | "slider_value" | "ordinal_missing" | "ordinal_mismatch" | "label_mismatch"
+	| "selection_changed" | "route_changed" | "locked" | "usage_limited"
+	| "unsupported_level" | "slider_geometry_unconfirmed" | "menu_close_unconfirmed" | "evaluation_failed";
+export type EffortResult = { reason?: EffortFailure; previous?: number; predicate?: EffortPredicate };
 export type EffortMode = "set" | "verify" | "restore" | "rollback";
 export type EffortProbe = {
 	mode: EffortMode;
@@ -248,9 +253,16 @@ type ApprovalFailure = {
 };
 type WaitResult = (DoneChat | Failure | ApprovalFailure | WaitTimeout) & { approval_mode?: string | null };
 type WaitTimeout = { state: "uncertain"; reason: "wait_timeout"; screenshotPath: null };
+type ComposerMismatch = {
+	expected_length: number;
+	observed_length: number;
+	offset: number;
+	expected_code_point: number | "eof";
+	observed_code_point: number | "eof";
+};
 type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
 	reason: FailureReason | "send_not_ready" | EffortFailure | ModelFailure;
-})) & { composer_left_text: boolean; cleared: boolean; visibility: ChatVisibility | null };
+})) & { composer_left_text: boolean; cleared: boolean; visibility: ChatVisibility | null; composer_mismatch?: ComposerMismatch; effort_predicate?: EffortPredicate };
 const SEND_READINESS_MS = 30_000;
 const GO_CONFIRMATION_MS = 30_000;
 const GO_POLL_MS = 250;
@@ -383,7 +395,17 @@ export function chatDom(
 		if (node.tagName === "TEXTAREA") return (node as HTMLTextAreaElement).value;
 		const paragraphs = Array.from(node.children);
 		if (paragraphs.length && paragraphs.every((child) => child.tagName === "P")) {
-			return paragraphs.map((child) => child.textContent ?? "").join("\n");
+			if (!transcript) return paragraphs.map((child) => child.textContent ?? "").join("\n");
+			const inlineText = (part: Node): string => {
+				if (part.nodeType === 3) return part.nodeValue ?? "";
+				if (part.nodeName === "BR") return "\n";
+				return Array.from(part.childNodes, inlineText).join("");
+			};
+			return paragraphs.map((paragraph) => {
+				const parts = Array.from(paragraph.childNodes);
+				// An empty ProseMirror paragraph can contain a single placeholder break.
+				return parts.length === 1 && parts[0]?.nodeName === "BR" ? "" : inlineText(paragraph);
+			}).join("\n");
 		}
 		return node.innerText ?? node.textContent ?? "";
 	};
@@ -606,6 +628,14 @@ export async function sendChat(
 	if (!model && target === undefined) return sendChatOnce(page, prompt, timing);
 	const probe = (detail: EffortProbe) => timing.trace?.("effort_probe", undefined, detail);
 	let modelStep: ModelStep | undefined;
+	let effortPredicate: EffortPredicate | undefined;
+	const proveEffort = async (index: number, document: string, mode: "set" | "verify"): Promise<EffortResult> => {
+		const proof = await page.effort?.(index, document, mode, probe).catch(() => ({
+			reason: "effort_unconfirmed", predicate: "evaluation_failed",
+		} as const)) ?? { reason: "effort_unavailable", predicate: "slider_missing" };
+		if (proof.reason) effortPredicate = proof.predicate ?? "evaluation_failed";
+		return proof;
+	};
 	let restoreEffort: ((mode: EffortMode) => Promise<EffortResult>) | undefined;
 	let restoreModel: ((mode: EffortMode) => Promise<{ reason?: ModelFailure }>) | undefined;
 	const result = await sendChatOnce(page, prompt, timing, {
@@ -625,8 +655,7 @@ export async function sendChat(
 				timing.trace?.("model_set");
 			}
 			if (target === undefined) return;
-			const outcome = await page.effort?.(target, document, "set", probe);
-			if (!outcome) return "effort_unavailable";
+			const outcome = await proveEffort(target, document, "set");
 			const previous = outcome.previous;
 			if (previous !== undefined && previous !== EFFORT_INDEX.max && timing.effortRestore !== false) {
 				restoreEffort = (mode) => page.effort!(previous, document, mode, probe);
@@ -642,7 +671,7 @@ export async function sendChat(
 		},
 		verify: async (document) => {
 			if (target !== undefined) {
-				const reason = (await page.effort!(target, document, "verify", probe)).reason;
+				const reason = (await proveEffort(target, document, "verify")).reason;
 				if (reason) return reason;
 			}
 			if (model) {
@@ -657,6 +686,7 @@ export async function sendChat(
 	const modelRestored = await restoreModel?.(mode).then(({ reason }) => !reason, () => false);
 	return {
 		...result,
+		...(effortPredicate && { effort_predicate: effortPredicate }),
 		...(result.state === "failed" && result.reason === "model_unavailable" && modelStep
 			? { model_step: modelStep } : {}),
 		...(restored === undefined ? {} : { effort_restored: restored }),
@@ -674,6 +704,7 @@ async function sendChatOnce(
 	},
 ): Promise<SentChat | SendFailure> {
 	let dispatchedVisibility: ChatVisibility | undefined;
+	let composerMismatch: ComposerMismatch | undefined;
 	let typedIn: string | undefined;
 	let lastSnapshot: ChatSnapshot | undefined;
 	let goBaseline: SuperhumanSendBaseline | undefined;
@@ -707,7 +738,7 @@ async function sendChatOnce(
 		}
 		timing.trace?.(reason);
 		timing.trace?.("failed", receipt.visibility ?? undefined);
-		return { state: "failed", reason, ...receipt };
+		return { state: "failed", reason, ...receipt, ...(composerMismatch && { composer_mismatch: composerMismatch }) };
 	};
 	try {
 		timing.trace?.("observing");
@@ -752,7 +783,21 @@ async function sendChatOnce(
 				predicates = { ...chatReadiness(typed), user_turn_count_increased: typed.users.length > before.users.length };
 				return finish("send_unconfirmed");
 			}
-			if (typed.composer !== prompt) return finish("composer_mismatch");
+			if (typed.composer !== prompt) {
+				if (!typed.superhuman) {
+					const observed = typed.composer ?? "";
+					let offset = 0;
+					while (offset < Math.min(prompt.length, observed.length) && prompt[offset] === observed[offset]) offset++;
+					composerMismatch = {
+						expected_length: prompt.length,
+						observed_length: observed.length,
+						offset,
+						expected_code_point: prompt.codePointAt(offset) ?? "eof",
+						observed_code_point: observed.codePointAt(offset) ?? "eof",
+					};
+				}
+				return finish("composer_mismatch");
+			}
 			// A temporarily unmounted Send button does not authorize Enter.
 			if (typed.action !== "enter") needsButton = true;
 			if (
