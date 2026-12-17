@@ -222,6 +222,30 @@ test("ChatGPT keeps typed text beside either kind of decoration and across parag
 	expect(composer.querySelectorAll(".ProseMirror-widget, [contenteditable=false]")).toHaveLength(2);
 });
 
+test("ChatGPT observes the reported composer structure with a long quoted draft", () => {
+	const { document } = parseHTML(`
+		<main role="region" aria-label="Conversation"></main>
+		<div data-virtualkeyboard><div data-composer-markdown>
+			<form data-chatgpt-composer>
+				<div class="ProseMirror" role="textbox" aria-label="Ask ChatGPT" contenteditable="true"></div>
+				<button aria-label="Send">Send</button>
+			</form>
+		</div></div>
+	`);
+	const composer = element(document, ".ProseMirror");
+	const paragraphs = Array.from({ length: 25 }, (_, index) =>
+		`> Synthetic paragraph ${index}: ${"x".repeat(980)}`);
+	for (const content of paragraphs) {
+		const paragraph = document.createElement("p");
+		paragraph.textContent = content;
+		composer.append(paragraph);
+	}
+	const before = composer.outerHTML;
+	const observed = snapshotChat(document, () => true, "fixture-document");
+	expect(observed.composer).toBe(paragraphs.join("\n"));
+	expect(composer.outerHTML).toBe(before);
+});
+
 test("ChatGPT treats the plain placeholder paragraph as empty", () => {
 	const { document } = parseHTML(
 		'<div id="prompt-textarea" class="ProseMirror" contenteditable="true">' +

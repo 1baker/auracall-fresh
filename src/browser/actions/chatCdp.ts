@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { lstat, mkdir, readdir, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { isAnswerNowPlaceholderText } from "./assistantResponse.js";
 
 type ChatDomSelectors = {
@@ -203,11 +206,23 @@ type Turn = {
 	code?: string[];
 	links?: [string, string][];
 };
+type ComposerTextDiagnostic = {
+	text_branch: "no_composer" | "textarea" | "paragraphs" | "fallback";
+	paragraph_count: number;
+	child_tags: string[];
+};
+type ComposerDiagnostic = ComposerTextDiagnostic & {
+	editors: number;
+	regions: number;
+	composer_null: boolean;
+};
+
 export type ChatSnapshot = {
 	document: string;
 	visibility: ChatVisibility;
 	dots: boolean;
 	composer: string | null;
+	composerDiagnostic?: ComposerDiagnostic;
 	action: Action | null;
 	users: Turn[];
 	assistants: Turn[];
@@ -546,8 +561,15 @@ export function chatDom(
 					node.matches(selectors.dots.busy) ||
 					Array.from(node.querySelectorAll(selectors.dots.busy)).some(visible),
 			));
-	const text = (node: HTMLElement) => {
-		if (node.tagName === "TEXTAREA") return (node as HTMLTextAreaElement).value;
+	const composerDiagnostic: ComposerDiagnostic = {
+		editors: editors.length, regions: regions.length, composer_null: composer === null,
+		text_branch: "no_composer", paragraph_count: 0, child_tags: [],
+	};
+	const text = (node: HTMLElement, diagnostic?: ComposerTextDiagnostic) => {
+		if (node.tagName === "TEXTAREA") {
+			if (diagnostic) diagnostic.text_branch = "textarea";
+			return (node as HTMLTextAreaElement).value;
+		}
 		if (!transcript && !superhuman && !dots && node.matches('.ProseMirror[contenteditable="true"]')) {
 			const decoration = '.ProseMirror-widget, [contenteditable="false"]';
 			if (node.querySelector(decoration)) {
@@ -557,7 +579,14 @@ export function chatDom(
 			}
 		}
 		const paragraphs = Array.from(node.children);
-		if (paragraphs.length && paragraphs.every((child) => child.tagName === "P")) {
+		const allParagraphs = paragraphs.length > 0 && paragraphs.every((child) => child.tagName === "P");
+		if (diagnostic) {
+			diagnostic.text_branch = allParagraphs ? "paragraphs" : "fallback";
+			diagnostic.paragraph_count = paragraphs.filter(({ tagName }) => tagName === "P").length;
+			const tags = new Set(["P", "DIV", "SPAN", "BR", "BLOCKQUOTE", "PRE", "UL", "OL", "LI", "H1", "H2", "H3", "TABLE", "HR"]);
+			diagnostic.child_tags = [...new Set(paragraphs.map(({ tagName }) => tags.has(tagName) ? tagName : "OTHER"))];
+		}
+		if (allParagraphs) {
 			if (!transcript) return paragraphs.map((child) => child.textContent ?? "").join("\n");
 			const inlineText = (part: Node): string => {
 				if (part.nodeType === 3) return part.nodeValue ?? "";
@@ -572,7 +601,7 @@ export function chatDom(
 		}
 		return node.innerText ?? node.textContent ?? "";
 	};
-	const composerText = composer ? text(composer) : null;
+	const composerText = composer ? text(composer, composerDiagnostic) : null;
 	const idleSend = buttons.length === 1 && !send && composerText === "";
 	const goEchoText = (node: HTMLElement): string => {
 		const hiddenLabel = ".origin-sr-only";
@@ -754,6 +783,7 @@ export function chatDom(
 	}
 	return {
 		composer,
+		composerDiagnostic,
 		claudeComposerScope,
 		claudeAttachmentNodes,
 		send,
@@ -787,6 +817,42 @@ export function snapshotChat(
 	provider: ChatCdpProvider = "chatgpt",
 ): ChatSnapshot {
 	return { ...chatDom(document, visible, CHAT_CDP_PROVIDERS[provider].selectors, dots).snapshot, document: identity };
+}
+
+async function writeComposerDiagnostic(before: ChatSnapshot, observed: ChatSnapshot, mismatch: ComposerMismatch) {
+	const diagnostic = observed.composerDiagnostic;
+	if (!diagnostic) return;
+	const directory = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "chat-cdp", "diag");
+	await mkdir(directory, { recursive: true, mode: 0o700 });
+	const permissions = await lstat(directory);
+	if (!permissions.isDirectory() || (permissions.mode & 0o777) !== 0o700) return;
+	const hash = (identity: string) => createHash("sha256").update(identity).digest("hex");
+	const data = JSON.stringify({
+		editors: diagnostic.editors,
+		regions: diagnostic.regions,
+		composer_null: diagnostic.composer_null,
+		text_branch: diagnostic.text_branch,
+		paragraph_count: diagnostic.paragraph_count,
+		child_tags: diagnostic.child_tags,
+		expected_length: mismatch.expected_length,
+		observed_length: mismatch.observed_length,
+		baseline_document_sha256: hash(before.document),
+		observed_document_sha256: hash(observed.document),
+	});
+	const timestamp = Date.now();
+	for (let offset = 0; offset <= 20; offset++) {
+		const filename = `${new Date(timestamp + offset).toISOString()}-composer_mismatch.json`;
+		try {
+			await writeFile(join(directory, filename), data, { mode: 0o600, flag: "wx" });
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
+	const files = (await readdir(directory, { withFileTypes: true }))
+		.filter(file => file.isFile() && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z-composer_mismatch\.json$/.test(file.name))
+		.map(file => file.name).sort().reverse();
+	await Promise.allSettled(files.slice(20).map(file => unlink(join(directory, file))));
 }
 
 async function evidence(page: ChatPage): Promise<string | null> {
@@ -1093,7 +1159,9 @@ async function sendChatOnce(
 						observed_code_point: observed.codePointAt(offset) ?? "eof",
 					};
 				}
-				return finish("composer_mismatch");
+				const failure = await finish("composer_mismatch");
+				if (composerMismatch) await writeComposerDiagnostic(before, typed, composerMismatch).catch(() => undefined);
+				return failure;
 			}
 			if (attachment && !matchesClaudeAttachment(typed.draftAttachments, attachment)) {
 				const left = readinessDeadline - timing.now();

@@ -11,6 +11,12 @@ High or Heavy) or `max` (Max) request without opening the picker.
 The CLI checks the effort again on the same document and route before
 dispatch. Other labels use the existing popup checks.
 
+On a ChatGPT `composer_mismatch`, chat-cdp attempts to write a private
+diagnostic under `${XDG_STATE_HOME:-~/.local/state}/chat-cdp/diag/`.
+The file records editor structure, lengths and document identity hashes.
+It contains no draft text, and the directory retains the newest 20
+mismatch files.
+
 Commands that attach to a tab resolve the Agent Browser session in
 `CHAT_CDP_SESSION` (default `chromiumq-2`). The CLI reads the existing browser
 inventory and requires a single session match before checking the CDP target.
