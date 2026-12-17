@@ -5,6 +5,12 @@ The effort default, `current`, keeps the current effort. Explicit
 levels use the normal ChatGPT composer's five- or six-position slider. Project
 and dots composers may have no effort control.
 
+For 6.3 Astra, one visible, enabled, closed composer model trigger with
+the exact model and effort label can confirm an explicit `heavy` (Extra
+High or Heavy) or `max` (Max) request without opening the picker.
+The CLI checks the effort again on the same document and route before
+dispatch. Other labels use the existing popup checks.
+
 Commands that attach to a tab resolve the Agent Browser session in
 `CHAT_CDP_SESSION` (default `chromiumq-2`). The CLI reads the existing browser
 inventory and requires a single session match before checking the CDP target.

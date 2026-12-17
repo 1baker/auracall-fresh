@@ -1935,6 +1935,11 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 
 test.each([
 	{ scenario: "CLI reports composer mismatch without draft text", cli: true, mismatch: true, current: true, start: 2, moves: [], final: 2, reason: "composer_mismatch" },
+	{ scenario: "closed Astra Extra High already proves Heavy", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, start: 3, moves: [], restore: false, final: 3 },
+	{ scenario: "closed Astra Max already proves Max", astra: true, max: true, closedPill: "Max", inertPicker: true, start: 4, moves: [], restore: false, final: 4 },
+	{ scenario: "closed Astra High uses the popup for Heavy", astra: true, heavy: true, closedPill: "High", start: 2, moves: [1], restore: false, final: 3 },
+	{ scenario: "closed Astra Extra High loses proof after typing", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, changedPill: true, start: 3, moves: [], final: 3, reason: "effort_unconfirmed", predicate: "menu_not_expanded" },
+	{ scenario: "closed Astra Extra High cannot prove a changed route", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, navigate: true, start: 3, moves: [], final: 3, reason: "effort_unconfirmed", predicate: "route_changed" },
 	{ scenario: "Astra merged picker proves Heavy", astra: true, heavy: true, start: 2, moves: [1], restore: false, final: 3 },
 	{ scenario: "Astra hidden slider without aria-controls", astra: true, heavy: true, uncontrolled: true, start: 2, moves: [1], restore: false, final: 3 },
 	{ scenario: "Astra refuses mismatched selected stop count", astra: true, heavy: true, wrongOrdinal: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "ordinal_mismatch" },
@@ -2063,6 +2068,7 @@ test.each([
 		slider.setAttribute("style", "transform: translateX(-50%)");
 	}
 	show(fixture.start ?? 4);
+	if (fixture.closedPill) button.textContent = "6.3 Astra " + fixture.closedPill;
 	if (fixture.quota) popup.querySelector("p")!.textContent = "Usage limit reached";
 	if (fixture.locked && !fixture.astra) {
 		const tick = document.createElement("button");
@@ -2077,6 +2083,7 @@ test.each([
 	if (fixture.missing) slider.remove();
 	let opensAt = 0;
 	let hidesAt = 0;
+	const pickerClicks = vi.fn();
 
 	const typed = vi.fn();
 	const submitted = vi.fn();
@@ -2125,6 +2132,7 @@ test.each([
 				composer.textContent = fixture.mismatch ? "Reply NO" : text;
 				if (fixture.reset || fixture.navigate) show(fixture.start ?? 4);
 				if (fixture.changedLabel) effortLabel.textContent = "Pro";
+				if (fixture.changedPill) button.textContent = "6.3 Astra High";
 				if (fixture.ordinalChanges) stops[0]!.setAttribute("data-selected", "false");
 				if (fixture.navigate) location = new URL("/c/fixture-other", tab.url);
 			},
@@ -2142,6 +2150,8 @@ test.each([
 					const start = pressedAt as number;
 					pressedAt = undefined;
 					if (movedTo === undefined) {
+						pickerClicks();
+						if (fixture.inertPicker) return;
 						const wasOpen = button.getAttribute("aria-expanded") === "true";
 						if (wasOpen && fixture.delayedClose) {
 							button.setAttribute("aria-expanded", "false");
@@ -2233,10 +2243,10 @@ test.each([
 		expect(submitted).not.toHaveBeenCalled();
 		if (fixture.predicate) expect(result).toMatchObject({ effort_predicate: fixture.predicate });
 		if (fixture.reset && !fixture.astra) expect(result).toMatchObject({ cleared: true, composer_left_text: false, effort_restored: true });
-		if (fixture.navigate) expect(result.effort_restored).toBe(false);
-		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel || fixture.ordinalChanges ? 1 : 0);
+		if (fixture.navigate && !fixture.closedPill) expect(result.effort_restored).toBe(false);
+		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel || fixture.changedPill || fixture.ordinalChanges ? 1 : 0);
 	} else {
-		expect(result).toMatchObject({ state: "sent" });
+		expect(result, JSON.stringify(result)).toMatchObject({ state: "sent" });
 		expect(submitted).toHaveBeenCalledTimes(1);
 		if (!fixture.current) {
 			expect(trace).toContain("effort_set");
@@ -2247,6 +2257,19 @@ test.each([
 			expect(result.effort_restored).toBe(!fixture.restoreFails);
 		}
 	}
+	if (fixture.inertPicker && !fixture.reason) {
+		expect(pickerClicks).not.toHaveBeenCalled();
+		expect(probes).toMatchObject([
+			{ mode: "set", branch: "effort_already_set" },
+			{ mode: "verify", branch: "effort_already_set" },
+		]);
+	}
+
+	if (fixture.closedPill === "High") {
+		expect(pickerClicks).toHaveBeenCalled();
+		expect(probes).toMatchObject([{ branch: "confirmed" }, { branch: "confirmed" }]);
+	}
+
 	if (fixture.live) {
 		expect(probes).toEqual([
 			{ mode: "set", sessionFound: true, buttonVisible: true, buttonEnabled: true, expanded: true,

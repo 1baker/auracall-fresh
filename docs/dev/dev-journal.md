@@ -1,3 +1,7 @@
+## 2026-12-17 · ChatGPT closed Astra effort proof
+
+The base CDP fixture reproduced `effort_unavailable/menu_not_expanded` with a closed 6.3 Astra Extra High pill and an inert menu gesture. The guarded effort probe now reports `effort_already_set` when a unique closed composer trigger proves the requested effort, then rechecks before dispatch.
+
 ## 2026-12-17 · #2294 ChatGPT rescan
 
 Synthetic CDP fixtures exercise transcript reappearance after one reload, prompt and reply binding, and read failures. The fixtures record input calls and expect zero.
