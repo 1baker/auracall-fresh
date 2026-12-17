@@ -1936,6 +1936,9 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 test.each([
 	{ scenario: "CLI reports composer mismatch without draft text", cli: true, mismatch: true, current: true, start: 2, moves: [], final: 2, reason: "composer_mismatch" },
 	{ scenario: "closed Astra Extra High already proves Heavy", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, start: 3, moves: [], restore: false, final: 3 },
+	{ scenario: "closed Astra restores focus before a long draft", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, longDraft: true, start: 3, moves: [], restore: false, final: 3 },
+	{ scenario: "closed Astra clears an exact draft with stale rendered text", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, longDraft: true, staleDraft: true, start: 3, moves: [], final: 3, reason: "composer_mismatch" },
+	{ scenario: "closed Astra reports an unconfirmed stale draft", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, longDraft: true, staleDraft: true, editedDraft: true, start: 3, moves: [], final: 3, reason: "composer_mismatch" },
 	{ scenario: "closed Astra Max already proves Max", astra: true, max: true, closedPill: "Max", inertPicker: true, start: 4, moves: [], restore: false, final: 4 },
 	{ scenario: "closed Astra High uses the popup for Heavy", astra: true, heavy: true, closedPill: "High", start: 2, moves: [1], restore: false, final: 3 },
 	{ scenario: "closed Astra Extra High loses proof after typing", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, changedPill: true, start: 3, moves: [], final: 3, reason: "effort_unconfirmed", predicate: "menu_not_expanded" },
@@ -1993,7 +1996,15 @@ test.each([
 	const conversation = document.querySelector("main")!;
 	const active = (node: Element) => Object.defineProperty(document, "activeElement", { configurable: true, value: node });
 	Object.defineProperty(document, "visibilityState", { value: "visible" });
-	composer.focus = () => active(composer);
+	let focusCalls = 0;
+	composer.focus = () => {
+		focusCalls++;
+		active(composer);
+	};
+	const prompt = fixture.longDraft
+		? "[" + ("Synthetic paragraph. ".repeat(50) + "\n\n").repeat(25).slice(0, 25_051)
+		: "Reply OK";
+	if (fixture.longDraft) active(composer);
 	slider.focus = () => active(slider);
 	const toggle = (open: boolean) => {
 		button.setAttribute("aria-expanded", String(open));
@@ -2129,7 +2140,13 @@ test.each([
 		Input: {
 			insertText: async ({ text }: { text: string }) => {
 				typed();
-				composer.textContent = fixture.mismatch ? "Reply NO" : text;
+				composer.textContent = fixture.editedDraft ? "Edited draft" : fixture.mismatch ? "Reply NO" : text;
+				// Model an editor whose rendered text stays stale until focus was
+				// restored before insertion. The full draft is still in the DOM.
+				if (fixture.longDraft || fixture.staleDraft) {
+					const stale = fixture.staleDraft || focusCalls < 2;
+					Object.defineProperty(composer, "innerText", { configurable: true, get: () => stale ? "" : composer.textContent });
+				}
 				if (fixture.reset || fixture.navigate) show(fixture.start ?? 4);
 				if (fixture.changedLabel) effortLabel.textContent = "Pro";
 				if (fixture.changedPill) button.textContent = "6.3 Astra High";
@@ -2181,7 +2198,10 @@ test.each([
 				expect(document.activeElement).toBe(composer);
 				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? String(fixture.start ?? 4) : fixture.max ? "4" : fixture.heavy ? "3" : "2");
 				composer.textContent = "";
-				conversation.innerHTML = '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
+				conversation.innerHTML = '<section data-turn-key="sent"><div data-user-message-bubble="true"></div></section>';
+				const bubble = conversation.querySelector("[data-user-message-bubble]")!;
+				bubble.textContent = prompt;
+				if (fixture.longDraft) Object.defineProperty(bubble, "innerText", { value: prompt });
 			},
 		},
 	});
@@ -2210,7 +2230,7 @@ test.each([
 		return;
 	}
 	const sendWithAdapter = () => withChatCdpPage({ port: 9333, target: "current", activateForMenus: "background" in fixture }, (page) =>
-		sendChat(page, "Reply OK", {
+		sendChat(page, prompt, {
 			now: () => performance.now(), timeoutMs: 100, pause: async () => {}, trace: (stage, _visibility, detail) => {
 				trace.push(stage);
 				if (stage === "effort_probe" && detail) probes.push(detail);
@@ -2244,7 +2264,7 @@ test.each([
 		if (fixture.predicate) expect(result).toMatchObject({ effort_predicate: fixture.predicate });
 		if (fixture.reset && !fixture.astra) expect(result).toMatchObject({ cleared: true, composer_left_text: false, effort_restored: true });
 		if (fixture.navigate && !fixture.closedPill) expect(result.effort_restored).toBe(false);
-		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel || fixture.changedPill || fixture.ordinalChanges ? 1 : 0);
+		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel || fixture.changedPill || fixture.ordinalChanges || fixture.staleDraft ? 1 : 0);
 	} else {
 		expect(result, JSON.stringify(result)).toMatchObject({ state: "sent" });
 		expect(submitted).toHaveBeenCalledTimes(1);
@@ -2257,6 +2277,19 @@ test.each([
 			expect(result.effort_restored).toBe(!fixture.restoreFails);
 		}
 	}
+	if (fixture.staleDraft) {
+		expect(result).toMatchObject({
+			composer_mismatch: { expected_length: 25_052, observed_length: 0 },
+			cleared: !fixture.editedDraft,
+			composer_left_text: Boolean(fixture.editedDraft),
+		});
+		expect(composer.textContent).toBe(fixture.editedDraft ? "Edited draft" : "");
+	}
+	if (fixture.changedPill) {
+		expect(result).toMatchObject({ cleared: true, composer_left_text: false });
+		expect(composer.textContent).toBe("");
+	}
+
 	if (fixture.inertPicker && !fixture.reason) {
 		expect(pickerClicks).not.toHaveBeenCalled();
 		expect(probes).toMatchObject([

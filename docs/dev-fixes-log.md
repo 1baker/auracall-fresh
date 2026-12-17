@@ -1,3 +1,7 @@
+## 2026-12-17 · ChatGPT composer cleanup after effort proof
+
+Use the same guarded composer focus restoration for closed-pill proof and popup verification. If rendered text is stale and empty, cleanup may clear the exact inserted text from a text-only editor on the same document and bound route. Keep edited drafts and report when cleanup cannot be confirmed.
+
 ## 2026-12-17 · ChatGPT effort confirmation with a closed Astra picker
 
 A closed 6.3 Astra pill can prove Heavy or Max when the visible model and exact effort label match. Keep slider verification for other labels. Synthetic CDP tests cover the inert picker, High-to-Heavy popup selection, label drift and route changes.

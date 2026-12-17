@@ -1,3 +1,7 @@
+## 2026-12-17 · #2301 composer focus and cleanup
+
+A synthetic stale editor fixture reproduced the 25,052-character composer mismatch and false empty-draft receipt. The closed Astra effort path now shares popup focus restoration. Cleanup can clear an exact text-only draft despite stale rendered text, and reports unconfirmed cleanup when draft ownership cannot be established.
+
 ## 2026-12-17 · ChatGPT closed Astra effort proof
 
 The base CDP fixture reproduced `effort_unavailable/menu_not_expanded` with a closed 6.3 Astra Extra High pill and an inert menu gesture. The guarded effort probe now reports `effort_already_set` when a unique closed composer trigger proves the requested effort, then rechecks before dispatch.

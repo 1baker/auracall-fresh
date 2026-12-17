@@ -419,15 +419,7 @@ export async function withChatCdpPage<T>(
 			}
 			session = opening;
 			if (mode === "set") effortUrl = session.url;
-			if (opening.alreadySet) {
-				if (mode === "set") closedEffortIndex = target;
-				snapshot.value = target;
-				snapshot.proven = true;
-				branch = "effort_already_set";
-				report();
-				return {};
-			}
-			if (opening.openAt) await mouseGesture(opening.openAt);
+			if (!opening.alreadySet && opening.openAt) await mouseGesture(opening.openAt);
 			const scan = async () => {
 				snapshot = await evaluateEffort<typeof snapshot>(`
 				${guard}
@@ -507,6 +499,13 @@ export async function withChatCdpPage<T>(
 				return current;
 			};
 			const apply = async (): Promise<EffortResult> => {
+				if (opening.alreadySet) {
+					if (mode === "set") closedEffortIndex = target;
+					snapshot.value = target;
+					snapshot.proven = true;
+					branch = "effort_already_set";
+					return {};
+				}
 				if (mode === "inspect") {
 					const read = () => evaluateEffort<EffortInspection | null>(`
 						${guard}
@@ -1353,9 +1352,15 @@ export async function withChatCdpPage<T>(
 		clearPrompt: (prompt, originalDocument) => evaluate<boolean>(`
 			const editor = dom.composer;
 			if (identity !== ${JSON.stringify(originalDocument)} || !editor ||
-				(${JSON.stringify(pasteUrl)} !== undefined && location.href !== ${JSON.stringify(pasteUrl)}) ||
-				(${JSON.stringify(pasteUrl)} !== undefined && (!${pasteProbe} || ${pasteProbe}.probe.interrupted)) ||
-				dom.snapshot.composer !== ${JSON.stringify(prompt)}) return false;
+				(${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)} !== undefined &&
+					location.href !== ${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)}) ||
+				(${JSON.stringify(pasteUrl)} !== undefined && (!${pasteProbe} || ${pasteProbe}.probe.interrupted))) return false;
+			const expected = ${JSON.stringify(prompt)};
+			// A stale rendered-text read can be empty while the exact inserted
+			// text is still in the editor. Do not infer ownership across elements.
+			const exactPlainDraft = ${provider === "chatgpt"} && dom.snapshot.composer === "" &&
+				!dom.snapshot.busy && editor.children.length === 0 && editor.textContent === expected;
+			if (dom.snapshot.composer !== expected && !exactPlainDraft) return false;
 			if (editor.tagName === "TEXTAREA") {
 				Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(editor, "");
 			} else {
