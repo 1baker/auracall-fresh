@@ -1,3 +1,7 @@
+## 2026-12-17 · ChatGPT composer decorations
+
+Synthetic DOM fixtures reproduce the blocked empty composer and check that real draft text beside a decoration and across paragraphs is preserved.
+
 ## 2026-12-17 · #2287 Superhuman echo confirmation
 
 Synthetic Go task and plain composer fixtures exercise fresh echo matching and different-prompt refusals after a single mocked dispatch. Live acceptance remains with the PM.
