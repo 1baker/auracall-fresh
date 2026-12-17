@@ -153,7 +153,11 @@ export class ClaudePasteGuardError extends Error {
 }
 
 export type ClaudeAttachment = { label: string; preview: string; lineCountText: string | null };
-type ClaudeChip = { name: string; pending: boolean; paste?: ClaudeAttachment };
+type ClaudeChip = { name: string; pending: boolean; paste?: ClaudeAttachment; pastedLines?: number };
+
+function claudePasteLines(prompt: string): string[] {
+	return prompt.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+}
 
 export function matchesClaudeAttachment(chips: ClaudeChip[] | undefined, expected: ClaudeAttachment): boolean {
 	return chips?.length === 1 && !chips[0]?.pending &&
@@ -166,7 +170,7 @@ export function verifyClaudePaste(prompt: string, snapshot: Pick<ChatSnapshot, "
 	const chip = chips?.[0];
 	if (!(snapshot.claudePasteReadiness?.composer_empty ?? snapshot.composer === "") ||
 		chips?.length !== 1 || !chip?.paste || chip.pending) return null;
-	const lines = prompt.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+	const lines = claudePasteLines(prompt);
 	const preview = lines.join(" ").replace(/\s+/g, " ").trim().slice(0, 240);
 	const expectedLabel = `Pasted text, ${lines.length} ${lines.length === 1 ? "line" : "lines"}`;
 	const { label, preview: observed, lineCountText } = chip.paste;
@@ -183,6 +187,11 @@ function pasteHash(attachment: ClaudeAttachment): string {
 function matchesPastedTurn(turn: Turn, expectedHash: string): boolean {
 	const chip = turn.attachments?.[0];
 	return turn.attachments?.length === 1 && Boolean(chip?.paste && !chip.pending && pasteHash(chip.paste) === expectedHash);
+}
+
+function matchesPastedLineCount(turn: Turn, expected: number): boolean {
+	const chip = turn.attachments?.[0];
+	return turn.attachments?.length === 1 && Boolean(chip && !chip.pending && chip.pastedLines === expected);
 }
 
 type Turn = {
@@ -348,6 +357,7 @@ export type SentChat = {
 	userText: string;
 	attachmentName?: string;
 	attachmentPasteHash?: string;
+	attachmentPasteLines?: number;
 };
 type WaitReceipt = Omit<SentChat, "visibility"> | (
 	{ state: "uncertain"; reason: "send_unconfirmed" } & SuperhumanSendBaseline
@@ -472,11 +482,20 @@ export function chatDom(
 				lineCountText: node.querySelector('[data-cds="Badge"] bdi')?.textContent?.trim() ?? null,
 			}
 			: undefined;
+		// A transcript thumbnail may expose just its badge, with no preview or text echo.
+		const lineLabel = !draft && node.matches('[data-testid="file-thumbnail"]')
+			? (node.querySelector('[data-cds="Badge"] bdi')?.textContent ??
+				node.getAttribute("aria-label") ?? node.textContent)?.trim()
+			: undefined;
+		const lineMatch = lineLabel?.match(/^Pasted · ([1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+) (line|lines)$/);
+		const pastedLines = lineMatch ? Number(lineMatch[1]!.replaceAll(",", "")) : undefined;
 		return {
 			name: (node.getAttribute("data-filename") ?? filename?.textContent ?? node.getAttribute("title") ?? "").trim(),
 			pending: node.matches('[aria-busy="true"], [data-state="pending"], [data-state="uploading"], [data-state="error"], [data-state="failed"]') ||
 				Boolean(node.querySelector('[aria-busy="true"], [role="progressbar"]')),
 			...(paste && { paste }),
+			...(pastedLines !== undefined && Number.isSafeInteger(pastedLines) &&
+				lineMatch?.[2] === (pastedLines === 1 ? "line" : "lines") && { pastedLines }),
 		};
 	};
 	const claudeAttachmentNodes = attachmentNodes(claudeComposerScope, true);
@@ -837,6 +856,7 @@ async function sendChatOnce(
 	let prompt = originalPrompt;
 	let attachment: ClaudeAttachment | undefined;
 	let attachmentPasteHash: string | undefined;
+	let attachmentPasteLines: number | undefined;
 	let pasteGuard: ClaudePasteGuard | undefined;
 	let needsAttachment = false;
 	let dispatchedVisibility: ChatVisibility | undefined;
@@ -919,6 +939,7 @@ async function sendChatOnce(
 				attachment = verifyClaudePaste(originalPrompt, pasted) ?? undefined;
 				if (!attachment) return finish("attachment_unconfirmed");
 				attachmentPasteHash = pasteHash(attachment);
+				attachmentPasteLines = claudePasteLines(originalPrompt).length;
 			} catch (error) {
 				if (error instanceof ClaudePasteGuardError) pasteGuard = error.guard;
 				return finish(error instanceof ChatCdpTargetChanged || pasteGuard?.reason === "target_changed"
@@ -1058,8 +1079,9 @@ async function sendChatOnce(
 				(current.claude === true && current.composer !== null && /^\n+$/.test(current.composer));
 			const go = current.superhuman;
 			const newest = go ? go.latestUser : current.users.at(-1);
-			const promptMatches = Boolean(newest && matchesEcho(current, newest, prompt) &&
-				(!attachmentPasteHash || matchesPastedTurn(newest, attachmentPasteHash)));
+			const promptMatches = Boolean(newest && (attachmentPasteLines !== undefined
+				? current.claude && matchesPastedLineCount(newest, attachmentPasteLines)
+				: matchesEcho(current, newest, prompt)));
 			const newUsers = current.users.filter(({ key }) => !priorUsers.includes(key));
 			const newGoUsers = go && goBaseline ? go.userCount - goBaseline.baselineUserCount : undefined;
 			const newUserCountAdmissible = newGoUsers !== undefined
@@ -1093,7 +1115,7 @@ async function sendChatOnce(
 			predicates.confirmation_within_deadline = timing.now() <= deadline;
 			if (!newUserCountAdmissible || !predicates.confirmation_within_deadline ||
 				!documentMatches || !conversationModeMatches) break;
-			if (composerEmpty && newest && hasEcho) {
+			if (newest && hasEcho && (attachmentPasteLines !== undefined || composerEmpty)) {
 				timing.trace?.("sent");
 				return {
 					state: "sent",
@@ -1102,7 +1124,7 @@ async function sendChatOnce(
 					userKey: newest.key,
 					action: ready.action,
 					userText: prompt,
-					...(attachmentPasteHash && { attachmentPasteHash }),
+					...(attachmentPasteHash && { attachmentPasteHash, attachmentPasteLines }),
 					baselineAssistantKeys: before.assistants.map(({ key }) => key),
 					...(!goBaseline && { predicates }),
 				};
@@ -1195,10 +1217,13 @@ export async function waitChat(
 				}
 				const attachmentName = sent.state === "sent" ? sent.attachmentName : undefined;
 				const attachmentPasteHash = sent.state === "sent" ? sent.attachmentPasteHash : undefined;
-				const matchesPrompt = user && matchesEcho(current, user, sent.userText) &&
+				const attachmentPasteLines = sent.state === "sent" ? sent.attachmentPasteLines : undefined;
+				const matchesPrompt = user && (attachmentPasteLines !== undefined
+					? current.claude && matchesPastedLineCount(user, attachmentPasteLines)
+					: matchesEcho(current, user, sent.userText) &&
 					(!attachmentName || (current.claude && user.attachments?.length === 1 &&
 						!user.attachments[0]?.pending && user.attachments[0]?.name === attachmentName)) &&
-					(!attachmentPasteHash || (current.claude && matchesPastedTurn(user, attachmentPasteHash)));
+					(!attachmentPasteHash || (current.claude && matchesPastedTurn(user, attachmentPasteHash))));
 				if (!user || user.key !== userKey || !matchesPrompt)
 					return failure(page, "turn_changed");
 				const followsUser = ({ key, position }: Turn) => position > user.position &&

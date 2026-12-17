@@ -674,6 +674,12 @@ test.each([
 	{ scenario: "hidden Send at dispatch", sendAtDispatch: "hidden", expected: "uncertain", sends: 0 },
 	{ scenario: "disabled Send at dispatch", sendAtDispatch: "disabled", expected: "uncertain", sends: 0 },
 	{ scenario: "card vanishes at dispatch", race: true, expected: "failed", sends: 0 },
+	{ scenario: "fresh keyed thumbnail confirms without a text echo", transcriptCard: "matching", multiline: true, expected: "sent", sends: 1 },
+	{ scenario: "fresh keyed thumbnail can render after its row", transcriptCard: "delayed", expected: "sent", sends: 1 },
+	{ scenario: "fresh keyed thumbnail with the wrong count stays uncertain", transcriptCard: "wrong", expected: "uncertain", sends: 1 },
+	{ scenario: "a baseline thumbnail cannot confirm a new cardless row", transcriptCard: "stale", expected: "uncertain", sends: 1 },
+	{ scenario: "a new row without a key stays uncertain", transcriptCard: "unkeyed", expected: "uncertain", sends: 1 },
+	{ scenario: "streaming without a fresh human row stays uncertain", transcriptCard: "streaming", expected: "uncertain", sends: 1 },
 	{ scenario: "echo lacks card", missingEcho: true, expected: "uncertain", sends: 1 },
 	{ scenario: "paste diagnostic", inspect: true, expected: "inspected", sends: 0 },
 	{ scenario: "paste diagnostic with a hidden disabled Send", inspect: true, hiddenDisabledSend: true, expected: "inspected", sends: 0 },
@@ -768,12 +774,41 @@ test.each([
 		composer.textContent = fixture.altered ? "Different instruction" : text;
 		send.removeAttribute("disabled");
 	});
+	const addTranscriptThumbnail = (parent: Element, label: string) => {
+		const thumbnail = document.createElement("div");
+		thumbnail.setAttribute("data-testid", "file-thumbnail");
+		thumbnail.textContent = label;
+		parent.append(thumbnail);
+	};
+	const matchingBadge = cardLabel.replace("Pasted text,", "Pasted ·");
+	if (fixture.transcriptCard === "stale") {
+		transcript.innerHTML = `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"></article>`;
+		addTranscriptThumbnail(transcript.querySelector("article")!, matchingBadge);
+	}
+	let delayedHuman: Element | undefined;
 	const sendClick = vi.fn(() => {
-		transcript.innerHTML = `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-testid="user-message"></div></article>`;
-		transcript.querySelector('[data-testid="user-message"]')!.textContent = composer.textContent;
+		if (fixture.transcriptCard === "streaming") {
+			transcript.innerHTML = '<article data-transcript-row="true" data-perf-row="assistant" data-of="assistant" data-perf-row-streaming="true"><div data-testid="assistant-message" data-is-streaming="true"></div></article>';
+		} else if (fixture.transcriptCard === "stale") {
+			transcript.insertAdjacentHTML("beforeend", '<article data-transcript-row="true" data-perf-row="human" data-of="new-human"></article>');
+		} else {
+			const key = fixture.transcriptCard === "unkeyed" ? "" : `data-of="${claudeUserId}"`;
+			transcript.innerHTML = `<article data-transcript-row="true" data-perf-row="human" ${key}></article>`;
+			const human = transcript.querySelector("article")!;
+			if (!fixture.transcriptCard) {
+				const echo = document.createElement("div");
+				echo.setAttribute("data-testid", "user-message");
+				echo.textContent = composer.textContent;
+				human.append(echo);
+				if (!fixture.short && !fixture.missingEcho) addCard(human);
+			} else if (fixture.transcriptCard === "delayed") {
+				delayedHuman = human;
+			} else {
+				addTranscriptThumbnail(human, fixture.transcriptCard === "wrong" ? "Pasted · 2 lines" : matchingBadge);
+			}
+		}
 		composer.textContent = "";
 		for (const card of cards) card.remove();
-		if (!fixture.short && !fixture.missingEcho) addCard(transcript.querySelector("article")!);
 	});
 	send.click = sendClick;
 	const upload = vi.fn();
@@ -872,13 +907,31 @@ test.each([
 		return;
 	}
 	let elapsed = 0;
-	const timing = { now: () => elapsed, pause: async () => { elapsed += 1_000; }, timeoutMs: 1_000 };
+	const timing = { now: () => elapsed, pause: async () => {
+		elapsed += 1_000;
+		if (delayedHuman) {
+			addTranscriptThumbnail(delayedHuman, matchingBadge);
+			delayedHuman = undefined;
+		}
+	}, timeoutMs: 1_000 };
 	const result = await withChatCdpPage({ port: 9333, target: "current", tabId: tab.id }, async page => {
 		const receipt = await sendChat(page, prompt, timing);
 		if (receipt.state === "sent" && !fixture.short) {
 			expect(receipt).toMatchObject({ userText: instruction, attachmentPasteHash: expect.stringMatching(/^[a-f0-9]{64}$/) });
 			expect(JSON.stringify(receipt)).not.toContain(expectedPreview);
-			transcript.querySelector("[data-cds='MessageAttachmentsQuote']")?.remove();
+			if (fixture.transcriptCard === "matching") {
+				send.setAttribute("disabled", "");
+				const reply = document.createElement("article");
+				reply.setAttribute("data-transcript-row", "true");
+				reply.setAttribute("data-perf-row", "assistant");
+				reply.setAttribute("data-of", "synthetic-reply");
+				reply.innerHTML = '<div data-testid="assistant-message" data-is-streaming="false"><div data-cds="Prose">Synthetic reply.</div></div>';
+				transcript.append(reply);
+				expect(receipt).toMatchObject({ userKey: claudeUserId, attachmentPasteLines: 5 });
+				expect(await waitChat(page, receipt, { ...timing, timeoutMs: 3_000, stableMs: 1_000 }))
+					.toMatchObject({ state: "done", userKey: claudeUserId, assistantKey: "synthetic-reply", text: "Synthetic reply." });
+			}
+			transcript.querySelector('[data-testid="file-thumbnail"]')?.remove();
 			expect(await waitChat(page, receipt, timing)).toMatchObject({ state: "failed", reason: "turn_changed" });
 		}
 		return receipt;

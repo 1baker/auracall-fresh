@@ -16,6 +16,7 @@ const sent = z.object({
 	userText: z.string().min(1),
 	attachmentName: z.string().regex(/^claude-brief-[A-Za-z0-9]+\.md$/).optional(),
 	attachmentPasteHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+	attachmentPasteLines: z.number().int().positive().optional(),
 	tabId: z.string().min(1),
 	port: z.number().int().min(1).max(65_535),
 	session: z.string().min(1).optional(),

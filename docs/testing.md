@@ -1,3 +1,5 @@
+- Claude paste confirmation fixtures model keyed human rows with immediate or delayed thumbnails, reject stale or mismatched evidence, and assert a single dispatch. Use the chat-cdp fixture suites below with a throwaway home.
+
 - Go task chat-cdp fixtures cover both transcript roles, ambiguous scrollports, and the exact-path readiness check with a mocked CDP connection. Run `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts` with a throwaway home.
 
 - #2149 chat-cdp source fixtures. Run `pnpm exec vitest run tests/browser/chatCdp.test.ts tests/browser/chatCdpAttach.test.ts` with a throwaway home. The fixtures check visible composer readiness before dispatch, target path guards, and redacted diagnostics on an unconfirmed send or missing cursor.
