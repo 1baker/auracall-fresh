@@ -985,9 +985,12 @@ async function sendChatOnce(
 		// Preserve the last Go sample once dispatch starts. A second read or
 		// screenshot could extend the confirmation deadline on a stalled tab.
 		if (!goBaseline) await observe().catch(() => undefined);
+		const draftUncleared = !dispatchedVisibility && typedIn !== undefined && !cleared &&
+			(reason === "composer_mismatch" || reason === "send_not_ready" || reason.startsWith("effort_"));
 		const receipt = {
 			visibility: dispatchedVisibility ?? lastSnapshot?.visibility ?? null,
-			composer_left_text: Boolean(lastSnapshot?.composer) && !(pastedIn && lastSnapshot?.claudePasteReadiness?.composer_empty),
+			composer_left_text: draftUncleared ||
+				(Boolean(lastSnapshot?.composer) && !(pastedIn && lastSnapshot?.claudePasteReadiness?.composer_empty)),
 			cleared,
 			screenshotPath: goBaseline || needsAttachment ? null : await evidence(page),
 		};
