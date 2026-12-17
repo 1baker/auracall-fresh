@@ -1,3 +1,7 @@
+## 2026-12-17 · ChatGPT rescan
+
+ChatGPT rescan reads the selected transcript after an optional single reload and binds a reply within the matching prompt’s exchange. The CLI reports a null binding when it cannot establish the pair.
+
 ## 2026-12-17 · ChatGPT composer decorations
 
 ChatGPT composer readiness excludes ProseMirror widgets and non-editable descendants from draft text. Text typed beside a decoration remains part of the draft.

@@ -1,3 +1,7 @@
+## 2026-12-17 · #2294 ChatGPT rescan
+
+Synthetic CDP fixtures exercise transcript reappearance after one reload, prompt and reply binding, and read failures. The fixtures record input calls and expect zero.
+
 ## 2026-12-17 · ChatGPT composer decorations
 
 Synthetic DOM fixtures reproduce the blocked empty composer and check that real draft text beside a decoration and across paragraphs is preserved.

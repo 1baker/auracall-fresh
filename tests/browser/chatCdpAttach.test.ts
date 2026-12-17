@@ -34,7 +34,7 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllEnvs());
 
-async function runChatCdpFixture(args: string[], diagnostic?: object) {
+async function runChatCdpFixture(args: string[], diagnostic?: object, expectedExit?: "success" | "failure") {
 	const argv = process.argv;
 	const exitCode = process.exitCode;
 	const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -45,6 +45,7 @@ async function runChatCdpFixture(args: string[], diagnostic?: object) {
 		process.argv = ["node", "chat-cdp", ...args];
 		await import("../../bin/chat-cdp.js");
 		expect(stdout).toHaveBeenCalledOnce();
+		if (expectedExit) expect(process.exitCode).toBe(expectedExit === "failure" ? 1 : undefined);
 		if (diagnostic) {
 			expect(process.exitCode).toBe(1);
 			const lines = stderr.mock.calls.map(([line]) => JSON.parse(line));
@@ -2618,3 +2619,80 @@ test.each(["exact", "mismatch", "root"] as const)("Go readiness guards the %s pa
 		expect(use).not.toHaveBeenCalled();
 	}
 });
+
+const rescanHeader = "[from fixture · request.123 · 0]";
+const rescanBody = "Synthetic prompt text. ".repeat(150).trimEnd();
+
+test.each([
+	{ name: "complete", state: "complete", echo: "Expected prompt", expected: true },
+	{ name: "in progress", state: "streaming", echo: "Expected prompt", expected: true },
+	{ name: "different echo", state: "complete", echo: "Different prompt", expected: false },
+	{ name: "unanswered match", state: "complete", echo: "Expected prompt", expected: false, unanswered: true },
+	{
+		name: "collapsed exact header and prefix", state: "complete",
+		echo: `${rescanHeader} &gt; ${rescanBody.slice(0, 2_500)}<button>Show more</button>`,
+		promptText: `${rescanHeader}\n> ${rescanBody}`, expected: true,
+	},
+	{ name: "CDP error", state: "complete", echo: "Expected prompt", expected: false, cdpError: true },
+])("ChatGPT rescan binds only its own exchange after reload ($name)", async ({
+	state, echo, expected, unanswered, promptText, cdpError,
+}) => {
+	const directory = mkdtempSync(join(tmpdir(), "chat-cdp-rescan-"));
+	const prompt = join(directory, "prompt.txt");
+	writeFileSync(prompt, promptText ?? "Expected prompt");
+	const location = new URL("/c/synthetic-rescan", tab.url);
+	const { document } = parseHTML("<main></main>");
+	const main = document.querySelector("main")!;
+	const exchange = (key: string, user: string, assistant?: string, status = "complete") => `
+		<div data-turn-key="${key}">
+			<div data-talvt-turn-state="${status}">
+				<div data-turn-transcript="live">
+					<div data-transcript-key="user-message-${key}-0"><div data-accepted-prompt-id="${key}">${user}</div></div>
+					${assistant ? `<div data-transcript-key="assistant-message-0"><div class="markdown">${assistant}</div></div>` : ""}
+				</div>
+			</div>
+		</div>`;
+	let timeOrigin = 100;
+	let readsAfterReload = 0;
+	const reload = vi.fn(async () => { timeOrigin = 200; });
+	const input = vi.fn();
+	cdp.list.mockResolvedValue([{ ...tab, url: location.href }]);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Input: new Proxy({}, { get: () => input }),
+		Page: { reload },
+		Runtime: { evaluate: async ({ expression }: { expression: string }) => {
+			if (timeOrigin === 200 && cdpError) throw new Error("Synthetic CDP read error");
+			if (timeOrigin === 200 && ++readsAfterReload === 2) {
+				main.innerHTML = exchange("match", echo, unanswered ? undefined : "Bound reply", state) +
+					exchange("later", "Later prompt", "Unrelated reply");
+				for (const node of main.querySelectorAll("*")) {
+					node.getBoundingClientRect = () => ({ width: 10, height: 10 }) as DOMRect;
+				}
+			}
+			return { result: { value: runInNewContext(expression, {
+				document, location, performance: { timeOrigin },
+				getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+			}) } };
+		} },
+	});
+	try {
+		expect(await runChatCdpFixture([
+			"rescan", "--provider", "chatgpt", "--tab", "9333:retained",
+			"--expect-prompt-file", prompt, "--reload",
+		], undefined, cdpError ? "failure" : "success")).toEqual(expected
+			? {
+				reloaded: true, reason: null,
+				bound: {
+					user_turn_id: "match:user",
+					assistant: { state: state === "complete" ? "complete" : "in_progress", text: "Bound reply" },
+				},
+			}
+			: { reloaded: true, bound: null, reason: expect.any(String) });
+		expect(reload).toHaveBeenCalledOnce();
+		expect(input).not.toHaveBeenCalled();
+		expect(cdp.list).toHaveBeenCalledWith({ host: "127.0.0.1", port: 9333 });
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}, 10_000);

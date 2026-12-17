@@ -476,6 +476,13 @@ Reply observation has a two-minute deadline and reports `uncertain` with
 attach failures use closed reason codes such as `invalid_target`,
 `ambiguous_target`, and `connection_failed`.
 
+Use `chat-cdp rescan --provider chatgpt --tab <port>:<targetId> --expect-prompt-file <path> --reload`
+to recover the reply tied to a known prompt on an existing ChatGPT tab. The optional
+`--reload` flag reloads the selected page once. The scan sends no input events.
+Stdout is JSON with `reloaded`, `bound`, and `reason`. A binding includes the
+user turn ID and the assistant's text and state (`complete` or `in_progress`).
+A completed scan exits zero, including when `bound` is null. A CDP error exits nonzero.
+
 Use `chat-cdp turns --tab <id> --since <message-id> --role assistant` to read
 complete turns in DOM order from the exact existing tab on `127.0.0.1:9333`.
 The cursor can be a visible turn of either role. The command waits for idle
