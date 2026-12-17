@@ -658,6 +658,117 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 });
 
 test.each([
+	{ scenario: "long prompt", attachment: true, expected: "sent", dispatches: 1 },
+	{ scenario: "12,000 UTF-16 units remain typed", attachment: false, expected: "sent", dispatches: 1 },
+	{ scenario: "missing chip", attachment: true, chips: 0, expected: "failed", dispatches: 0 },
+	{ scenario: "extra chip", attachment: true, chips: 2, expected: "failed", dispatches: 0 },
+	{ scenario: "wrong filename", attachment: true, wrongName: true, expected: "failed", dispatches: 0 },
+	{ scenario: "wrong character count", attachment: true, wrongSize: true, expected: "failed", dispatches: 0 },
+	{ scenario: "wrong displayed byte size", attachment: true, wrongBytes: true, expected: "failed", dispatches: 0 },
+	{ scenario: "ambiguous file input", attachment: true, ambiguous: true, expected: "failed", dispatches: 0 },
+	{ scenario: "altered composer", attachment: true, altered: true, expected: "failed", dispatches: 0 },
+	{ scenario: "chip changes at dispatch", attachment: true, race: true, expected: "failed", dispatches: 0 },
+	{ scenario: "echo missing the attachment", attachment: true, missingEcho: true, expected: "uncertain", dispatches: 1 },
+])("Claude Markdown attachment: $scenario", async (fixture) => {
+	const { document, window } = parseHTML(readFileSync(
+		new URL("../fixtures/chat-cdp/claude-composer.html", import.meta.url), "utf8",
+	));
+	const composer = document.querySelector<HTMLElement>('[data-testid="chat-input"]')!;
+	const button = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]')!;
+	const transcript = document.querySelector('[data-testid="pane-scroller"]')!;
+	const scope = composer.parentElement!;
+	const input = document.createElement("input");
+	input.setAttribute("type", "file");
+	Object.defineProperty(input, "files", { value: [] });
+	scope.append(input);
+	if (fixture.ambiguous) scope.append(input.cloneNode());
+	Object.defineProperty(document, "visibilityState", { value: "visible" });
+	composer.focus = () => Object.defineProperty(document, "activeElement", { value: composer });
+	const short = "Grade the attached document exactly as instructed in it.";
+	const prompt = "🐈".repeat(6000) + (fixture.attachment ? "!" : "");
+	const chips: Element[] = [];
+	const addChip = (root: Element, name: string, chars: number) => {
+		const chip = document.createElement("div");
+		chip.setAttribute("data-testid", "attachment-chip");
+		chip.setAttribute("data-filename", name);
+		chip.textContent = `${name} · ${chars.toLocaleString("en-US")} characters`;
+		root.append(chip);
+		return chip;
+	};
+	let uploadedPath: string | undefined;
+	let uploadedName: string | undefined;
+	const upload = vi.fn(async ({ objectId, files }: { objectId: string; files: string[] }) => {
+		expect(objectId).toBe("fixture-input");
+		expect(files).toHaveLength(1);
+		uploadedPath = files[0]!;
+		uploadedName = uploadedPath.split("/").at(-1)!;
+		expect(uploadedName).toMatch(/\.md$/);
+		expect(readFileSync(uploadedPath, "utf8")).toBe(prompt);
+		for (let index = 0; index < (fixture.chips ?? 1); index++) {
+			const chip = addChip(scope, fixture.wrongName ? "other.md" : uploadedName, prompt.length + Number(Boolean(fixture.wrongSize)));
+			chip.setAttribute("data-file-size", String(Buffer.byteLength(prompt) + Number(Boolean(fixture.wrongBytes))));
+			chips.push(chip);
+		}
+	});
+	const type = vi.fn(async ({ text }: { text: string }) => {
+		if (uploadedPath) expect(readFileSync(uploadedPath, "utf8")).toBe(prompt);
+		composer.textContent = fixture.altered ? "Different instruction" : text;
+		button.removeAttribute("disabled");
+	});
+	const clicked = vi.fn(() => {
+		transcript.innerHTML = `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-testid="user-message"></div></article>`;
+		transcript.querySelector('[data-testid="user-message"]')!.textContent = composer.textContent;
+		composer.textContent = "";
+		for (const chip of chips) chip.remove();
+		if (uploadedName && !fixture.missingEcho) addChip(transcript.querySelector("article")!, uploadedName, prompt.length);
+	});
+	button.click = clicked;
+	cdp.list.mockResolvedValue([{ ...tab, url: claudeUrl }]);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Page: { captureScreenshot: vi.fn().mockRejectedValue(new Error("Synthetic fixture")) },
+		DOM: { setFileInputFiles: upload },
+		Runtime: {
+			releaseObject: vi.fn(),
+			evaluate: async ({ expression, returnByValue }: { expression: string; returnByValue: boolean }) => {
+				if (fixture.race && expression.includes("Send evidence changed")) chips[0]?.remove();
+				for (const node of document.querySelectorAll("*")) {
+					Object.defineProperty(node, "getBoundingClientRect", {
+						configurable: true, value: () => ({ width: 10, height: 10 }),
+					});
+				}
+				const value = runInNewContext(expression, {
+					document, window, location: new URL(claudeUrl), performance: { timeOrigin: 123 },
+					Element: window.Element, InputEvent: window.Event, getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+				});
+				return { result: !returnByValue && value === input ? { objectId: "fixture-input" } : { value } };
+			},
+		},
+		Input: { insertText: type },
+	});
+	let elapsed = 0;
+	const timing = { now: () => elapsed, pause: async () => { elapsed += 1000; }, timeoutMs: 1000 };
+	const result = await withChatCdpPage({ port: 9333, target: "current", tabId: tab.id }, async page => {
+		const receipt = await sendChat(page, prompt, timing);
+		if (fixture.scenario === "long prompt" && receipt.state === "sent") {
+			expect(receipt).toMatchObject({ userText: short, attachmentName: uploadedName });
+			transcript.querySelector('[data-testid="attachment-chip"]')?.remove();
+			expect(await waitChat(page, receipt, timing)).toMatchObject({ state: "failed", reason: "turn_changed" });
+		}
+		return receipt;
+	});
+	expect(result).toMatchObject({
+		state: fixture.expected,
+		...(fixture.expected === "failed" && { reason: "attachment_unconfirmed" }),
+		...(fixture.expected === "uncertain" && { reason: "send_unconfirmed" }),
+	});
+	expect(upload).toHaveBeenCalledTimes(fixture.attachment && !fixture.ambiguous ? 1 : 0);
+	expect(clicked).toHaveBeenCalledTimes(fixture.dispatches);
+	if (fixture.expected === "sent") expect(type).toHaveBeenCalledExactlyOnceWith({ text: fixture.attachment ? short : prompt });
+	if (uploadedPath) expect(() => readFileSync(uploadedPath!)).toThrow(/ENOENT/);
+});
+
+test.each([
 	{ scenario: "inspect-menu lists normalized controls only", level: "current", inspect: true, expected: "inspected" },
 	{ scenario: "missing model button identifies its stage", level: "current", model: "fable-5.2", step: "button", moves: [], expected: "model_unavailable" },
 	{ scenario: "model menu never opens", level: "current", model: "fable-5.2", step: "menu_open", moves: [15], expected: "model_unavailable" },
@@ -1634,16 +1745,21 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 
 test.each([
 	{ scenario: "CLI reports composer mismatch without draft text", cli: true, mismatch: true, current: true, start: 2, moves: [], final: 2, reason: "composer_mismatch" },
-	{ scenario: "Astra heavy", astra: true, heavy: true, start: 2, moves: [1], restore: false, final: 3 },
+	{ scenario: "Astra merged picker proves Heavy", astra: true, heavy: true, start: 2, moves: [1], restore: false, final: 3 },
+	{ scenario: "Astra hidden slider without aria-controls", astra: true, heavy: true, uncontrolled: true, start: 2, moves: [1], restore: false, final: 3 },
+	{ scenario: "Astra refuses mismatched selected stop count", astra: true, heavy: true, wrongOrdinal: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "ordinal_mismatch" },
+	{ scenario: "Astra rechecks stop count after typing", astra: true, heavy: true, ordinalChanges: true, start: 2, moves: [1], restore: false, final: 3, reason: "effort_unconfirmed", predicate: "ordinal_mismatch" },
 	{ scenario: "Astra max", astra: true, max: true, start: 2, moves: [2], restore: false, final: 4 },
-	{ scenario: "Astra reaches reordered Max without sampling Pro", astra: true, max: true, maxAtEnd: true, start: 1, moves: [4], restore: false, final: 5 },
+	{ scenario: "Astra restores the prior label and slider index", astra: true, heavy: true, start: 1, moves: [2, -2], final: 1 },
+	{ scenario: "Astra refuses Max at index five", astra: true, max: true, maxAtEnd: true, start: 1, moves: [3], restore: false, final: 4, reason: "effort_unconfirmed", predicate: "label_mismatch" },
 	{ scenario: "Astra confirms the selected label again after typing", astra: true, max: true, changedLabel: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_unconfirmed", predicate: "label_mismatch" },
 	{ scenario: "Astra refuses an unsupported slider range", astra: true, heavy: true, unsupportedRange: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "slider_range" },
-	{ scenario: "Astra resolves a reordered Heavy", astra: true, heavy: true, reordered: true, start: 2, moves: [2], restore: false, final: 4 },
-	{ scenario: "Astra label without ordinal", astra: true, heavy: true, labelOnly: true, cli: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "ordinal_missing" },
-	{ scenario: "Astra ordinal contradicts index", astra: true, heavy: true, badOrdinal: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "ordinal_mismatch" },
-	{ scenario: "Astra omits the requested label", astra: true, heavy: true, missingLabel: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
-	{ scenario: "Astra duplicates the requested label", astra: true, heavy: true, duplicate: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "Astra refuses reordered Heavy", astra: true, heavy: true, reordered: true, start: 2, moves: [1], restore: false, final: 3, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "Astra omits the effort label", astra: true, heavy: true, missingLabel: true, cli: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "Astra has two effort labels", astra: true, heavy: true, duplicate: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "inspect-effort reads and closes the popup", astra: true, inspectEffort: true, start: 3, moves: [], final: 3 },
+	{ scenario: "inspect-effort waits for the closing transition", astra: true, inspectEffort: true, delayedClose: true, start: 2, moves: [], final: 2 },
+	{ scenario: "inspect-effort refuses when the popup stays open", astra: true, inspectEffort: true, keepsOpen: true, start: 2, moves: [], final: 2 },
 	{ scenario: "Astra selected label contradicts index", astra: true, max: true, wrongSelectedLabel: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_unconfirmed", predicate: "label_mismatch" },
 	{ scenario: "Astra Max is locked", astra: true, max: true, blocked: true, locked: true, start: 2, moves: [], final: 2, reason: "effort_unavailable", predicate: "locked" },
 	{ scenario: "Astra Max usage limited", astra: true, max: true, quota: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_limited", predicate: "usage_limited" },
@@ -1689,29 +1805,64 @@ test.each([
 		popup.toggleAttribute("hidden", !open);
 	};
 	const labels = ["Fixture 1", "Light", "Standard", "Extra High", "Pro"];
+	const effortLabel = document.createElement("span");
+	const stops: Element[] = [];
 	if (fixture.astra) {
 		labels[4] = "Max";
 		labels.push("Pro");
 		if (fixture.reordered) [labels[3], labels[4]] = [labels[4]!, "Heavy"];
 		if (fixture.maxAtEnd) [labels[3], labels[4], labels[5]] = ["Pro", "Heavy", "Max"];
-		if (fixture.missingLabel) labels[3] = "";
-		if (fixture.duplicate) labels[5] = "Heavy";
+		const menu = popup.querySelector('[role="menu"]')!;
+		menu.setAttribute("data-merged-picker", "true");
+		const header = document.createElement("div");
+		header.setAttribute("data-effort-header", "true");
+		const model = document.createElement("span");
+		model.textContent = "6.3 Astra";
+		model.setAttribute("data-model-selection-label", "");
+		model.setAttribute("aria-describedby", "fixture-opaque-reference");
+		header.append(model);
+		effortLabel.setAttribute("data-effort-only", "");
+		if (!fixture.missingLabel) header.append(effortLabel);
+		if (fixture.duplicate) {
+			const duplicate = effortLabel.cloneNode();
+			duplicate.textContent = "Extra High";
+			header.append(duplicate);
+		}
+		menu.prepend(header);
 		slider.setAttribute("aria-valuemax", fixture.unsupportedRange ? "6" : "5");
-		for (const [index, label] of labels.entries()) {
-			const stop = document.createElement("button");
+		slider.setAttribute("aria-hidden", "true");
+		const rail = slider.parentElement!;
+		rail.setAttribute("data-model-picker-power-slider", "");
+		const row = document.createElement("div");
+		row.setAttribute("role", "menuitem");
+		row.setAttribute("data-reasoning-slider", "true");
+		rail.replaceWith(row);
+		row.append(rail);
+		for (const index of labels.keys()) {
+			const stop = document.createElement("span");
 			stop.setAttribute("data-value", String(index));
 			if (fixture.locked && index === 4) stop.setAttribute("aria-disabled", "true");
-			stop.textContent = label;
-			popup.querySelector('[role="menu"]')!.append(stop);
+			rail.append(stop);
+			stops.push(stop);
+		}
+		status.setAttribute("aria-live", "polite");
+		status.textContent = "Synthetic status";
+		if (fixture.inspectEffort) {
+			conversation.textContent = "Outside transcript must never be reported";
+			composer.textContent = "Outside draft must never be reported";
 		}
 	}
 	const stepWidth = 100 / (labels.length - 1);
 	const show = (value: number, refreshLabel = true) => {
 		slider.setAttribute("aria-valuenow", String(value));
-		if (refreshLabel) status.textContent = fixture.labelOnly ? labels[value]! :
-			`${fixture.wrongSelectedLabel && value === 4 ? "Extra High" : labels[value]}, ${value + (fixture.badOrdinal ? 2 : 1)} of ${labels.length}${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
+		for (const [index, stop] of stops.entries()) {
+			stop.setAttribute("data-selected", String(index <= value - Number(Boolean(fixture.wrongOrdinal))));
+		}
+		if (refreshLabel && fixture.astra) effortLabel.textContent = fixture.wrongSelectedLabel && value === 4 ? "Extra High" : labels[value]!;
+		if (refreshLabel && !fixture.astra) status.textContent =
+			`${labels[value]}, ${value + 1} of ${labels.length}${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
 	};
-	if (fixture.simple) button.removeAttribute("aria-controls");
+	if (fixture.simple || fixture.uncontrolled) button.removeAttribute("aria-controls");
 	if (fixture.live) {
 		popup.append(status);
 		slider.setAttribute("aria-hidden", "true");
@@ -1735,6 +1886,7 @@ test.each([
 	}
 	if (fixture.missing) slider.remove();
 	let opensAt = 0;
+	let hidesAt = 0;
 
 	const typed = vi.fn();
 	const submitted = vi.fn();
@@ -1751,6 +1903,10 @@ test.each([
 		Page: { bringToFront, captureScreenshot: vi.fn().mockRejectedValue(new Error("Fixture has no screenshot")) },
 		Runtime: {
 			evaluate: async ({ expression }: { expression: string }) => {
+				if (hidesAt && performance.now() >= hidesAt) {
+					popup.setAttribute("hidden", "");
+					hidesAt = 0;
+				}
 				if (opensAt && performance.now() >= opensAt) {
 					slider.removeAttribute("hidden");
 					opensAt = 0;
@@ -1778,7 +1934,8 @@ test.each([
 				typed();
 				composer.textContent = fixture.mismatch ? "Reply NO" : text;
 				if (fixture.reset || fixture.navigate) show(fixture.start ?? 4);
-				if (fixture.changedLabel) status.textContent = "Pro, 5 of 6";
+				if (fixture.changedLabel) effortLabel.textContent = "Pro";
+				if (fixture.ordinalChanges) stops[0]!.setAttribute("data-selected", "false");
 				if (fixture.navigate) location = new URL("/c/fixture-other", tab.url);
 			},
 			dispatchMouseEvent: async ({ type, x, buttons }: { type: string; x: number; buttons?: number }) => {
@@ -1788,14 +1945,20 @@ test.each([
 					pressedAt = x;
 				} else if (type === "mouseMoved" && pressedAt !== undefined) {
 					expect(buttons).toBe(1);
-					if (fixture.maxAtEnd) expect(labels[Math.round(x / stepWidth)]).not.toBe("Pro");
+					if (fixture.maxAtEnd) expect(Math.round(x / stepWidth)).toBeLessThan(5);
 					movedTo = x;
 				} else if (type === "mouseReleased") {
 					expect(pressedAt).toBeDefined();
 					const start = pressedAt as number;
 					pressedAt = undefined;
 					if (movedTo === undefined) {
-						toggle(button.getAttribute("aria-expanded") !== "true");
+						const wasOpen = button.getAttribute("aria-expanded") === "true";
+						if (wasOpen && fixture.delayedClose) {
+							button.setAttribute("aria-expanded", "false");
+							hidesAt = performance.now() + 75;
+						} else if (!fixture.keepsOpen || !wasOpen) {
+							toggle(!wasOpen);
+						}
 						if (fixture.live && button.getAttribute("aria-expanded") === "true") {
 							slider.setAttribute("hidden", "");
 							opensAt = performance.now() + 57;
@@ -1816,12 +1979,36 @@ test.each([
 				submitted();
 				if (fixture.sentRoute) location = new URL("/c/fixture-sent", tab.url);
 				expect(document.activeElement).toBe(composer);
-				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? String(fixture.start ?? 4) : fixture.maxAtEnd ? "5" : fixture.max || fixture.reordered ? "4" : fixture.heavy ? "3" : "2");
+				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? String(fixture.start ?? 4) : fixture.max ? "4" : fixture.heavy ? "3" : "2");
 				composer.textContent = "";
 				conversation.innerHTML = '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
 			},
 		},
 	});
+	if (fixture.inspectEffort) {
+		const result = await runChatCdpFixture(["inspect-effort", "--provider", "chatgpt", "--tab", tab.id]);
+		if (fixture.keepsOpen) {
+			expect(result).toMatchObject({ state: "failed", reason: "effort_unconfirmed" });
+			expect(result).not.toHaveProperty("nodes");
+		} else {
+			expect(result).toMatchObject({
+				slider: { min: 0, max: 5, now: fixture.start },
+				heading: labels[fixture.start ?? 4],
+				nodes: expect.arrayContaining([
+					expect.objectContaining({ tag: "span", text: "6.3 Astra", attributes: { "data-model-selection-label": "", "aria-describedby": "[redacted]" } }),
+					expect.objectContaining({ tag: "span", role: "slider", attributes: expect.objectContaining({ "aria-hidden": "true" }) }),
+				]),
+			});
+			expect(button.getAttribute("aria-expanded")).toBe("false");
+			expect(popup.hasAttribute("hidden")).toBe(true);
+		}
+		expect(JSON.stringify(result)).not.toContain("Outside");
+		expect(moves).toEqual([]);
+		expect(slider.getAttribute("aria-valuenow")).toBe(String(fixture.start));
+		expect(typed).not.toHaveBeenCalled();
+		expect(submitted).not.toHaveBeenCalled();
+		return;
+	}
 	const sendWithAdapter = () => withChatCdpPage({ port: 9333, target: "current", activateForMenus: "background" in fixture }, (page) =>
 		sendChat(page, "Reply OK", {
 			now: () => performance.now(), timeoutMs: 100, pause: async () => {}, trace: (stage, _visibility, detail) => {
@@ -1857,7 +2044,7 @@ test.each([
 		if (fixture.predicate) expect(result).toMatchObject({ effort_predicate: fixture.predicate });
 		if (fixture.reset && !fixture.astra) expect(result).toMatchObject({ cleared: true, composer_left_text: false, effort_restored: true });
 		if (fixture.navigate) expect(result.effort_restored).toBe(false);
-		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel ? 1 : 0);
+		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel || fixture.ordinalChanges ? 1 : 0);
 	} else {
 		expect(result).toMatchObject({ state: "sent" });
 		expect(submitted).toHaveBeenCalledTimes(1);
