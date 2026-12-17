@@ -671,12 +671,16 @@ test.each([
 	{ scenario: "composer occupied before paste", preexisting: true, expected: "failed", sends: 0 },
 	{ scenario: "instruction changes", altered: true, expected: "failed", sends: 0 },
 	{ scenario: "preview changes before typing", preTypeRace: true, expected: "failed", sends: 0 },
+	{ scenario: "hidden Send at dispatch", sendAtDispatch: "hidden", expected: "uncertain", sends: 0 },
+	{ scenario: "disabled Send at dispatch", sendAtDispatch: "disabled", expected: "uncertain", sends: 0 },
 	{ scenario: "card vanishes at dispatch", race: true, expected: "failed", sends: 0 },
 	{ scenario: "echo lacks card", missingEcho: true, expected: "uncertain", sends: 1 },
 	{ scenario: "paste diagnostic", inspect: true, expected: "inspected", sends: 0 },
+	{ scenario: "paste diagnostic with a hidden disabled Send", inspect: true, hiddenDisabledSend: true, expected: "inspected", sends: 0 },
 	{ scenario: "paste diagnostic with a newline-only editor", inspect: true, newline: true, expected: "inspected", sends: 0 },
 	{ scenario: "long send with a newline-only editor", newline: true, expected: "sent", sends: 1 },
 	{ scenario: "paste diagnostic restores browser focus", inspect: true, needsActivation: true, expected: "inspected", sends: 0 },
+	{ scenario: "paste diagnostic with a hidden duplicate Send", inspect: true, duplicateSend: true, expected: "failed", sends: 0 },
 	{ scenario: "paste diagnostic reports missing scope", inspect: true, missingScope: true, newline: true, expected: "failed", sends: 0 },
 	{ scenario: "paste diagnostic reports failed focus", inspect: true, focusStuck: true, expected: "failed", sends: 0 },
 	{ scenario: "send reports failed focus to stderr", sendCli: true, focusStuck: true, expected: "failed", sends: 0 },
@@ -703,6 +707,15 @@ test.each([
 		Object.defineProperty(composer, "innerText", { get: () => composer.textContent || "\n" });
 	}
 	if (fixture.missingScope) send.remove();
+	if (fixture.hiddenDisabledSend) {
+		send.style.visibility = "hidden";
+		send.setAttribute("disabled", "");
+	}
+	if (fixture.duplicateSend) {
+		const duplicate = send.cloneNode() as HTMLButtonElement;
+		duplicate.style.visibility = "hidden";
+		document.body.append(duplicate);
+	}
 	if (fixture.preexisting) composer.textContent = "Existing draft";
 	const instruction = "Grade the attached document exactly as instructed in it.";
 	const url = fixture.inspect ? "https://claude.ai/new" : claudeUrl;
@@ -771,7 +784,11 @@ test.each([
 		DOM: { setFileInputFiles: upload },
 		Runtime: {
 			evaluate: async ({ expression }: { expression: string }) => {
-				if (fixture.race && expression.includes("Send evidence changed")) cards[0]?.remove();
+				if (expression.includes("Send evidence changed")) {
+					if (fixture.race) cards[0]?.remove();
+					if (fixture.sendAtDispatch === "hidden") send.style.visibility = "hidden";
+					if (fixture.sendAtDispatch === "disabled") send.setAttribute("disabled", "");
+				}
 				if (fixture.preTypeRace && expression.includes("Paste evidence changed before typing")) {
 					const preview = cards[0]?.querySelector("blockquote");
 					assert(preview);
@@ -790,17 +807,18 @@ test.each([
 							this.clipboardData = init.clipboardData;
 						}
 					},
-					getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+					getComputedStyle: (node: HTMLElement) => ({ visibility: node.style.visibility || "visible", display: "block" }),
 				});
 				return { result: { value } };
 			},
 		},
 		Input: { insertText: type },
 	});
+	const scopeMissing = fixture.missingScope || fixture.duplicateSend;
 	const failedGuard = {
-		reason: fixture.missingScope ? "composer_scope_missing" : "editor_focus_unconfirmed",
+		reason: scopeMissing ? "composer_scope_missing" : "editor_focus_unconfirmed",
 		predicates: {
-			composer_length: fixture.newline ? 1 : 0, scope_present: !fixture.missingScope,
+			composer_length: fixture.newline ? 1 : 0, scope_present: !scopeMissing,
 			composer_empty: true, busy: false, editor_focused: false, editor_present: true,
 			attachment_count: 0, document_matches: true, route_matches: true,
 			user_count_matches: true, user_keys_match: true,
@@ -824,7 +842,7 @@ test.each([
 	}
 	if (fixture.inspect) {
 		const result = await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"]);
-		if (fixture.focusStuck || fixture.missingScope) {
+		if (fixture.focusStuck || scopeMissing) {
 			expect(result).toMatchObject({ state: "failed", reason: "attachment_unconfirmed", cleared: false, card: null, paste_guard: failedGuard });
 			expect(bringToFront).toHaveBeenCalledTimes(fixture.focusStuck ? 1 : 0);
 			expect(paste).not.toHaveBeenCalled();
@@ -874,7 +892,7 @@ test.each([
 	expect(upload).not.toHaveBeenCalled();
 	expect(edit).not.toHaveBeenCalled();
 	expect(sendClick).toHaveBeenCalledTimes(fixture.sends);
-	expect(row.children).toHaveLength(0);
+	expect(row.children).toHaveLength(fixture.sendAtDispatch ? 1 : 0);
 	if (fixture.preexisting) {
 		expect(composer.textContent).toBe("Existing draft");
 		expect(result).toMatchObject({

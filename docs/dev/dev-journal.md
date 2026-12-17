@@ -1,3 +1,7 @@
+## 2026-12-17 · #2281 Claude paste scope
+
+Offline fixtures exercise verified paste-card inspection and cleanup while the unique Send button is hidden and disabled, refusal when a hidden duplicate is present, and zero clicks when Send becomes hidden or disabled at dispatch. The PM owns live inspection.
+
 ## 2026-12-17 · Chat composer and effort proof
 
 Offline coverage exercises hard breaks in the Claude composer, mismatch diagnostics, and labelled six-position ChatGPT effort proof. Retained-tab and provider checks remain with the PM.

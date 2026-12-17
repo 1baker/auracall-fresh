@@ -435,11 +435,15 @@ export function chatDom(
 		? dotsButtons.filter((node) => visible(node) && !node.closest('dialog, [role="dialog"]'))
 		: form ? choose(form, selectors.send) : [];
 	const claudeComposerScope = (() => {
-		if (!transcript || !composer || buttons.length !== 1) return null;
+		if (!transcript || !composer) return null;
+		// An empty Claude composer can hide and disable Send before paste.
+		const anchors = document.querySelectorAll(selectors.send.join(", "));
+		if (anchors.length !== 1) return null;
+		const anchor = anchors[0]!;
 		const form = composer.closest("form");
-		if (form?.contains(buttons[0]!)) return form;
+		if (form?.contains(anchor)) return form;
 		for (let scope = composer.parentElement; scope && scope !== document.body; scope = scope.parentElement) {
-			if (scope.contains(buttons[0]!)) return scope;
+			if (scope.contains(anchor)) return scope;
 		}
 		return null;
 	})();
