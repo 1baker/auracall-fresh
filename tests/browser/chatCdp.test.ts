@@ -28,8 +28,8 @@ function chatGptTranscriptPair(key: string, state: string, user: string, assista
 		<div data-turn-key="${key}">
 			<div data-talvt-turn-state="${state}">
 				<div data-turn-transcript="live">
-					<div data-transcript-key="user-message-${key}-0"><div class="group/user-message" data-accepted-prompt-id="${key}">${user}</div></div>
-					<div data-transcript-key="assistant-message-0"><div class="markdown">${assistant}</div></div>
+					<div data-transcript-key="user-message-${key}-0"><span class="sr-only">You said:</span><div class="group/user-message" data-accepted-prompt-id="${key}">${user}</div></div>
+					<div data-transcript-key="assistant-message-0"><span class="sr-only">ChatGPT said:</span><div class="markdown"><span class="sr-only">ChatGPT said:</span>${assistant}</div></div>
 				</div>
 			</div>
 		</div>`;
@@ -42,6 +42,24 @@ test("ChatGPT discovers both transcript roles with stable distinct IDs", () => {
 		users: [{ key: "pair:user", position: 0, text: "Question" }],
 		assistants: [{ key: "pair:assistant", position: 1, text: "Answer", complete: true }],
 	});
+});
+
+test("ChatGPT transcript rows without content wrappers omit screen-reader labels without changing the DOM", () => {
+	const { document } = parseHTML(`
+		<div data-turn-key="pair" data-talvt-turn-state="complete">
+			<div data-turn-transcript="live">
+				<div data-transcript-key="user-message-pair-0"><span class="sr-only">You said:</span>Question</div>
+				<div data-transcript-key="assistant-message-0"><span class="sr-only">ChatGPT said:</span>Answer</div>
+			</div>
+		</div>
+	`);
+	expect(snapshotChat(document, () => true, "document")).toMatchObject({
+		users: [{ text: "Question" }],
+		assistants: [{ text: "Answer" }],
+	});
+	expect(Array.from(document.querySelectorAll(".sr-only"), (node) => node.textContent)).toEqual([
+		"You said:", "ChatGPT said:",
+	]);
 });
 
 test("ChatGPT falls back to legacy role markup", () => {
@@ -106,7 +124,7 @@ test.each([
 
 	const state = element(main, '[data-turn-key="new"] [data-talvt-turn-state]');
 	state.setAttribute("data-talvt-turn-state", "complete");
-	element(state, ".markdown").textContent = "Final answer";
+	element(state, ".markdown").innerHTML = '<span class="sr-only">ChatGPT said:</span>Final answer';
 	button.setAttribute("aria-label", "Stop");
 	expect(await observe()).toMatchObject({ busy: true });
 	button.setAttribute("aria-label", "Send");

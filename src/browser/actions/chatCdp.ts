@@ -608,11 +608,18 @@ export function chatDom(
 		for (const { node, dots: senderLabelled, chatgpt } of matching) {
 			if (chatgpt) {
 				if (unique.has(chatgpt.key)) continue;
-				const content = role === "assistant" ? node.querySelector(".markdown") ?? node : node;
+				const contentSelector = role === "assistant" ? ".markdown" : "[data-accepted-prompt-id]";
+				let content = (node.querySelector(contentSelector) ?? node) as HTMLElement;
+				const screenReaderLabel = '[class*="sr-only"]';
+				if (content.querySelector(screenReaderLabel)) {
+					// Exclude transcript labels without changing the page being observed.
+					content = content.cloneNode(true) as HTMLElement;
+					content.querySelectorAll(screenReaderLabel).forEach((label) => label.remove());
+				}
 				unique.set(chatgpt.key, {
 					key: chatgpt.key,
 					position: order.get(node) ?? -1,
-					text: text(content as HTMLElement),
+					text: text(content),
 					complete: role === "assistant" && (
 						chatgpt.state === "complete" || (chatgpt.state === null && !stopVisible)
 					),
