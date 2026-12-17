@@ -284,7 +284,11 @@ export async function withChatCdpPage<T>(
 		const popovers = controlledId ? [document.getElementById(controlledId)].filter(Boolean) :
 			[...document.querySelectorAll(popupSelector)].filter(node => !node.parentElement?.closest(popupSelector));
 	`;
-	const headingsSelector = 'h1,h2,h3,h4,h5,h6,[role="heading"]';
+	const selectedLevel = `
+		const levelNodes = owner?.querySelectorAll('[data-effort-header="true"] span[data-effort-only]');
+		const levelNode = levelNodes?.length === 1 && visible(levelNodes[0]) ? levelNodes[0] : null;
+		const level = (levelNode?.innerText ?? levelNode?.textContent ?? "").trim();
+	`;
 	let effortUrl: string | undefined;
 	const evaluateEffort = async <R>(body: string, scanner?: string): Promise<R> => {
 		const result = await evaluate<R | "route_changed">(body, scanner);
@@ -363,7 +367,8 @@ export async function withChatCdpPage<T>(
 				const sliders = expanded
 					? popovers.flatMap(popup => [...popup.querySelectorAll('[role="slider"]')].filter(node =>
 						!node.closest("[hidden], [inert]") &&
-						(controlledId || !node.closest("[aria-hidden=true]")) &&
+						(controlledId || !node.closest("[aria-hidden=true]") ||
+							node.closest('[data-merged-picker="true"] [data-reasoning-slider="true"]')) &&
 						getComputedStyle(node).visibility === "visible" && getComputedStyle(node).display !== "none"))
 					: [];
 				const slider = sliders.length === 1 ? sliders[0] : null;
@@ -384,8 +389,8 @@ export async function withChatCdpPage<T>(
 				});
 				const positions = new Set(rows.map(row => row.ordinal));
 				const requested = ${target};
-				const headings = [...owner?.querySelectorAll(${JSON.stringify(headingsSelector)}) ?? []].filter(visible);
-				const selectedLabel = headings.length === 1 ? text(headings[0]).toLowerCase() : "";
+				${selectedLevel}
+				const selectedLabel = level.toLowerCase();
 				const restoring = ${mode === "rollback" || mode === "restore"};
 				const expectedLabels = restoring ? [${JSON.stringify(effortSelection?.priorLabel ?? "")}] :
 					requested === 3 ? ["extra high", "heavy"] : requested === 4 ? ["max"] : [];
@@ -395,6 +400,8 @@ export async function withChatCdpPage<T>(
 				else if (range === 5) {
 					if (!selectedLabel || requested === 5 || (value === requested && expectedLabels.length &&
 						!expectedLabels.includes(selectedLabel))) predicate = "label_mismatch";
+					else if (owner.querySelectorAll('span[data-selected="true"]').length !== value + 1)
+						predicate = "ordinal_mismatch";
 				} else if (positions.size === 0) predicate = "ordinal_missing";
 				else if (positions.size !== 1 || !positions.has(value + 1) ||
 					rows.some(row => row.count !== range + 1)) predicate = "ordinal_mismatch";
@@ -464,11 +471,11 @@ export async function withChatCdpPage<T>(
 							return value !== null && /^-?[0-9]{1,3}$/.test(value) ? Number(value) : null;
 						};
 						const slider = sliders.length === 1 ? sliders[0] : null;
-						const headings = [...owner.querySelectorAll(${JSON.stringify(headingsSelector)})].filter(visible);
+						${selectedLevel}
 						return {
 							nodes,
 							slider: slider && { min: number(slider, "min"), max: number(slider, "max"), now: number(slider, "now") },
-							heading: headings.length === 1 ? redactText(headings[0].innerText ?? headings[0].textContent ?? "") : null,
+							heading: level ? redactText(level) : null,
 						};
 					`, "() => null");
 					let inspection = await read();

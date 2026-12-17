@@ -1745,16 +1745,19 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 
 test.each([
 	{ scenario: "CLI reports composer mismatch without draft text", cli: true, mismatch: true, current: true, start: 2, moves: [], final: 2, reason: "composer_mismatch" },
-	{ scenario: "Astra textless stops prove Heavy by heading", astra: true, heavy: true, start: 2, moves: [1], restore: false, final: 3 },
+	{ scenario: "Astra merged picker proves Heavy", astra: true, heavy: true, start: 2, moves: [1], restore: false, final: 3 },
+	{ scenario: "Astra hidden slider without aria-controls", astra: true, heavy: true, uncontrolled: true, start: 2, moves: [1], restore: false, final: 3 },
+	{ scenario: "Astra refuses mismatched selected stop count", astra: true, heavy: true, wrongOrdinal: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "ordinal_mismatch" },
+	{ scenario: "Astra rechecks stop count after typing", astra: true, heavy: true, ordinalChanges: true, start: 2, moves: [1], restore: false, final: 3, reason: "effort_unconfirmed", predicate: "ordinal_mismatch" },
 	{ scenario: "Astra max", astra: true, max: true, start: 2, moves: [2], restore: false, final: 4 },
-	{ scenario: "Astra restores the prior heading and slider index", astra: true, heavy: true, start: 1, moves: [2, -2], final: 1 },
+	{ scenario: "Astra restores the prior label and slider index", astra: true, heavy: true, start: 1, moves: [2, -2], final: 1 },
 	{ scenario: "Astra refuses Max at index five", astra: true, max: true, maxAtEnd: true, start: 1, moves: [3], restore: false, final: 4, reason: "effort_unconfirmed", predicate: "label_mismatch" },
 	{ scenario: "Astra confirms the selected label again after typing", astra: true, max: true, changedLabel: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_unconfirmed", predicate: "label_mismatch" },
 	{ scenario: "Astra refuses an unsupported slider range", astra: true, heavy: true, unsupportedRange: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "slider_range" },
 	{ scenario: "Astra refuses reordered Heavy", astra: true, heavy: true, reordered: true, start: 2, moves: [1], restore: false, final: 3, reason: "effort_unconfirmed", predicate: "label_mismatch" },
-	{ scenario: "Astra omits the heading", astra: true, heavy: true, missingLabel: true, cli: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
-	{ scenario: "Astra has two headings", astra: true, heavy: true, duplicate: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
-	{ scenario: "inspect-effort reads and closes the popup", astra: true, inspectEffort: true, start: 2, moves: [], final: 2 },
+	{ scenario: "Astra omits the effort label", astra: true, heavy: true, missingLabel: true, cli: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "Astra has two effort labels", astra: true, heavy: true, duplicate: true, start: 2, moves: [], final: 2, reason: "effort_unconfirmed", predicate: "label_mismatch" },
+	{ scenario: "inspect-effort reads and closes the popup", astra: true, inspectEffort: true, start: 3, moves: [], final: 3 },
 	{ scenario: "inspect-effort waits for the closing transition", astra: true, inspectEffort: true, delayedClose: true, start: 2, moves: [], final: 2 },
 	{ scenario: "inspect-effort refuses when the popup stays open", astra: true, inspectEffort: true, keepsOpen: true, start: 2, moves: [], final: 2 },
 	{ scenario: "Astra selected label contradicts index", astra: true, max: true, wrongSelectedLabel: true, start: 2, moves: [2], restore: false, final: 4, reason: "effort_unconfirmed", predicate: "label_mismatch" },
@@ -1802,35 +1805,49 @@ test.each([
 		popup.toggleAttribute("hidden", !open);
 	};
 	const labels = ["Fixture 1", "Light", "Standard", "Extra High", "Pro"];
+	const effortLabel = document.createElement("span");
+	const stops: Element[] = [];
 	if (fixture.astra) {
 		labels[4] = "Max";
 		labels.push("Pro");
 		if (fixture.reordered) [labels[3], labels[4]] = [labels[4]!, "Heavy"];
 		if (fixture.maxAtEnd) [labels[3], labels[4], labels[5]] = ["Pro", "Heavy", "Max"];
+		const menu = popup.querySelector('[role="menu"]')!;
+		menu.setAttribute("data-merged-picker", "true");
+		const header = document.createElement("div");
+		header.setAttribute("data-effort-header", "true");
+		const model = document.createElement("span");
+		model.textContent = "6.3 Astra";
+		model.setAttribute("data-model-selection-label", "");
+		model.setAttribute("aria-describedby", "fixture-opaque-reference");
+		header.append(model);
+		effortLabel.setAttribute("data-effort-only", "");
+		if (!fixture.missingLabel) header.append(effortLabel);
+		if (fixture.duplicate) {
+			const duplicate = effortLabel.cloneNode();
+			duplicate.textContent = "Extra High";
+			header.append(duplicate);
+		}
+		menu.prepend(header);
 		slider.setAttribute("aria-valuemax", fixture.unsupportedRange ? "6" : "5");
+		slider.setAttribute("aria-hidden", "true");
+		const rail = slider.parentElement!;
+		rail.setAttribute("data-model-picker-power-slider", "");
+		const row = document.createElement("div");
+		row.setAttribute("role", "menuitem");
+		row.setAttribute("data-reasoning-slider", "true");
+		rail.replaceWith(row);
+		row.append(rail);
 		for (const index of labels.keys()) {
-			const stop = document.createElement("button");
+			const stop = document.createElement("span");
 			stop.setAttribute("data-value", String(index));
 			if (fixture.locked && index === 4) stop.setAttribute("aria-disabled", "true");
-			popup.querySelector('[role="menu"]')!.append(stop);
+			rail.append(stop);
+			stops.push(stop);
 		}
-	}
-	const heading = document.createElement("h2");
-	if (fixture.astra) {
-		status.remove();
-		const menu = popup.querySelector('[role="menu"]')!;
-		if (!fixture.missingLabel) menu.append(heading);
-		if (fixture.duplicate) {
-			const secondHeading = document.createElement("h3");
-			secondHeading.textContent = "Extra High";
-			menu.append(secondHeading);
-		}
+		status.setAttribute("aria-live", "polite");
+		status.textContent = "Synthetic status";
 		if (fixture.inspectEffort) {
-			const line = document.createElement("p");
-			line.textContent = "6.3 Astra ›";
-			line.setAttribute("data-state", "open");
-			line.setAttribute("aria-describedby", "fixture-opaque-reference");
-			menu.append(line);
 			conversation.textContent = "Outside transcript must never be reported";
 			composer.textContent = "Outside draft must never be reported";
 		}
@@ -1838,11 +1855,14 @@ test.each([
 	const stepWidth = 100 / (labels.length - 1);
 	const show = (value: number, refreshLabel = true) => {
 		slider.setAttribute("aria-valuenow", String(value));
-		if (refreshLabel && fixture.astra) heading.textContent = fixture.wrongSelectedLabel && value === 4 ? "Extra High" : labels[value]!;
+		for (const [index, stop] of stops.entries()) {
+			stop.setAttribute("data-selected", String(index <= value - Number(Boolean(fixture.wrongOrdinal))));
+		}
+		if (refreshLabel && fixture.astra) effortLabel.textContent = fixture.wrongSelectedLabel && value === 4 ? "Extra High" : labels[value]!;
 		if (refreshLabel && !fixture.astra) status.textContent =
 			`${labels[value]}, ${value + 1} of ${labels.length}${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
 	};
-	if (fixture.simple) button.removeAttribute("aria-controls");
+	if (fixture.simple || fixture.uncontrolled) button.removeAttribute("aria-controls");
 	if (fixture.live) {
 		popup.append(status);
 		slider.setAttribute("aria-hidden", "true");
@@ -1914,7 +1934,8 @@ test.each([
 				typed();
 				composer.textContent = fixture.mismatch ? "Reply NO" : text;
 				if (fixture.reset || fixture.navigate) show(fixture.start ?? 4);
-				if (fixture.changedLabel) heading.textContent = "Pro";
+				if (fixture.changedLabel) effortLabel.textContent = "Pro";
+				if (fixture.ordinalChanges) stops[0]!.setAttribute("data-selected", "false");
 				if (fixture.navigate) location = new URL("/c/fixture-other", tab.url);
 			},
 			dispatchMouseEvent: async ({ type, x, buttons }: { type: string; x: number; buttons?: number }) => {
@@ -1971,10 +1992,11 @@ test.each([
 			expect(result).not.toHaveProperty("nodes");
 		} else {
 			expect(result).toMatchObject({
-				slider: { min: 0, max: 5, now: 2 },
-				heading: "Standard",
+				slider: { min: 0, max: 5, now: fixture.start },
+				heading: labels[fixture.start ?? 4],
 				nodes: expect.arrayContaining([
-					expect.objectContaining({ tag: "p", text: "6.3 Astra ›", attributes: { "data-state": "open", "aria-describedby": "[redacted]" } }),
+					expect.objectContaining({ tag: "span", text: "6.3 Astra", attributes: { "data-model-selection-label": "", "aria-describedby": "[redacted]" } }),
+					expect.objectContaining({ tag: "span", role: "slider", attributes: expect.objectContaining({ "aria-hidden": "true" }) }),
 				]),
 			});
 			expect(button.getAttribute("aria-expanded")).toBe("false");
@@ -1982,7 +2004,7 @@ test.each([
 		}
 		expect(JSON.stringify(result)).not.toContain("Outside");
 		expect(moves).toEqual([]);
-		expect(slider.getAttribute("aria-valuenow")).toBe("2");
+		expect(slider.getAttribute("aria-valuenow")).toBe(String(fixture.start));
 		expect(typed).not.toHaveBeenCalled();
 		expect(submitted).not.toHaveBeenCalled();
 		return;
@@ -2022,7 +2044,7 @@ test.each([
 		if (fixture.predicate) expect(result).toMatchObject({ effort_predicate: fixture.predicate });
 		if (fixture.reset && !fixture.astra) expect(result).toMatchObject({ cleared: true, composer_left_text: false, effort_restored: true });
 		if (fixture.navigate) expect(result.effort_restored).toBe(false);
-		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel ? 1 : 0);
+		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel || fixture.ordinalChanges ? 1 : 0);
 	} else {
 		expect(result).toMatchObject({ state: "sent" });
 		expect(submitted).toHaveBeenCalledTimes(1);
