@@ -23,6 +23,34 @@ function fixture(name: string) {
 	return { document, visible };
 }
 
+test("ChatGPT suggestion decoration leaves an otherwise empty composer empty", () => {
+	const { document } = parseHTML(`
+		<div id="prompt-textarea" class="ProseMirror" contenteditable="true">
+			<p class="placeholder" data-placeholder="Write a message"><span class="ProseMirror-widget" contenteditable="false"><span>Suggested reply</span></span></p>
+		</div>
+	`);
+	expect(snapshotChat(document, () => true, "document").composer).toBe("");
+});
+
+test("ChatGPT keeps typed text beside either kind of decoration and across paragraphs", () => {
+	const { document } = parseHTML(
+		'<div id="prompt-textarea" class="ProseMirror" contenteditable="true">' +
+		'<p>Keep <span class="ProseMirror-widget">widget</span><strong>this</strong>' +
+		'<span contenteditable="false"><span>decoration</span></span> draft.</p><p>Second line.</p></div>',
+	);
+	const composer = element(document, "#prompt-textarea");
+	expect(snapshotChat(document, () => true, "document").composer).toBe("Keep this draft.\nSecond line.");
+	expect(composer.querySelectorAll(".ProseMirror-widget, [contenteditable=false]")).toHaveLength(2);
+});
+
+test("ChatGPT treats the plain placeholder paragraph as empty", () => {
+	const { document } = parseHTML(
+		'<div id="prompt-textarea" class="ProseMirror" contenteditable="true">' +
+		'<p class="placeholder" data-placeholder="Write a message"><br></p></div>',
+	);
+	expect(snapshotChat(document, () => true, "document").composer).toBe("");
+});
+
 test("Enter is issued once and sent requires both a fresh equal turn and an empty composer", async () => {
 	const { document, visible } = fixture("current");
 	const composer = element(document, '[role="textbox"]');

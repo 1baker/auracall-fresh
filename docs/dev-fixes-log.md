@@ -1,3 +1,7 @@
+## 2026-12-17 · ChatGPT composer decorations
+
+ChatGPT composer readiness excludes ProseMirror widgets and non-editable descendants from draft text. Text typed beside a decoration remains part of the draft.
+
 ## 2026-12-17 · #2287 Superhuman echo confirmation
 
 Superhuman compares the fresh user echo without its screen-reader-only label and ignores trailing blank quote-marker lines on both sides. Text on quoted lines still participates in confirmation.

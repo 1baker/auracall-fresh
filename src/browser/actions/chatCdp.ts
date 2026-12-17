@@ -525,6 +525,14 @@ export function chatDom(
 			));
 	const text = (node: HTMLElement) => {
 		if (node.tagName === "TEXTAREA") return (node as HTMLTextAreaElement).value;
+		if (!transcript && !superhuman && !dots && node.matches('.ProseMirror[contenteditable="true"]')) {
+			const decoration = '.ProseMirror-widget, [contenteditable="false"]';
+			if (node.querySelector(decoration)) {
+				// Filter a detached copy so observing the draft never changes the editor.
+				node = node.cloneNode(true) as HTMLElement;
+				node.querySelectorAll(decoration).forEach((widget) => widget.remove());
+			}
+		}
 		const paragraphs = Array.from(node.children);
 		if (paragraphs.length && paragraphs.every((child) => child.tagName === "P")) {
 			if (!transcript) return paragraphs.map((child) => child.textContent ?? "").join("\n");
