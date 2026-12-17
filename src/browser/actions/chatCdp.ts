@@ -82,7 +82,7 @@ export const CHAT_CDP_PROVIDERS = {
 		origin: "https://go.superhuman.com",
 		selectors: {
 			...CHAT_CDP_SELECTORS,
-			composer: ['[data-testid="go-one-chat-input"] textarea[placeholder="Chat with Go"]'],
+			composer: ['[data-testid="go-one-chat-input"] textarea[placeholder^="Chat with "]'],
 			send: ['[data-testid="go-one-chat-input"] button[aria-label="Send message"]'],
 			stop: '[data-testid="AssistantChatMessage"]:not([data-message-state="final"])',
 			region: '[data-testid="chat-scrollport"][role="log"]',
@@ -376,13 +376,17 @@ export function chatDom(
 		}
 		return [];
 	};
-	const editors = choose(document, selectors.composer).filter(
-		(node) => !node.closest('dialog, [role="dialog"]') && enabled(node),
+	const superhuman = selectors.superhuman;
+	const editorCandidates = superhuman
+		? Array.from(document.querySelectorAll(selectors.composer.join(", ")))
+		: choose(document, selectors.composer);
+	const editors = editorCandidates.filter(
+		(node) => (!superhuman || visible(node)) && !node.closest('dialog, [role="dialog"]') && enabled(node),
 	);
 	const regions = Array.from(document.querySelectorAll(selectors.region)).filter(visible);
-	const superhuman = selectors.superhuman;
 	const region = regions.length === 1 ? regions[0] : regions.length === 0 && !superhuman ? document : null;
-	const composer = (region || (superhuman && regions.length === 0)) && editors.length === 1 ? (editors[0] as HTMLElement) : null;
+	const uniqueEditor = editors.length === 1 && (!superhuman || editorCandidates.length === 1);
+	const composer = (region || (superhuman && regions.length === 0)) && uniqueEditor ? (editors[0] as HTMLElement) : null;
 	const transcript = selectors.transcript;
 	const form = composer && (transcript || superhuman
 		? document

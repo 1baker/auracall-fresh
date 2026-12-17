@@ -3,6 +3,7 @@ import { parseHTML } from "linkedom";
 import { expect, test, vi } from "vitest";
 import {
 	snapshotChat,
+	chatReadiness,
 	sendChat,
 	waitChat,
 	readChatTurns,
@@ -1065,6 +1066,32 @@ const goReceipt = {
 	state: "sent", document: "document", userKey: `${goTask}:2`, userText: "Second question",
 	action: "click", baselineAssistantKeys: ["10000000-0000-4000-8000-000000000001"],
 } as const;
+
+test.each(["AI Rewriter", "Grammarly", "Go"])("Superhuman finds the %s composer", (name) => {
+	const { document } = parseHTML(
+		`<div data-testid="go-one-chat-input"><textarea placeholder="Chat with ${name}"></textarea></div>`,
+	);
+	const snapshot = snapshotChat(document, () => true, "document", false, "superhuman");
+
+	expect(chatReadiness(snapshot)).toMatchObject({
+		composer_present: true,
+		target_ready: true,
+	});
+});
+
+test.each([
+	["duplicate matches", '<div data-testid="go-one-chat-input"><textarea placeholder="Chat with AI Rewriter"></textarea><textarea placeholder="Chat with Go"></textarea></div>'],
+	["a hidden duplicate", '<div data-testid="go-one-chat-input"><textarea placeholder="Chat with Grammarly"></textarea><textarea hidden placeholder="Chat with Grammarly"></textarea></div>'],
+	["a match outside the composer", '<textarea placeholder="Chat with Grammarly"></textarea>'],
+])("Superhuman reports no ready composer with %s", (_case, html) => {
+	const { document } = parseHTML(html);
+	const snapshot = snapshotChat(document, (node) => !node.closest("[hidden]"), "document", false, "superhuman");
+
+	expect(chatReadiness(snapshot)).toMatchObject({
+		composer_present: false,
+		target_ready: false,
+	});
+});
 
 test("Superhuman wait fails immediately on an unknown enabled thread control", async () => {
 	const { document, visible } = fixture("superhuman-two-exchanges");
