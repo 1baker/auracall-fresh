@@ -137,15 +137,20 @@ test.each([
 	});
 });
 
-const gradingHeader = "[from claude · fixture-request.123 · 0]>";
-const gradingPrompt = `${gradingHeader} ${"Synthetic grading text. ".repeat(110)}Final paragraph.`;
-const gradingPrefix = gradingPrompt.slice(0, 2_200);
+const gradingHeader = "[from claude · fixture-request.123 · 0]";
+const gradingLines = [
+	"Synthetic grading text. ".repeat(80).trimEnd(),
+	"More synthetic grading text. ".repeat(80).trimEnd(),
+	"Final paragraph.",
+].map((line) => `> ${line}`);
+const gradingPrompt = `${gradingHeader}\n${gradingLines.join("\n")}`;
+const gradingPrefix = `${gradingHeader}${gradingLines.join("\n")}`.slice(0, 2_600);
 
 test.each([
 	{ scenario: "matching collapsed prefix", prompt: gradingPrompt, echo: gradingPrefix, control: "button", sent: true },
 	{ scenario: "different request ID", prompt: gradingPrompt, echo: gradingPrefix.replace(".123", ".456"), control: "button", sent: false },
 	{ scenario: "diverging text", prompt: gradingPrompt, echo: gradingPrefix.replace("Synthetic", "Different"), control: "role", sent: false },
-	{ scenario: "too short", prompt: gradingPrompt, echo: gradingPrefix.slice(0, 1_999), control: "button", sent: false },
+	{ scenario: "too short", prompt: gradingPrompt, echo: gradingPrefix.slice(0, 2_200), control: "button", sent: false },
 	{ scenario: "short uncollapsed echo", prompt: "Short fixture prompt", echo: "Short fixture prompt", control: null, sent: true },
 ])("ChatGPT checks $scenario before confirming a transcript echo", async ({ prompt, echo, control, sent }) => {
 	const { document } = parseHTML(`
@@ -165,7 +170,13 @@ test.each([
 	};
 	const page = {
 		observe,
-		type: async (value: string) => { composer.textContent = value; },
+		type: async (value: string) => {
+			composer.replaceChildren(...value.split("\n").map((line) => {
+				const paragraph = document.createElement("p");
+				paragraph.textContent = line;
+				return paragraph;
+			}));
+		},
 		dispatch: async () => {
 			composer.textContent = "";
 			main.innerHTML = chatGptTranscriptPair("new", "complete", echo, "Final reply");

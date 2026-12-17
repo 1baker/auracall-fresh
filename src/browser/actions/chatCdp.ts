@@ -843,11 +843,11 @@ function matchesEcho(snapshot: ChatSnapshot, turn: Turn, expected: string): bool
 	}
 	if (snapshot.superhuman) return normalizeSuperhumanEcho(received) === normalizeSuperhumanEcho(expected);
 	if (turn.chatgptTranscript) {
-		const echo = normalizePrompt(received);
-		const prompt = normalizePrompt(expected);
-		if (turn.chatgptTranscript === "full") return echo === prompt;
-		// Only bridge-tagged prompts have an identity that can bind a partial echo.
-		const header = /^\[from [^·\]]+ · [\w.-]+ · \d+\]>/.exec(prompt)?.[0];
+		if (turn.chatgptTranscript === "full") return normalizePrompt(received) === normalizePrompt(expected);
+		// A collapsed bubble can omit the line break before the bridge's quoted body.
+		const echo = received.replace(/\s+/g, "");
+		const prompt = expected.replace(/\s+/g, "");
+		const header = /^\[from[^·\]]+·[\w.-]+·\d+\]>/.exec(prompt)?.[0];
 		return Boolean(header && echo.startsWith(header) && prompt.startsWith(echo) &&
 			echo.length >= Math.min(prompt.length, 2_000));
 	}
