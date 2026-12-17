@@ -2135,3 +2135,108 @@ test.each(["hidden", "hydrated"] as const)("bound ChatGPT send preflight with a 
 		vi.useRealTimers();
 	}
 });
+
+test("inspect-attachment refuses the hub tab before CDP access", async () => {
+	const { home } = sharedTabFixture();
+	try {
+		expect(await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"]))
+			.toMatchObject({ state: "failed", reason: "shared_tab_owned_by_hub" });
+		expect(cdp.list).not.toHaveBeenCalled();
+		expect(cdp.attach).not.toHaveBeenCalled();
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test.each(["removed", "outside", "ambiguous", "unchanged"] as const)(
+	"inspect-attachment reports a redacted diagnostic when removal is %s",
+	async (scenario) => {
+		const url = "https://claude.ai/new";
+		const { document, window } = parseHTML(readFileSync(
+			new URL("../fixtures/chat-cdp/claude-composer.html", import.meta.url), "utf8",
+		));
+		const scope = document.querySelector('[data-testid="chat-input"]')?.parentElement;
+		const send = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]');
+		assert(scope && send);
+		const input = document.createElement("input");
+		input.setAttribute("type", "file");
+		Object.defineProperty(input, "files", { value: [] });
+		scope.append(input);
+		Object.defineProperty(document, "visibilityState", { value: "visible" });
+		const clickSend = vi.fn();
+		const type = vi.fn();
+		send.click = clickSend;
+		let card: Element | undefined;
+		let observations = 0;
+		const remove = vi.fn(() => {
+			expect(observations).toBeGreaterThan(2);
+			if (scenario === "removed") card?.remove();
+		});
+		const upload = vi.fn(async ({ objectId, files }: { objectId: string; files: string[] }) => {
+			expect(objectId).toBe("fixture-input");
+			expect(files).toHaveLength(1);
+			const [file] = files;
+			assert(file);
+			expect(file.split("/").at(-1)).toBe("attachment-inspection.md");
+			expect(readFileSync(file)).toHaveLength(20_480);
+			const holder = document.createElement("div");
+			holder.innerHTML = '<section data-testid="attachment-chip" aria-busy="true" title="Markdown document"><span>attachment-inspection.md</span><small>20 KB</small><p>synthetic hidden prose</p></section><button aria-label="Manage files" data-testid="manage">Manage</button>';
+			card = holder.querySelector("section") ?? undefined;
+			assert(card);
+			scope.append(holder);
+			const button = document.createElement("button");
+			button.setAttribute("aria-label", "Remove attachment");
+			button.setAttribute("data-testid", "remove");
+			button.click = remove;
+			(scenario === "outside" ? holder : card).append(button);
+			if (scenario === "ambiguous") card.append(button.cloneNode());
+			if (scenario === "removed") {
+				remove.mockImplementation(() => {
+					expect(observations).toBeGreaterThan(2);
+					holder.remove();
+				});
+			}
+		});
+		cdp.list.mockResolvedValue([{ ...tab, url }]);
+		cdp.attach.mockResolvedValue({
+			close: vi.fn().mockResolvedValue(undefined),
+			["DOM"]: { setFileInputFiles: upload },
+			["Input"]: { insertText: type },
+			["Runtime"]: {
+				releaseObject: vi.fn(),
+				evaluate: async ({ expression, returnByValue }: { expression: string; returnByValue: boolean }) => {
+					if (card && ++observations === 3) card.removeAttribute("aria-busy");
+					for (const node of document.querySelectorAll("*")) {
+						Object.defineProperty(node, "getBoundingClientRect", {
+							configurable: true, value: () => ({ width: 10, height: 10 }),
+						});
+					}
+					const value = runInNewContext(expression, {
+						document, window, location: new URL(url), performance: { timeOrigin: 123 },
+						["Element"]: window.Element, getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+					});
+					return { result: !returnByValue && value === input ? { objectId: "fixture-input" } : { value } };
+				},
+			},
+		});
+		const result = await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"]);
+		expect(result).toMatchObject(scenario === "removed"
+			? { state: "inspected", cleared: true }
+			: { state: "failed", reason: "attachment_remove_unconfirmed", cleared: false });
+		expect(result.nodes).toEqual(expect.arrayContaining([
+			expect.objectContaining({ tag: "section", attributes: { "data-testid": "attachment-chip", title: "Markdown document" } }),
+			expect.objectContaining({ tag: "span", text: ["attachment-inspection.md"] }),
+			expect.objectContaining({ tag: "small", text: ["20 KB"] }),
+		]));
+		expect(result.buttons).toEqual(expect.arrayContaining([
+			expect.objectContaining({ ariaLabel: "Remove attachment", testId: "remove", insideCard: scenario !== "outside" }),
+			expect.objectContaining({ ariaLabel: "Manage files", testId: "manage", insideCard: false }),
+		]));
+		expect(JSON.stringify(result)).not.toContain("synthetic hidden prose");
+		expect(upload).toHaveBeenCalledOnce();
+		expect(remove).toHaveBeenCalledTimes(scenario === "removed" || scenario === "unchanged" ? 1 : 0);
+		expect(clickSend).not.toHaveBeenCalled();
+		expect(type).not.toHaveBeenCalled();
+	},
+	10_000,
+);
