@@ -1,3 +1,7 @@
+## 2026-12-17 · Claude paste send confirmation
+
+Offline fixtures cover immediate and delayed paste thumbnails on a new keyed human row, plus stale, mismatched, unkeyed, and streaming-only observations. The matching fixture also collects a synthetic reply using the send receipt.
+
 ## 2026-12-17 · #2281 Claude paste scope
 
 Offline fixtures exercise verified paste-card inspection and cleanup while the unique Send button is hidden and disabled, refusal when a hidden duplicate is present, and zero clicks when Send becomes hidden or disabled at dispatch. The PM owns live inspection.

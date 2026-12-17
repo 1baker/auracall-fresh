@@ -1,3 +1,7 @@
+## 2026-12-17 · Claude paste send confirmation
+
+Claude paste sends confirm when a fresh keyed human transcript row shows one settled paste thumbnail with the expected line count. Confirmation polls for a late card until the existing deadline. Without the matching row and card, delivery stays uncertain and the dispatch is never repeated.
+
 ## 2026-12-17 · #2281 Claude paste scope
 
 Claude paste inspection locates the composer scope from the unique Send button in the document, including when an empty composer hides and disables that button. Missing or duplicate Send elements prevent paste inspection. Dispatch still requires a visible and enabled Send.
