@@ -361,6 +361,13 @@ try {
 				error instanceof ChatCdpCommandError && { message: error.message }),
 			screenshotPath: null,
 			...(sendFailure && { composer_left_text: false, cleared: false, visibility: null }),
+			...(process.argv[2] === "inspect-attachment" && {
+				cleared: false, before: null, after: null, nodes: [], buttons: [], fileInputs: [],
+				trace: {
+					selectedInput: null, selectionReason: reason, setFileInputFiles: "not_attempted",
+					events: null, addedNodes: [], alerts: [], observationMs: 0,
+				},
+			}),
 		}));
 		process.exitCode = 1;
 	}

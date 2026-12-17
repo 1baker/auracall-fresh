@@ -2148,20 +2148,27 @@ test("inspect-attachment refuses the hub tab before CDP access", async () => {
 	}
 });
 
-test.each(["removed", "outside", "ambiguous", "unchanged"] as const)(
+test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-card", "cdp-error"] as const)(
 	"inspect-attachment reports a redacted diagnostic when removal is %s",
 	async (scenario) => {
 		const url = "https://claude.ai/new";
-		const { document, window } = parseHTML(readFileSync(
-			new URL("../fixtures/chat-cdp/claude-composer.html", import.meta.url), "utf8",
-		));
+		const fixture = readFileSync(new URL("../fixtures/chat-cdp/claude-composer.html", import.meta.url), "utf8");
+		const { document, window } = parseHTML(`<!doctype html><html><body>${fixture.replace("<!doctype html>", "")}</body></html>`);
 		const scope = document.querySelector('[data-testid="chat-input"]')?.parentElement;
 		const send = document.querySelector<HTMLButtonElement>('[data-testid="chat-input-send"]');
 		assert(scope && send);
 		const input = document.createElement("input");
 		input.setAttribute("type", "file");
-		Object.defineProperty(input, "files", { value: [] });
-		scope.append(input);
+		Object.defineProperty(input, "files", { value: [], configurable: true });
+		if (scenario !== "missing-input") scope.append(input);
+		input.setAttribute("accept", ".md");
+		const external = document.createElement("input");
+		external.setAttribute("type", "file");
+		external.setAttribute("multiple", "");
+		external.setAttribute("hidden", "");
+		external.setAttribute("aria-label", "Other upload");
+		Object.defineProperty(external, "files", { value: [] });
+		document.body.append(external);
 		Object.defineProperty(document, "visibilityState", { value: "visible" });
 		const clickSend = vi.fn();
 		const type = vi.fn();
@@ -2179,6 +2186,17 @@ test.each(["removed", "outside", "ambiguous", "unchanged"] as const)(
 			assert(file);
 			expect(file.split("/").at(-1)).toBe("attachment-inspection.md");
 			expect(readFileSync(file)).toHaveLength(20_480);
+			if (scenario === "cdp-error") throw new Error("synthetic raw CDP error");
+			Object.defineProperty(input, "files", { value: [{}], configurable: true });
+			input.dispatchEvent(new window.Event("input", { bubbles: true }));
+			if (scenario === "no-card") {
+				const alert = document.createElement("div");
+				alert.setAttribute("role", "alert");
+				alert.textContent = "synthetic alert prose";
+				document.body.append(alert);
+				return;
+			}
+			input.dispatchEvent(new window.Event("change", { bubbles: true }));
 			const holder = document.createElement("div");
 			holder.innerHTML = '<section data-testid="attachment-chip" aria-busy="true" title="Markdown document"><span>attachment-inspection.md</span><small>20 KB</small><p>synthetic hidden prose</p></section><button aria-label="Manage files" data-testid="manage">Manage</button>';
 			card = holder.querySelector("section") ?? undefined;
@@ -2194,6 +2212,7 @@ test.each(["removed", "outside", "ambiguous", "unchanged"] as const)(
 				remove.mockImplementation(() => {
 					expect(observations).toBeGreaterThan(2);
 					holder.remove();
+					Object.defineProperty(input, "files", { value: [], configurable: true });
 				});
 			}
 		});
@@ -2219,7 +2238,33 @@ test.each(["removed", "outside", "ambiguous", "unchanged"] as const)(
 				},
 			},
 		});
+		const noCard = ["missing-input", "no-card", "cdp-error"].includes(scenario);
 		const result = await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"]);
+		expect(result.before.nodes).toEqual(expect.any(Array));
+		expect(result.before.fileInputs).toContainEqual(expect.objectContaining({
+			insideComposer: false, insideComposerRegion: false, multiple: true, hidden: true,
+			fileCount: 0, attributes: { "aria-label": "Other upload" },
+		}));
+		expect(result.after.nodes).toEqual(expect.any(Array));
+		if (noCard) {
+			expect(result).toMatchObject({ state: "failed", reason: "attachment_unconfirmed" });
+			expect(result.trace.setFileInputFiles).toBe(scenario === "missing-input" ? "not_attempted" : scenario === "cdp-error" ? "error" : "ok");
+			expect(result.after.fileInputs).toHaveLength(scenario === "missing-input" ? 1 : 2);
+			if (scenario === "no-card") {
+				expect(result.after.fileInputs).toContainEqual(expect.objectContaining({
+					insideComposer: true, accept: ".md", fileCount: 1, eligible: true,
+				}));
+				expect(result.trace.events).toEqual({ input: 1, change: 0 });
+				expect(result.trace.alerts).toContainEqual({ role: "alert", textLength: 21 });
+				expect(JSON.stringify(result)).not.toContain("synthetic alert prose");
+			}
+			expect(JSON.stringify(result)).not.toContain("synthetic raw CDP error");
+			expect(clickSend).not.toHaveBeenCalled();
+			expect(type).not.toHaveBeenCalled();
+			return;
+		}
+		expect(result.trace.events).toEqual({ input: 1, change: 1 });
+		expect(result.trace.addedNodes).toEqual(expect.arrayContaining([expect.objectContaining({ tag: "section" })]));
 		expect(result).toMatchObject(scenario === "removed"
 			? { state: "inspected", cleared: true }
 			: { state: "failed", reason: "attachment_remove_unconfirmed", cleared: false });
@@ -2238,5 +2283,5 @@ test.each(["removed", "outside", "ambiguous", "unchanged"] as const)(
 		expect(clickSend).not.toHaveBeenCalled();
 		expect(type).not.toHaveBeenCalled();
 	},
-	10_000,
+	20_000,
 );

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -46,9 +47,24 @@ type AttachmentStructure = {
 	nodes: { path: number[]; tag: string; role: string | null; attributes: Record<string, string>; text: string[] }[];
 	buttons: { path: number[]; ariaLabel: string | null; testId: string | null; insideCard: boolean }[];
 };
-type AttachmentInspection = AttachmentStructure & (
+type AttachmentFileInput = {
+	index: number; insideComposer: boolean; insideComposerForm: boolean; insideComposerRegion: boolean;
+	accept: string | null; multiple: boolean; hidden: boolean; display: string;
+	attributes: Record<string, string>; fileCount: number | null; eligible: boolean;
+};
+type AttachmentAlert = { role: string; textLength: number };
+type AttachmentSnapshot = AttachmentStructure & { fileInputs: AttachmentFileInput[] };
+type AttachmentTrace = {
+	selectedInput: number | null; selectionReason: string;
+	setFileInputFiles: "not_attempted" | "error" | "ok";
+	events: { input: number; change: number } | null;
+	addedNodes: AttachmentStructure["nodes"]; alerts: AttachmentAlert[]; observationMs: number;
+};
+type AttachmentInspection = AttachmentSnapshot & {
+	before: AttachmentSnapshot | null; after: AttachmentSnapshot | null; trace: AttachmentTrace;
+} & (
 	{ state: "inspected"; cleared: true } |
-	{ state: "failed"; reason: "attachment_remove_unconfirmed"; cleared: false }
+	{ state: "failed"; reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed"; cleared: false }
 );
 type AttachedChatPage = ChatPage & {
 	inspect(): Promise<ChatTurnStructure[]>;
@@ -763,13 +779,14 @@ export async function withChatCdpPage<T>(
 	let attachmentUrl: string | undefined;
 	const attachmentDirectories: string[] = [];
 	const attachMarkdown = async (
-		prompt: string, baseline: Pick<ChatSnapshot, "document" | "claudeUrl">, fixedName?: string,
+		prompt: string, baseline: Pick<ChatSnapshot, "document" | "claudeUrl">,
+		diagnostic?: { name: string; probeKey: string; selectedInput: number; trace: AttachmentTrace },
 	) => {
 		const bytes = Buffer.from(prompt, "utf8");
 		const directory = await mkdtemp(join(tmpdir(), "claude-brief-"));
 		// A File selected through CDP can still be read after Chrome acknowledges the command.
 		attachmentDirectories.push(directory);
-		const name = fixedName ?? `${basename(directory)}.md`;
+		const name = diagnostic?.name ?? `${basename(directory)}.md`;
 		const file = join(directory, name);
 		await writeFile(file, bytes, { mode: 0o600 });
 		const { result, exceptionDetails } = await command(() => client.Runtime.evaluate({
@@ -781,7 +798,26 @@ export async function withChatCdpPage<T>(
 					return null;
 				const inputs = [...dom.claudeComposerScope?.querySelectorAll('input[type="file"]') ?? []]
 					.filter(node => !node.matches(":disabled") && !node.closest('dialog, [role="dialog"], article, [data-testid="pane-scroller"]'));
-				return inputs.length === 1 && inputs[0].files?.length === 0 ? inputs[0] : null;
+				if (inputs.length !== 1 || inputs[0].files?.length !== 0) return null;
+				const input = inputs[0];
+				${diagnostic ? `
+					if ([...document.querySelectorAll('input[type="file"]')].indexOf(input) !== ${diagnostic.selectedInput}) return null;
+					const key = Symbol.for(${JSON.stringify(diagnostic.probeKey)});
+					const events = { input: 0, change: 0 };
+					const onInput = () => { events.input++; };
+					const onChange = () => { events.change++; };
+					input.addEventListener("input", onInput, true);
+					input.addEventListener("change", onChange, true);
+					document[key] = {
+						events, originalNodes: new WeakSet(document.querySelectorAll("*")),
+						cleanup: () => {
+							input.removeEventListener("input", onInput, true);
+							input.removeEventListener("change", onChange, true);
+							delete document[key];
+						},
+					};
+				` : ""}
+				return input;
 			`, undefined, options.expectedPath, options.guarded),
 			returnByValue: false,
 		}));
@@ -790,7 +826,9 @@ export async function withChatCdpPage<T>(
 		}
 		const objectId = result.objectId;
 		try {
+			if (diagnostic) diagnostic.trace.setFileInputFiles = "error";
 			await command(() => client.DOM.setFileInputFiles({ objectId, files: [file] }));
+			if (diagnostic) diagnostic.trace.setFileInputFiles = "ok";
 			attachmentUrl = baseline.claudeUrl;
 			return { name, bytes: bytes.length, characters: prompt.length };
 		} finally {
@@ -802,17 +840,26 @@ export async function withChatCdpPage<T>(
 			throw new ChatCdpCommandError("invalid_target", "Expected a guarded Claude new-chat tab.");
 		}
 		const name = "attachment-inspection.md";
-		const initial = await evaluate<{ document: string; claudeUrl: string }>(
-			"return { document: identity, claudeUrl: location.href };", "() => null",
-		);
-		type DraftInspection = AttachmentStructure & {
-			cardCount: number; fileSeen: boolean; pending: boolean; emptyText: boolean; emptyInput: boolean;
+		const probeKey = `chat-cdp-attachment-${randomUUID()}`;
+		const trace: AttachmentTrace = {
+			selectedInput: null, selectionReason: "composer_unavailable", setFileInputFiles: "not_attempted",
+			events: null, addedNodes: [], alerts: [], observationMs: 0,
 		};
-		const inspect = (removeIfUnchanged?: DraftInspection) => evaluate<DraftInspection | null>(String.raw`
-			if (identity !== ${JSON.stringify(initial.document)} || location.href !== ${JSON.stringify(initial.claudeUrl)})
-				return null;
-			const root = dom.claudeComposerScope;
-			if (!root) return null;
+		type DraftState = AttachmentStructure & {
+			cardCount: number; fileSeen: boolean; pending: boolean; emptyText: boolean;
+		};
+		type DraftInspection = {
+			document: string; claudeUrl: string; draft: DraftState; fileInputs: AttachmentFileInput[];
+			events: AttachmentTrace["events"]; addedNodes: AttachmentTrace["addedNodes"]; alerts: AttachmentAlert[];
+		};
+		let initial: Pick<ChatSnapshot, "document" | "claudeUrl"> | null = null;
+		const inspect = (removeIfUnchanged?: DraftState) => evaluate<DraftInspection | null>(String.raw`
+			const initial = ${JSON.stringify(initial)};
+			if (initial && (identity !== initial.document || location.href !== initial.claudeUrl)) return null;
+			const sourceRoot = dom.claudeComposerScope;
+			const form = dom.composer?.closest("form");
+			const root = sourceRoot ?? form ?? dom.composer?.parentElement;
+			const probe = document[Symbol.for(${JSON.stringify(probeKey)})];
 			const name = ${JSON.stringify(name)};
 			const excluded = 'dialog, [role="dialog"], article, [data-testid="pane-scroller"]';
 			const size = /^\d[\d,.]*\s*(?:[kmgt]i?b|b|bytes?|characters?)$/i;
@@ -825,7 +872,7 @@ export async function withChatCdpPage<T>(
 				entries.push({ node, path });
 				for (const [index, child] of Array.from(node.children).entries()) visit(child, [...path, index]);
 			};
-			visit(root, []);
+			if (root) visit(root, []);
 			const cardSelector = '[data-testid="attachment-chip"], [data-testid="file-thumbnail"], [data-testid="file-card"], [data-filename]';
 			const cards = entries.map(({ node }) => node).filter(node =>
 				node.matches(cardSelector) && visible(node) && !node.parentElement?.closest(cardSelector));
@@ -837,14 +884,28 @@ export async function withChatCdpPage<T>(
 			const card = cards.length === 1 && named.length > 0 && named.every(({ node }) => cards[0].contains(node))
 				? cards[0] : null;
 			const buttons = entries.filter(({ node }) => node.matches('button, [role="button"]'));
+			const attributes = (node, pattern) => Object.fromEntries(Array.from(node.attributes)
+				.filter(({ name }) => pattern.test(name)).map(({ name, value }) => [name, redactAttribute(value)]));
+			const describe = ({ node, path }) => ({
+				path, tag: node.localName, role: redactAttribute(node.getAttribute("role")),
+				attributes: attributes(node, /^(?:data-|aria-)|^title$/),
+				text: directText(node).map(text => text === name || size.test(text) ? text : "[redacted]"),
+			});
+			const fileInputs = Array.from(document.querySelectorAll('input[type="file"]')).map((node, index) => ({
+				index,
+				insideComposer: Boolean(root?.contains(node)),
+				insideComposerForm: Boolean(form?.contains(node)),
+				insideComposerRegion: Boolean(sourceRoot?.contains(node)),
+				accept: redactAttribute(node.getAttribute("accept")),
+				multiple: node.hasAttribute("multiple"),
+				hidden: !visible(node),
+				display: getComputedStyle(node).display,
+				attributes: attributes(node, /^(?:aria-|data-testid$)/),
+				fileCount: node.files?.length ?? null,
+				eligible: Boolean(sourceRoot?.contains(node) && !node.matches(":disabled") && !node.closest(excluded)),
+			}));
 			const draft = {
-				nodes: entries.map(({ node, path }) => ({
-					path, tag: node.localName, role: redactAttribute(node.getAttribute("role")),
-					attributes: Object.fromEntries(Array.from(node.attributes)
-						.filter(({ name }) => /^(?:data-|aria-)|^title$/.test(name))
-						.map(({ name, value }) => [name, redactAttribute(value)])),
-					text: directText(node).map(text => text === name || size.test(text) ? text : "[redacted]"),
-				})),
+				nodes: entries.map(describe),
 				buttons: buttons.map(({ node, path }) => ({
 					path, ariaLabel: redactAttribute(node.getAttribute("aria-label")),
 					testId: redactAttribute(node.getAttribute("data-testid")), insideCard: Boolean(card?.contains(node) && node !== card),
@@ -854,10 +915,20 @@ export async function withChatCdpPage<T>(
 					'[aria-busy="true"], [role="progressbar"], [data-state="uploading"], [data-state="error"]',
 				)),
 				emptyText: dom.snapshot.composer === "",
-				emptyInput: entries.every(({ node }) => !node.matches('input[type="file"]') || node.files?.length === 0),
+			};
+			const inspection = {
+				document: identity, claudeUrl: location.href, draft, fileInputs,
+				events: probe?.events ?? null,
+				addedNodes: probe ? entries.filter(({ node }) => !probe.originalNodes.has(node)).map(describe) : [],
+				alerts: Array.from(document.querySelectorAll('[role="alert"], [role="status"], [aria-live], [data-sonner-toast], [data-testid*="toast" i]'))
+					.filter(visible)
+					.map(node => ({
+						role: node.matches('[role="alert"]') ? "alert" : node.matches('[role="status"]') ? "status" : "live-region",
+						textLength: (node.textContent ?? "").trim().length,
+					})),
 			};
 			const expected = ${JSON.stringify(removeIfUnchanged ?? null)};
-			if (!expected) return draft;
+			if (!expected) return inspection;
 			if (JSON.stringify(draft) !== JSON.stringify(expected) || !card || draft.pending || !draft.emptyText ||
 				card.contains(dom.composer) || card.querySelector('input[type="file"], [data-testid="chat-input-send"]')) return null;
 			const controls = buttons.map(({ node }) => node).filter(node =>
@@ -867,45 +938,90 @@ export async function withChatCdpPage<T>(
 			if (!control.matches("button") || !visible(control) || control.matches(':disabled, [aria-disabled="true"]') ||
 				control === dom.send || (control.form && control.type !== "button") || control.hasAttribute("form")) return null;
 			control.click();
-			return draft;
+			return inspection;
 		`);
-		const baseline = await inspect();
-		if (!baseline || !baseline.emptyText || !baseline.emptyInput || baseline.pending || baseline.cardCount || baseline.fileSeen) {
-			throw new ChatCdpCommandError("attachment_unconfirmed", "Expected an empty, idle Claude composer.");
-		}
-		await attachMarkdown("# Synthetic attachment\n\n".padEnd(20_480, "."), initial, name);
-		let latest: DraftInspection | null = null;
-		let settled: DraftInspection | null = null;
-		const deadline = performance.now() + 5_000;
-		do {
-			const current = await inspect();
-			if (!current) break;
-			if (current.fileSeen && !current.pending && JSON.stringify(current) === JSON.stringify(latest)) {
-				settled = current;
-				break;
-			}
-			latest = current;
-			await delay(250);
-		} while (performance.now() < deadline);
-		const evidence = settled ?? latest;
-		const structure = { nodes: evidence?.nodes ?? [], buttons: evidence?.buttons ?? [] };
-		const unconfirmed = { ...structure, state: "failed", reason: "attachment_remove_unconfirmed", cleared: false } as const;
-		if (!settled) return unconfirmed;
+		const toSnapshot = (observation: DraftInspection | null): AttachmentSnapshot | null => observation && ({
+			nodes: observation.draft.nodes, buttons: observation.draft.buttons, fileInputs: observation.fileInputs,
+		});
+		let before: AttachmentSnapshot | null = null;
+		let after: AttachmentSnapshot | null = null;
+		const evidence = () => ({ ...(after ?? before ?? { nodes: [], buttons: [], fileInputs: [] }), before, after, trace });
+		const failed = (reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed"): AttachmentInspection => ({
+			...evidence(), state: "failed", reason, cleared: false,
+		});
 		try {
-			if (!(await inspect(settled))) return unconfirmed;
-			const removeDeadline = performance.now() + 1_500;
-			do {
+			const baseline = await inspect();
+			before = toSnapshot(baseline);
+			after = before;
+			if (!baseline) return failed("attachment_unconfirmed");
+			initial = { document: baseline.document, claudeUrl: baseline.claudeUrl };
+			const eligible = baseline.fileInputs.filter(input => input.eligible);
+			if (!baseline.draft.emptyText || baseline.draft.pending || baseline.draft.cardCount || baseline.draft.fileSeen) {
+				trace.selectionReason = "composer_not_empty_or_idle";
+			} else if (eligible.length !== 1) {
+				trace.selectionReason = eligible.length ? "ambiguous_composer_inputs" : "no_eligible_composer_input";
+			} else if (eligible[0].fileCount !== 0) {
+				trace.selectionReason = "composer_file_input_not_empty";
+			} else {
+				trace.selectedInput = eligible[0].index;
+				trace.selectionReason = "single_empty_enabled_composer_input";
+			}
+			if (trace.selectedInput === null) return failed("attachment_unconfirmed");
+			after = null;
+			try {
+				await attachMarkdown("# Synthetic attachment\n\n".padEnd(20_480, "."), initial, {
+					name, probeKey, selectedInput: trace.selectedInput, trace,
+				});
+			} catch {
+				if (trace.setFileInputFiles === "not_attempted") trace.selectionReason = "input_or_upload_preparation_unconfirmed";
+			}
+			const added = new Map<string, AttachmentStructure["nodes"][number]>();
+			const alerts = new Map<string, AttachmentAlert>();
+			let previous: DraftState | null = null;
+			let settled: DraftState | null = null;
+			const start = performance.now();
+			while (trace.observationMs < 10_000) {
 				const current = await inspect();
 				if (!current) break;
-				if (JSON.stringify(current) === JSON.stringify(baseline))
-					return { ...structure, state: "inspected", cleared: true };
-				await delay(250);
-			} while (performance.now() < removeDeadline);
+				after = toSnapshot(current);
+				trace.events = current.events;
+				for (const node of current.addedNodes) added.set(JSON.stringify(node), node);
+				for (const alert of current.alerts) alerts.set(JSON.stringify(alert), alert);
+				trace.addedNodes = [...added.values()];
+				trace.alerts = [...alerts.values()];
+				const { draft } = current;
+				settled = draft.fileSeen && !draft.pending && JSON.stringify(draft) === JSON.stringify(previous) ? draft : null;
+				previous = draft;
+				trace.observationMs = Math.round(performance.now() - start);
+				if (trace.setFileInputFiles === "not_attempted") break;
+				if (trace.observationMs < 10_000) await delay(250);
+			}
+			if (!settled || trace.setFileInputFiles !== "ok") return failed("attachment_unconfirmed");
+			try {
+				if (!(await inspect(settled))) return failed("attachment_remove_unconfirmed");
+				const deadline = performance.now() + 1_500;
+				do {
+					const current = await inspect();
+					if (!current) break;
+					if (JSON.stringify(current.draft) === JSON.stringify(baseline.draft) &&
+						current.fileInputs.every(input => !input.eligible || input.fileCount === 0))
+						return { ...evidence(), state: "inspected", cleared: true };
+					await delay(250);
+				} while (performance.now() < deadline);
+			} catch {
+				// A lost acknowledgement leaves the outcome uncertain. Never repeat the click.
+			}
+			return failed("attachment_remove_unconfirmed");
 		} catch {
-			// The action may have reached the page. Report uncertainty without retrying.
+			return failed("attachment_unconfirmed");
+		} finally {
+			if (trace.selectedInput !== null) {
+				await evaluate(`document[Symbol.for(${JSON.stringify(probeKey)})]?.cleanup(); return true;`, "() => null")
+					.catch(() => undefined);
+			}
 		}
-		return unconfirmed;
 	};
+
 	const page: AttachedChatPage = {
 		model: provider === "claude" ? claudeModel : undefined,
 		effort: provider === "chatgpt" ? effort : provider === "claude" ? claudeEffort : undefined,
