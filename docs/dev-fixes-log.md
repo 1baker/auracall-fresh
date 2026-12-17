@@ -1,3 +1,7 @@
+## 2026-12-17 · ChatGPT effort confirmation with a closed Astra picker
+
+A closed 6.3 Astra pill can prove Heavy or Max when the visible model and exact effort label match. Keep slider verification for other labels. Synthetic CDP tests cover the inert picker, High-to-Heavy popup selection, label drift and route changes.
+
 ## 2026-12-17 · ChatGPT rescan
 
 ChatGPT rescan reads the selected transcript after an optional single reload and binds a reply within the matching prompt’s exchange. The CLI reports a null binding when it cannot establish the pair.

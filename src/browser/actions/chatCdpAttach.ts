@@ -346,9 +346,15 @@ export async function withChatCdpPage<T>(
 	// Bind effort proof to the URL as well as the document. ChatGPT changes
 	// conversation routes without replacing the document.
 	let effortSelection: { range: number; index: number; priorLabel: string } | undefined;
+	let closedEffortIndex: number | undefined;
 	const effort = async (target: number, originalDocument: string, mode: "inspect" | EffortMode,
 		probe?: (detail: EffortProbe) => void, inspected?: (result: EffortInspection) => void): Promise<EffortResult> => {
-		if (mode === "set") effortSelection = undefined;
+		if (mode === "set") {
+			effortSelection = undefined;
+			closedEffortIndex = undefined;
+		}
+		const astraLabels = target === 3 ? ["extra high", "heavy"] : target === 4 ? ["max"] : [];
+		const canProveClosed = mode === "set" || (mode === "verify" && closedEffortIndex === target);
 		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : undefined;
 		const guard = `
 			if (identity !== ${JSON.stringify(originalDocument)} ||
@@ -382,15 +388,26 @@ export async function withChatCdpPage<T>(
 			return { reason, predicate };
 		};
 		try {
-			const opening = await evaluateEffort<{ url: string; composerFocused: boolean; buttonVisible: boolean; buttonEnabled: boolean; openAt: Point | null }>(`
+			const opening = await evaluateEffort<{
+				url: string; composerFocused: boolean; buttonVisible: boolean; buttonEnabled: boolean;
+				openAt: Point | null; alreadySet: boolean;
+			}>(`
 				${guard}
 				${controls}
-				const buttonEnabled = Boolean(button && !button.disabled && button.getAttribute("aria-disabled") !== "true");
+				const buttonEnabled = Boolean(button && !button.matches('[disabled], [aria-disabled="true"], [data-disabled]'));
 				if (!buttonEnabled) return { url: location.href, composerFocused: false, buttonVisible: buttons.length > 0, buttonEnabled };
 				const composerFocused = Boolean(dom.composer && document.activeElement === dom.composer);
 				${pointHelper}
-				return { url: location.href, composerFocused, buttonVisible: true, buttonEnabled,
-					openAt: button.getAttribute("aria-expanded") !== "true" ? center(button) : null };
+				const expanded = button.getAttribute("aria-expanded");
+				let alreadySet = false;
+				if (${canProveClosed && astraLabels.length > 0} && expanded === "false") {
+					const composerRoot = dom.composer?.closest("form, [data-chatgpt-composer], [data-testid*='composer']");
+					const label = (button.innerText ?? button.textContent ?? "").replace(/\\s+/g, " ").trim().toLowerCase();
+					alreadySet = Boolean(composerRoot?.contains(button)) &&
+						${JSON.stringify(astraLabels)}.some(effort => label === "6.3 astra " + effort);
+				}
+				return { url: location.href, composerFocused, buttonVisible: true, buttonEnabled, alreadySet,
+					openAt: expanded !== "true" ? center(button) : null };
 			`);
 			sessionFound = true;
 			buttonVisible = opening.buttonVisible;
@@ -402,6 +419,14 @@ export async function withChatCdpPage<T>(
 			}
 			session = opening;
 			if (mode === "set") effortUrl = session.url;
+			if (opening.alreadySet) {
+				if (mode === "set") closedEffortIndex = target;
+				snapshot.value = target;
+				snapshot.proven = true;
+				branch = "effort_already_set";
+				report();
+				return {};
+			}
 			if (opening.openAt) await mouseGesture(opening.openAt);
 			const scan = async () => {
 				snapshot = await evaluateEffort<typeof snapshot>(`
@@ -441,7 +466,7 @@ export async function withChatCdpPage<T>(
 				const selectedLabel = level.toLowerCase();
 				const restoring = ${mode === "rollback" || mode === "restore"};
 				const expectedLabels = restoring ? [${JSON.stringify(effortSelection?.priorLabel ?? "")}] :
-					requested === 3 ? ["extra high", "heavy"] : requested === 4 ? ["max"] : [];
+					${JSON.stringify(astraLabels)};
 				let predicate = null;
 				if (range === null) predicate = "slider_range";
 				else if (value === null) predicate = "slider_value";
@@ -535,14 +560,15 @@ export async function withChatCdpPage<T>(
 					inspected?.(inspection);
 					return {};
 				}
-				const current = await sample(mode === "verify" ? effortSelection?.index : undefined);
+				const provenIndex = effortSelection?.index ?? closedEffortIndex;
+				const current = await sample(mode === "verify" ? provenIndex : undefined);
 				if (!current.sliderFound) return fail(current.expanded ? "slider_missing" : "menu_not_expanded",
 					mode === "set" ? "effort_unavailable" : "effort_unconfirmed");
 				if (current.predicate) return fail(current.predicate);
 				const { range } = current;
 				if (range === null || current.value === null) return fail("slider_value");
 				if (effortSelection && mode !== "set" && range !== effortSelection.range) return fail("slider_range");
-				if (mode === "verify" && (!effortSelection || target !== effortSelection.index))
+				if (mode === "verify" && target !== provenIndex)
 					return fail("label_mismatch");
 				if (mode === "verify" && current.value !== target) return fail("selection_changed");
 				if (range === 5 && current.locked)
