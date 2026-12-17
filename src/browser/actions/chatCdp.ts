@@ -385,19 +385,22 @@ export function chatDom(
 	);
 	const regions = Array.from(document.querySelectorAll(selectors.region)).filter(visible);
 	const region = regions.length === 1 ? regions[0] : regions.length === 0 && !superhuman ? document : null;
-	const uniqueEditor = editors.length === 1 && (!superhuman || editorCandidates.length === 1);
-	const composer = (region || (superhuman && regions.length === 0)) && uniqueEditor ? (editors[0] as HTMLElement) : null;
+	const composer = (region || (superhuman && regions.length === 0)) && editors.length === 1
+		? (editors[0] as HTMLElement)
+		: null;
 	const transcript = selectors.transcript;
-	const form = composer && (transcript || superhuman
-		? document
-		: composer.closest("form, [data-chatgpt-composer], [data-testid*='composer']"));
+	const goInput = '[data-testid="go-one-chat-input"]';
+	const goScope = superhuman ? composer?.closest(goInput) : null;
+	const form = composer && (superhuman
+		? goScope
+		: transcript ? document : composer.closest("form, [data-chatgpt-composer], [data-testid*='composer']"));
 	// Derpy can render its Send button outside the composer container.
-	const dotsButtons = dots && composer
+	const dotsButtons = dots && composer && !superhuman
 		? Array.from(document.querySelectorAll('button[aria-label="Send"]'))
 		: [];
 	const buttons = dotsButtons.length
 		? dotsButtons.filter((node) => visible(node) && !node.closest('dialog, [role="dialog"]'))
-		: form ? choose(form, selectors.send) : [];
+		: form ? choose(form, selectors.send).filter((node) => !superhuman || node.closest(goInput) === goScope) : [];
 	const claudeComposerScope = (() => {
 		if (!transcript || !composer || buttons.length !== 1) return null;
 		const form = composer.closest("form");
