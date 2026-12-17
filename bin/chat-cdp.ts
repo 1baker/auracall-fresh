@@ -139,9 +139,9 @@ function configureSend(command: Command, hub: boolean) {
 			);
 			console.log(JSON.stringify(result));
 			if (result.state !== "sent") {
-				const { reason, composer_mismatch, effort_predicate } = result;
-				if (composer_mismatch || effort_predicate) {
-					console.error(JSON.stringify({ reason, composer_mismatch, effort_predicate }));
+				const { reason, composer_mismatch, effort_predicate, paste_guard } = result;
+				if (composer_mismatch || effort_predicate || paste_guard) {
+					console.error(JSON.stringify({ reason, composer_mismatch, effort_predicate, paste_guard }));
 				}
 				process.exitCode = 1;
 			}

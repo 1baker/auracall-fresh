@@ -127,6 +127,31 @@ export function chatReadiness({ visibility, composer }: Pick<ChatSnapshot, "visi
 	};
 }
 
+type ClaudePasteReadiness = {
+	composer_length: number | null;
+	composer_empty: boolean;
+	scope_present: boolean;
+	busy: boolean;
+	editor_present: boolean;
+	editor_focused: boolean;
+	attachment_count: number;
+};
+
+export type ClaudePasteGuard = {
+	reason: "target_changed" | "editor_missing" | "composer_scope_missing" | "composer_not_empty" |
+		"composer_busy" | "existing_attachment" | "paste_already_started" | "user_turns_changed" |
+		"editor_focus_unconfirmed" | "tab_activation_failed";
+	predicates: ClaudePasteReadiness & {
+		document_matches: boolean; route_matches: boolean; user_count_matches: boolean; user_keys_match: boolean;
+	};
+};
+
+export class ClaudePasteGuardError extends Error {
+	constructor(readonly guard: ClaudePasteGuard) {
+		super("Could not start a guarded Claude paste.");
+	}
+}
+
 export type ClaudeAttachment = { label: string; preview: string; lineCountText: string | null };
 type ClaudeChip = { name: string; pending: boolean; paste?: ClaudeAttachment };
 
@@ -136,10 +161,11 @@ export function matchesClaudeAttachment(chips: ClaudeChip[] | undefined, expecte
 		chips[0].paste.lineCountText === expected.lineCountText;
 }
 
-export function verifyClaudePaste(prompt: string, snapshot: Pick<ChatSnapshot, "composer" | "draftAttachments">): ClaudeAttachment | null {
+export function verifyClaudePaste(prompt: string, snapshot: Pick<ChatSnapshot, "composer" | "draftAttachments" | "claudePasteReadiness">): ClaudeAttachment | null {
 	const chips = snapshot.draftAttachments;
 	const chip = chips?.[0];
-	if (snapshot.composer !== "" || chips?.length !== 1 || !chip?.paste || chip.pending) return null;
+	if (!(snapshot.claudePasteReadiness?.composer_empty ?? snapshot.composer === "") ||
+		chips?.length !== 1 || !chip?.paste || chip.pending) return null;
 	const lines = prompt.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
 	const preview = lines.join(" ").replace(/\s+/g, " ").trim().slice(0, 240);
 	const expectedLabel = `Pasted text, ${lines.length} ${lines.length === 1 ? "line" : "lines"}`;
@@ -178,6 +204,7 @@ export type ChatSnapshot = {
 	claude?: true;
 	claudeUrl?: string;
 	draftAttachments?: ClaudeChip[];
+	claudePasteReadiness?: ClaudePasteReadiness;
 	superhuman?: {
 		approvalMode: string | null;
 		unknownControl?: string;
@@ -300,7 +327,7 @@ type ComposerMismatch = {
 };
 type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
 	reason: FailureReason | "send_not_ready" | "attachment_unconfirmed" | EffortFailure | ModelFailure;
-})) & { composer_left_text: boolean; cleared: boolean; visibility: ChatVisibility | null; composer_mismatch?: ComposerMismatch; effort_predicate?: EffortPredicate };
+})) & { composer_left_text: boolean; cleared: boolean; visibility: ChatVisibility | null; composer_mismatch?: ComposerMismatch; effort_predicate?: EffortPredicate; paste_guard?: ClaudePasteGuard };
 const SEND_READINESS_MS = 30_000;
 const GO_CONFIRMATION_MS = 30_000;
 const GO_POLL_MS = 250;
@@ -627,7 +654,20 @@ export function chatDom(
 		action,
 		snapshot: {
 			dots, visibility, composer: composerText, action, users, assistants, busy,
-			...(transcript && { claude: true as const, draftAttachments: claudeAttachmentNodes.map(node => readAttachment(node, true)) }),
+			...(transcript && {
+				claude: true as const,
+				draftAttachments: claudeAttachmentNodes.map(node => readAttachment(node, true)),
+				claudePasteReadiness: {
+					composer_length: composer?.innerText?.length ?? composerText?.length ?? null,
+					// A blank Claude editor can render only line breaks outside paragraph nodes.
+					composer_empty: composerText !== null && /^[\r\n]*$/.test(composerText),
+					scope_present: claudeComposerScope !== null,
+					busy,
+					editor_present: composer !== null,
+					editor_focused: composer !== null && document.activeElement === composer,
+					attachment_count: claudeAttachmentNodes.length,
+				},
+			}),
 			...(approval && { superhuman: approval }),
 		},
 	};
@@ -786,6 +826,7 @@ async function sendChatOnce(
 	let prompt = originalPrompt;
 	let attachment: ClaudeAttachment | undefined;
 	let attachmentPasteHash: string | undefined;
+	let pasteGuard: ClaudePasteGuard | undefined;
 	let needsAttachment = false;
 	let dispatchedVisibility: ChatVisibility | undefined;
 	let composerMismatch: ComposerMismatch | undefined;
@@ -813,14 +854,15 @@ async function sendChatOnce(
 				cleared = await page.clearPrompt(originalPrompt, pastedIn).catch(() => false);
 			}
 			const cardCleared = await page.clearClaudePaste?.().catch(() => false);
-			cleared = (cleared || (await observe().catch(() => null))?.composer === "") && cardCleared === true;
+			const after = await observe().catch(() => null);
+			cleared = (cleared || (after?.claudePasteReadiness?.composer_empty ?? after?.composer === "")) && cardCleared === true;
 		}
 		// Preserve the last Go sample once dispatch starts. A second read or
 		// screenshot could extend the confirmation deadline on a stalled tab.
 		if (!goBaseline) await observe().catch(() => undefined);
 		const receipt = {
 			visibility: dispatchedVisibility ?? lastSnapshot?.visibility ?? null,
-			composer_left_text: Boolean(lastSnapshot?.composer),
+			composer_left_text: Boolean(lastSnapshot?.composer) && !(pastedIn && lastSnapshot?.claudePasteReadiness?.composer_empty),
 			cleared,
 			screenshotPath: goBaseline || needsAttachment ? null : await evidence(page),
 		};
@@ -830,14 +872,30 @@ async function sendChatOnce(
 		}
 		timing.trace?.(reason);
 		timing.trace?.("failed", receipt.visibility ?? undefined);
-		return { state: "failed", reason, ...receipt, ...(composerMismatch && { composer_mismatch: composerMismatch }) };
+		return {
+			state: "failed", reason, ...receipt,
+			...(composerMismatch && { composer_mismatch: composerMismatch }),
+			...(pasteGuard && { paste_guard: pasteGuard }),
+		};
 	};
 	try {
 		timing.trace?.("observing");
 		const before = await observe();
 		needsAttachment = before.claude === true && prompt.length > 12_000;
-		if (before.composer === null || before.busy) return finish("composer_unavailable");
-		if (before.composer !== "") return finish(needsAttachment ? "attachment_unconfirmed" : "composer_not_empty");
+		const composerEmpty = before.composer === "" || (needsAttachment && before.claudePasteReadiness?.composer_empty);
+		if (before.composer === null || before.busy || !composerEmpty) {
+			if (needsAttachment && before.claudePasteReadiness) {
+				pasteGuard = {
+					reason: before.composer === null ? "editor_missing" : before.busy ? "composer_busy" : "composer_not_empty",
+					predicates: {
+						...before.claudePasteReadiness, document_matches: true, route_matches: true,
+						user_count_matches: true, user_keys_match: true,
+					},
+				};
+			}
+			return finish(before.composer === null || before.busy ? "composer_unavailable" :
+				needsAttachment ? "attachment_unconfirmed" : "composer_not_empty");
+		}
 		if (selection) {
 			const reason = await selection.set(before.document).catch(() => "effort_unconfirmed" as const);
 			if (reason) return finish(reason);
@@ -851,7 +909,9 @@ async function sendChatOnce(
 				if (!attachment) return finish("attachment_unconfirmed");
 				attachmentPasteHash = pasteHash(attachment);
 			} catch (error) {
-				return finish(error instanceof ChatCdpTargetChanged ? "target_changed" : "attachment_unconfirmed");
+				if (error instanceof ClaudePasteGuardError) pasteGuard = error.guard;
+				return finish(error instanceof ChatCdpTargetChanged || pasteGuard?.reason === "target_changed"
+					? "target_changed" : "attachment_unconfirmed");
 			}
 			prompt = "Grade the attached document exactly as instructed in it.";
 		}

@@ -674,6 +674,12 @@ test.each([
 	{ scenario: "card vanishes at dispatch", race: true, expected: "failed", sends: 0 },
 	{ scenario: "echo lacks card", missingEcho: true, expected: "uncertain", sends: 1 },
 	{ scenario: "paste diagnostic", inspect: true, expected: "inspected", sends: 0 },
+	{ scenario: "paste diagnostic with a newline-only editor", inspect: true, newline: true, expected: "inspected", sends: 0 },
+	{ scenario: "long send with a newline-only editor", newline: true, expected: "sent", sends: 1 },
+	{ scenario: "paste diagnostic restores browser focus", inspect: true, needsActivation: true, expected: "inspected", sends: 0 },
+	{ scenario: "paste diagnostic reports missing scope", inspect: true, missingScope: true, newline: true, expected: "failed", sends: 0 },
+	{ scenario: "paste diagnostic reports failed focus", inspect: true, focusStuck: true, expected: "failed", sends: 0 },
+	{ scenario: "send reports failed focus to stderr", sendCli: true, focusStuck: true, expected: "failed", sends: 0 },
 	{ scenario: "paste diagnostic mismatched preview", inspect: true, wrongPreview: true, expected: "failed", sends: 0 },
 ])("Claude pasted attachment: $scenario", async (fixture) => {
 	const { document, window } = parseHTML(readFileSync(
@@ -685,7 +691,18 @@ test.each([
 	const scope = composer?.parentElement;
 	assert(composer && send && transcript && scope);
 	Object.defineProperty(document, "visibilityState", { value: "visible" });
-	composer.focus = () => Object.defineProperty(document, "activeElement", { value: composer, configurable: true });
+	let activated = false;
+	const bringToFront = vi.fn(async () => { activated = true; });
+	composer.focus = () => {
+		if (!fixture.focusStuck && (!fixture.needsActivation || activated)) {
+			Object.defineProperty(document, "activeElement", { value: composer, configurable: true });
+		}
+	};
+	if (fixture.newline) {
+		composer.innerHTML = "<div><br></div>";
+		Object.defineProperty(composer, "innerText", { get: () => composer.textContent || "\n" });
+	}
+	if (fixture.missingScope) send.remove();
 	if (fixture.preexisting) composer.textContent = "Existing draft";
 	const instruction = "Grade the attached document exactly as instructed in it.";
 	const url = fixture.inspect ? "https://claude.ai/new" : claudeUrl;
@@ -750,7 +767,7 @@ test.each([
 	cdp.list.mockResolvedValue([{ ...tab, url }]);
 	cdp.attach.mockResolvedValue({
 		close: vi.fn().mockResolvedValue(undefined),
-		Page: { captureScreenshot: vi.fn().mockRejectedValue(new Error("Synthetic fixture")) },
+		Page: { bringToFront, captureScreenshot: vi.fn().mockRejectedValue(new Error("Synthetic fixture")) },
 		DOM: { setFileInputFiles: upload },
 		Runtime: {
 			evaluate: async ({ expression }: { expression: string }) => {
@@ -780,8 +797,41 @@ test.each([
 		},
 		Input: { insertText: type },
 	});
+	const failedGuard = {
+		reason: fixture.missingScope ? "composer_scope_missing" : "editor_focus_unconfirmed",
+		predicates: {
+			composer_length: fixture.newline ? 1 : 0, scope_present: !fixture.missingScope,
+			composer_empty: true, busy: false, editor_focused: false, editor_present: true,
+			attachment_count: 0, document_matches: true, route_matches: true,
+			user_count_matches: true, user_keys_match: true,
+		},
+	};
+	if (fixture.sendCli) {
+		const directory = mkdtempSync(join(tmpdir(), "chat-cdp-paste-fixture-"));
+		try {
+			const promptPath = join(directory, "prompt.txt");
+			writeFileSync(promptPath, prompt);
+			const diagnosis = { reason: "attachment_unconfirmed", paste_guard: failedGuard };
+			expect(await runChatCdpFixture(["send", "--provider", "claude", "--tab", tab.id, "--port", "9333", "--prompt-file", promptPath], diagnosis))
+				.toMatchObject({ state: "failed", ...diagnosis });
+			expect(paste).not.toHaveBeenCalled();
+			expect(type).not.toHaveBeenCalled();
+			expect(sendClick).not.toHaveBeenCalled();
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+		return;
+	}
 	if (fixture.inspect) {
 		const result = await runChatCdpFixture(["inspect-attachment", "--provider", "claude", "--tab", tab.id, "--port", "9333"]);
+		if (fixture.focusStuck || fixture.missingScope) {
+			expect(result).toMatchObject({ state: "failed", reason: "attachment_unconfirmed", cleared: false, card: null, paste_guard: failedGuard });
+			expect(bringToFront).toHaveBeenCalledTimes(fixture.focusStuck ? 1 : 0);
+			expect(paste).not.toHaveBeenCalled();
+			expect(sendClick).not.toHaveBeenCalled();
+			return;
+		}
+		expect(bringToFront).toHaveBeenCalledTimes(fixture.needsActivation ? 1 : 0);
 		expect(result).toMatchObject({
 			state: fixture.expected, cleared: true,
 			...(fixture.wrongPreview && { reason: "attachment_unconfirmed" }),
@@ -825,7 +875,12 @@ test.each([
 	expect(edit).not.toHaveBeenCalled();
 	expect(sendClick).toHaveBeenCalledTimes(fixture.sends);
 	expect(row.children).toHaveLength(0);
-	if (fixture.preexisting) expect(composer.textContent).toBe("Existing draft");
+	if (fixture.preexisting) {
+		expect(composer.textContent).toBe("Existing draft");
+		expect(result).toMatchObject({
+			paste_guard: { reason: "composer_not_empty", predicates: { composer_length: 14, composer_empty: false } },
+		});
+	}
 	if (fixture.preTypeRace) expect(type).not.toHaveBeenCalled();
 	if (fixture.inline || fixture.extraText) expect(composer.textContent).toBe("");
 	if (fixture.expected === "sent") expect(type).toHaveBeenCalledExactlyOnceWith({ text: fixture.short ? prompt : instruction });

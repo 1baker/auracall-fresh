@@ -15,6 +15,8 @@ import {
 	matchesClaudeAttachment,
 	verifyClaudePaste,
 	type ClaudeAttachment,
+	type ClaudePasteGuard,
+	ClaudePasteGuardError,
 	type EffortMode,
 	type EffortProbe,
 	type EffortResult,
@@ -75,6 +77,7 @@ type AttachmentInspection = AttachmentSnapshot & {
 	{ state: "failed"; reason: "attachment_failed"; cleared: boolean }
 );
 type PasteInspection = {
+	paste_guard?: ClaudePasteGuard;
 	card: (ClaudeAttachment & { nodes: { tag: string; role: string | null; attributes: Record<string, string>; text: string }[] }) | null;
 	cleared: boolean;
 } & ({ state: "inspected" } | { state: "failed"; reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed" });
@@ -1080,15 +1083,29 @@ export async function withChatCdpPage<T>(
 	let pasteUrl: string | undefined;
 	const pasteClaude = async (prompt: string, baseline: ChatSnapshot): Promise<ChatSnapshot> => {
 		pasteUrl = baseline.claudeUrl;
-		const started = await evaluate<boolean>(`
+		type Start = { started: true } | { started: false; guard: ClaudePasteGuard };
+		const start = () => evaluate<Start>(`
 			const editor = dom.composer;
-			if (identity !== ${JSON.stringify(baseline.document)} || location.href !== ${JSON.stringify(pasteUrl)} ||
-				!dom.claudeComposerScope || !editor || dom.snapshot.composer !== "" || dom.snapshot.busy ||
-				dom.claudeAttachmentNodes.length || ${pasteProbe}) return false;
 			const userKeys = ${JSON.stringify(JSON.stringify(baseline.users.map(({ key }) => key)))};
-			if (JSON.stringify(dom.snapshot.users.map(({ key }) => key)) !== userKeys) return false;
+			const predicates = {
+				...dom.snapshot.claudePasteReadiness,
+				document_matches: identity === ${JSON.stringify(baseline.document)},
+				route_matches: location.href === ${JSON.stringify(pasteUrl)},
+				user_count_matches: dom.snapshot.users.length === ${baseline.users.length},
+				user_keys_match: JSON.stringify(dom.snapshot.users.map(({ key }) => key)) === userKeys,
+			};
+			const refuse = reason => ({ started: false, guard: { reason, predicates } });
+			if (!predicates.document_matches || !predicates.route_matches) return refuse("target_changed");
+			if (!editor) return refuse("editor_missing");
+			if (!predicates.scope_present) return refuse("composer_scope_missing");
+			if (predicates.busy) return refuse("composer_busy");
+			if (!predicates.composer_empty) return refuse("composer_not_empty");
+			if (predicates.attachment_count) return refuse("existing_attachment");
+			if (${pasteProbe}) return refuse("paste_already_started");
+			if (!predicates.user_keys_match) return refuse("user_turns_changed");
 			editor.focus();
-			if (document.activeElement !== editor) return false;
+			predicates.editor_focused = document.activeElement === editor;
+			if (!predicates.editor_focused) return refuse("editor_focus_unconfirmed");
 			const clipboard = new DataTransfer();
 			clipboard.setData("text/plain", ${JSON.stringify(prompt)});
 			const key = Symbol.for(${JSON.stringify(pasteKey)});
@@ -1107,9 +1124,18 @@ export async function withChatCdpPage<T>(
 				},
 			};
 			editor.dispatchEvent(ownedPaste);
-			return true;
+			return { started: true };
 		`);
-		if (!started) throw new ChatCdpCommandError("attachment_unconfirmed", "Could not paste into the guarded Claude composer.");
+		let result = await start();
+		if (!result.started && result.guard.reason === "editor_focus_unconfirmed") {
+			try {
+				await command(() => client.Page.bringToFront());
+			} catch {
+				throw new ClaudePasteGuardError({ ...result.guard, reason: "tab_activation_failed" });
+			}
+			result = await start();
+		}
+		if (!result.started) throw new ClaudePasteGuardError(result.guard);
 		const deadline = performance.now() + 3_000;
 		const readPaste = () => evaluate<ChatSnapshot | null>(`
 			const probe = ${pasteProbe}?.probe;
@@ -1123,7 +1149,7 @@ export async function withChatCdpPage<T>(
 			return { ...dom.snapshot, document: identity, claudeUrl: location.href };
 		`);
 		let snapshot = await readPaste();
-		while (snapshot?.composer === "" && !snapshot.draftAttachments?.length && performance.now() < deadline) {
+		while (snapshot?.claudePasteReadiness?.composer_empty && !snapshot.draftAttachments?.length && performance.now() < deadline) {
 			await delay(100);
 			snapshot = await readPaste();
 		}
@@ -1172,6 +1198,7 @@ export async function withChatCdpPage<T>(
 		let card: PasteInspection["card"] = null;
 		let verified = false;
 		let cleared = false;
+		let pasteGuard: ClaudePasteGuard | undefined;
 		try {
 			const pasted = await pasteClaude(prompt, baseline);
 			verified = Boolean(verifyClaudePaste(prompt, pasted));
@@ -1198,18 +1225,19 @@ export async function withChatCdpPage<T>(
 					};
 				`);
 			}
-			if (pasted.composer !== "") await page.clearPrompt?.(prompt, baseline.document);
-		} catch {
-			// Route and draft guards own cleanup when a paste cannot be confirmed.
+			if (!pasted.claudePasteReadiness?.composer_empty) await page.clearPrompt?.(prompt, baseline.document);
+		} catch (error) {
+			if (error instanceof ClaudePasteGuardError) pasteGuard = error.guard;
 		} finally {
 			if (await clearClaudePaste().catch(() => false)) {
 				const after = await page.observe().catch(() => null);
-				cleared = Boolean(after?.composer === "" && after.draftAttachments?.length === 0 &&
+				cleared = Boolean(after?.claudePasteReadiness?.composer_empty && after.draftAttachments?.length === 0 &&
 					after.document === baseline.document && after.claudeUrl === baseline.claudeUrl);
 			}
 		}
 		return verified && card && cleared ? { state: "inspected", cleared, card } : {
 			state: "failed", reason: verified && card ? "attachment_remove_unconfirmed" : "attachment_unconfirmed", cleared, card,
+			...(pasteGuard && { paste_guard: pasteGuard }),
 		};
 	};
 	const page: AttachedChatPage = {
@@ -1250,7 +1278,8 @@ export async function withChatCdpPage<T>(
 			}
 			const insertion = await evaluate<boolean>(`
 				if (identity !== ${JSON.stringify(identity)} ||
-					(${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
+					(${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.busy ||
+					${pasteUrl !== undefined ? "!dom.snapshot.claudePasteReadiness?.composer_empty" : 'dom.snapshot.composer !== ""'}) {
 					throw Error("Composer changed");
 				}
 				${pasteUrl !== undefined ? `
