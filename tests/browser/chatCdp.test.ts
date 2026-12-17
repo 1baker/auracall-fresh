@@ -1166,6 +1166,55 @@ test.each([
 	expect(screenshot).not.toHaveBeenCalled();
 });
 
+test.each([
+	["Go", "", "", "sent"],
+	["Grammarly", "\n > ", "", "sent"],
+	["Go", "", " different", "uncertain"],
+	["Grammarly", "", "\n> > additional words", "uncertain"],
+	["Go", "", " visible You:", "uncertain"],
+])("Superhuman normalizes %s echo with prompt suffix %j and echo suffix %j", async (name, promptSuffix, echoSuffix, state) => {
+	const { document, visible } = fixture("superhuman-two-exchanges");
+	let url = name === "Go" ? `https://go.superhuman.com/tasks/${goTask}` : "https://go.superhuman.com/";
+	Object.defineProperty(document, "URL", { get: () => url });
+	const composer = element(document, "textarea") as HTMLTextAreaElement;
+	composer.placeholder = `Chat with ${name}`;
+	const send = element(document, '[aria-label="Send message"]');
+	const conversation = element(document, '[data-testid="chat-messages"]');
+	if (name !== "Go") conversation.replaceChildren();
+	let elapsed = 0;
+	const trace = vi.fn();
+	const dispatch = vi.fn(async () => {
+		url = `https://go.superhuman.com/tasks/${goTask}`;
+		composer.value = "";
+		send.setAttribute("disabled", "");
+		conversation.insertAdjacentHTML("beforeend",
+			`<div data-testid="UserChatMessage"><span class="origin-sr-only">You:</span><p>&gt; First line</p><p>&gt; Second line${echoSuffix}</p><p>&gt; &gt;</p></div>`);
+	});
+	const result = await sendChat({
+		observe: async () => snapshotChat(document, visible, "document", false, "superhuman"),
+		type: async (text) => {
+			composer.value = text;
+			send.removeAttribute("disabled");
+		},
+		dispatch,
+		screenshot: vi.fn(),
+	}, `> First line\n> Second line${promptSuffix}`, {
+		now: () => elapsed, timeoutMs: 500, trace,
+		pause: async (ms = 100) => { elapsed += ms; },
+	});
+
+	expect(dispatch).toHaveBeenCalledOnce();
+	expect(result.state).toBe(state);
+	expect(trace.mock.calls).toContainEqual([
+		"confirmation_sample", "visible", expect.objectContaining({ promptMatches: state === "sent" }),
+	]);
+	if (state === "uncertain") {
+		expect(result).toMatchObject({
+			reason: "send_unconfirmed", predicates: { prompt_matches: false, fresh_user_echo: false },
+		});
+	}
+});
+
 test("Superhuman reads two exchanges and waits for both final state and idle Send", async () => {
 	const { document, visible } = fixture("superhuman-two-exchanges");
 	Object.defineProperty(document, "URL", { value: `https://go.superhuman.com/tasks/${goTask}` });

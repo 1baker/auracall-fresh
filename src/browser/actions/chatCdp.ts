@@ -543,6 +543,23 @@ export function chatDom(
 	};
 	const composerText = composer ? text(composer) : null;
 	const idleSend = buttons.length === 1 && !send && composerText === "";
+	const goEchoText = (node: HTMLElement): string => {
+		const hiddenLabel = ".origin-sr-only";
+		if (!node.querySelector(hiddenLabel)) return node.innerText ?? node.textContent ?? "";
+
+		// Read around the label without mutating the transcript. Keep block and
+		// hard breaks so a trailing quote marker remains on its own line.
+		const read = (part: Node): string => {
+			if (part.nodeType === 3) return part.nodeValue ?? "";
+			if (part.nodeType !== 1) return "";
+			const element = part as HTMLElement;
+			if (element.matches(hiddenLabel)) return "";
+			if (element.tagName === "BR") return "\n";
+			const content = Array.from(element.childNodes, read).join("");
+			return element.matches("div, p, blockquote, pre, li") ? `\n${content}\n` : content;
+		};
+		return read(node);
+	};
 	const goUser = (node: Element): Turn | null => {
 		const position = order.get(node);
 		if (!taskId || position === undefined) return null;
@@ -550,7 +567,7 @@ export function chatDom(
 		return {
 			key: `${taskId}:${position}`,
 			position,
-			text: element.innerText ?? element.textContent ?? "",
+			text: goEchoText(element),
 			complete: false,
 		};
 	};
@@ -747,6 +764,15 @@ function normalizePrompt(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
+function normalizeSuperhumanEcho(text: string): string {
+	const blankQuoteLine = /^[ \t]*>(?:[ \t]*>)*[ \t]*$/;
+	const lines = text.trimEnd().split(/\r?\n/);
+	while (lines.length && (!lines.at(-1)!.trim() || blankQuoteLine.test(lines.at(-1)!))) {
+		lines.pop();
+	}
+	return normalizePrompt(lines.join("\n"));
+}
+
 function matchesEcho(snapshot: ChatSnapshot, turn: Turn, expected: string): boolean {
 	const received = turn.text;
 	if (turn.code && snapshot.dots) {
@@ -756,7 +782,7 @@ function matchesEcho(snapshot: ChatSnapshot, turn: Turn, expected: string): bool
 				(turn.code[0] === fenced[3] || turn.code[0] === fenced[3] + "\n");
 		}
 	}
-	if (snapshot.superhuman) return normalizePrompt(received) === normalizePrompt(expected);
+	if (snapshot.superhuman) return normalizeSuperhumanEcho(received) === normalizeSuperhumanEcho(expected);
 	if (received === expected) return true;
 	if (!snapshot.claude && !snapshot.dots) return false;
 	// Claude can omit the prompt file's final line ending from the echoed turn.

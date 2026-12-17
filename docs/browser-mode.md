@@ -440,7 +440,8 @@ the textarea's native setter, emits an input event and dispatches through
 turn index. Assistant IDs come from `data-message-id`. A reply can settle
 once its state is `final` and Send is idle. Go confirms dispatch when the
 composer clears and the mounted user-turn count grows by one with a matching
-prompt after whitespace normalization. Node requests a fresh snapshot
+prompt. Echo comparison excludes the screen-reader-only user label and
+normalizes whitespace and trailing blank quote-marker lines. Node requests a fresh snapshot
 every 250 ms for up to 30 seconds after dispatch. `--trace` reports each
 snapshot's counts and confirmation flags, or a failed read. It omits the
 prompt and document/task IDs. Reply text in `wait` and `turns` omits time
