@@ -1237,6 +1237,57 @@ function isReplyText(text: string): boolean {
 	return Boolean(text.trim()) && !isAnswerNowPlaceholderText(text);
 }
 
+type RescanBinding = {
+	user_turn_id: string;
+	assistant: { state: "complete" | "in_progress"; text: string };
+};
+
+export async function rescanChat(
+	page: Pick<ChatPage, "observe">,
+	expected: string,
+	previousDocument?: string,
+): Promise<{ bound: RescanBinding | null; reason: string | null }> {
+	const deadline = performance.now() + 3_000;
+	let observed = false;
+	let reason = "prompt_not_found";
+	do {
+		let snapshot: ChatSnapshot | undefined;
+		try {
+			snapshot = await page.observe();
+		} catch (error) {
+			// Reload can briefly remove the old Runtime context.
+			if (observed || previousDocument === undefined || !(error instanceof Error) ||
+				!/Cannot find (?:default )?context|Execution context was destroyed/i.test(error.message)) throw error;
+		}
+		if (snapshot && snapshot.document !== previousDocument) {
+			observed = true;
+			const matches = snapshot.users.filter((turn) => matchesEcho(snapshot, turn, expected));
+			if (matches.length === 1) {
+				const [user] = matches;
+				const nextUser = snapshot.users.find(({ position }) => position > user.position);
+				const assistant = snapshot.assistants.find(({ position }) =>
+					position > user.position && (!nextUser || position < nextUser.position));
+				if (assistant && (!user.chatgptTranscript ||
+					assistant.key === `${user.key.slice(0, -":user".length)}:assistant`)) {
+					return {
+						bound: {
+							user_turn_id: user.key,
+							assistant: { state: assistant.complete ? "complete" : "in_progress", text: assistant.text },
+						},
+						reason: null,
+					};
+				}
+			}
+			reason = matches.length === 0 ? "prompt_not_found" :
+				matches.length > 1 ? "prompt_ambiguous" : "assistant_not_found";
+		}
+		if (previousDocument === undefined) break;
+		await defaultTiming.pause(100);
+	} while (performance.now() < deadline);
+	if (!observed) throw new Error("The reloaded chat document could not be observed.");
+	return { bound: null, reason };
+}
+
 function canSettleReply(snapshot: ChatSnapshot, reply: Turn): boolean {
 	return !snapshot.busy && (snapshot.dots || reply.complete);
 }

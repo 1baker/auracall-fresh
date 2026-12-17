@@ -2,8 +2,8 @@
 import { readFile } from "node:fs/promises";
 import { Command, CommanderError, Option } from "commander";
 import { z } from "zod";
-import { CHAT_EFFORTS, ChatCdpTargetChanged, type ChatEffort, readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatTraceDetail, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
-import { ChatCdpCommandError, SUPERHUMAN_TASK, parseChatTarget, resolveChatCdpEndpoint, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
+import { CHAT_EFFORTS, ChatCdpTargetChanged, type ChatEffort, readChat, readChatTurns, rescanChat, sendChat, waitChat, type ChatCdpProvider, type ChatTraceDetail, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
+import { ChatCdpCommandError, SUPERHUMAN_TASK, parseChatCdpPort, parseChatTarget, resolveChatCdpEndpoint, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
 import { readSharedChatTab, sharedHubPath, type SharedEndpoint } from "../src/browser/actions/sharedChatTab.js";
 
@@ -270,6 +270,32 @@ program.command("turns")
 		if ("state" in result) process.exitCode = 1;
 	});
 
+let rescanReloaded = false;
+program.command("rescan")
+	.description("Find the assistant reply bound to an expected ChatGPT prompt")
+	.addOption(new Option("--provider <provider>", "provider").choices(["chatgpt"]).makeOptionMandatory())
+	.requiredOption("--tab <port:targetId>", "exact loopback CDP target")
+	.requiredOption("--expect-prompt-file <file>", "UTF-8 expected prompt")
+	.option("--reload", "reload the selected page once before scanning")
+	.action(async (options: { tab: string; expectPromptFile: string; reload?: boolean }) => {
+		const target = /^(\d{1,5}):([A-Za-z0-9_-]+)$/.exec(options.tab);
+		if (!target) throw new ChatCdpCommandError("invalid_target", "Expected --tab <port>:<targetId>.");
+		const [, port, tabId] = target;
+		const prompt = await readFile(options.expectPromptFile, "utf8").catch(() => {
+			throw new ChatCdpCommandError("invalid_prompt", "Could not read the expected prompt.");
+		});
+		if (!prompt.trim()) throw new ChatCdpCommandError("invalid_prompt", "Expected a nonempty prompt.");
+		const result = await withChatCdpPage(
+			{ port: parseChatCdpPort(port), target: "current", tabId, provider: "chatgpt", guarded: true },
+			async (page) => {
+				const previous = options.reload ? await page.reload() : undefined;
+				rescanReloaded = previous !== undefined;
+				return rescanChat(page, prompt, previous);
+			},
+		);
+		console.log(JSON.stringify({ reloaded: rescanReloaded, ...result }));
+	});
+
 program.command("read")
 	.requiredOption("--receipt <file>", "JSON output from a completed wait")
 	.action(async (options: { receipt: string }) => {
@@ -358,7 +384,7 @@ try {
 			traceSend(reason);
 			traceSend("failed");
 		}
-		console.log(JSON.stringify({
+		console.log(JSON.stringify(process.argv[2] === "rescan" ? { reloaded: rescanReloaded, bound: null, reason } : {
 			state: "failed",
 			reason,
 			...(error instanceof ChatCdpCommandError && error.predicates && { predicates: error.predicates }),

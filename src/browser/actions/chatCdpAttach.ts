@@ -82,6 +82,7 @@ type PasteInspection = {
 	cleared: boolean;
 } & ({ state: "inspected" } | { state: "failed"; reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed" });
 type AttachedChatPage = ChatPage & {
+	reload(): Promise<string>;
 	inspect(): Promise<ChatTurnStructure[]>;
 	inspectMenu(): Promise<ClaudeMenuItem[]>;
 	inspectEffort(): Promise<EffortInspection>;
@@ -279,10 +280,11 @@ export async function withChatCdpPage<T>(
 			{ timeoutMs: 10_000, timeoutMessage: "Chat page command timed out.", abortSignal },
 			effect,
 		);
+	let reloadPath: string | undefined;
 	const evaluate = async <R>(body: string, scanner?: string, signal?: AbortSignal): Promise<R> => {
 		const result = await command(() =>
 			client.Runtime.evaluate({
-				expression: pageExpression(provider, body, scanner, options.expectedPath, options.guarded),
+				expression: pageExpression(provider, body, scanner, options.expectedPath ?? reloadPath, options.guarded),
 				returnByValue: true,
 				awaitPromise: false,
 			}),
@@ -1246,6 +1248,16 @@ export async function withChatCdpPage<T>(
 		};
 	};
 	const page: AttachedChatPage = {
+		reload: async () => {
+			const pathname = new URL(tab.url).pathname;
+			const document = await evaluate<string | null>(
+				`return location.pathname === ${JSON.stringify(pathname)} ? identity : null;`, "() => null",
+			);
+			if (document === null) throw new ChatCdpTargetChanged();
+			reloadPath = pathname;
+			await command(() => client.Page.reload());
+			return document;
+		},
 		model: provider === "claude" ? claudeModel : undefined,
 		effort: provider === "chatgpt" ? effort : provider === "claude" ? claudeEffort : undefined,
 		inspectEffort: async () => {
