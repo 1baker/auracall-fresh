@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { parseHTML } from "linkedom";
 import { afterEach, assert, beforeEach, expect, test, vi } from "vitest";
-import { sendChat, waitChat, type ChatTraceDetail } from "../../src/browser/actions/chatCdp.js";
+import { sendChat, waitChat, type ChatPage, type ChatTraceDetail } from "../../src/browser/actions/chatCdp.js";
 import {
 	parseChatCdpPort,
 	parseChatTarget,
@@ -2518,3 +2518,50 @@ test.each(["removed", "outside", "ambiguous", "unchanged", "missing-input", "no-
 	},
 	20_000,
 );
+
+test.each(["exact", "mismatch", "root"] as const)("Go readiness guards the %s path", async (scenario) => {
+	const taskPath = goPath;
+	const path = scenario === "root" ? "/" : taskPath;
+	const location = new URL(scenario === "mismatch" ? taskPath.replace(/3$/, "2") : path, goRoot);
+	const { document } = parseHTML(
+		readFileSync(new URL("../fixtures/chat-cdp/superhuman-two-exchanges.html", import.meta.url), "utf8"),
+	);
+	document.querySelector('[data-testid="chat-scrollport"]')?.setAttribute("role", "region");
+	Object.defineProperty(document, "URL", { value: location.href });
+	let visibility = "hidden";
+	Object.defineProperty(document, "visibilityState", { get: () => visibility });
+	for (const node of document.querySelectorAll("*")) {
+		node.getBoundingClientRect = vi.fn().mockReturnValue({ width: 10, height: 10 });
+	}
+	const bringToFront = vi.fn(async () => { visibility = "visible"; });
+	const use = vi.fn(async (page: ChatPage) => page.observe());
+	cdp.list.mockResolvedValue([{ ...tab, url: location.href }]);
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Page: { bringToFront },
+		Runtime: { evaluate: async ({ expression }: { expression: string }) => ({
+			result: { value: runInNewContext(expression, {
+				document, location, performance: { timeOrigin: 123 },
+				getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+			}) },
+		}) },
+	});
+	const result = withChatCdpPage({
+		port: 9333, target: "current", tabId: tab.id, expectedPath: path, requireReady: true, guarded: true,
+	}, use);
+	if (scenario === "exact") {
+		await expect(result).resolves.toMatchObject({ visibility: "visible", composer: "" });
+		expect(bringToFront).toHaveBeenCalledOnce();
+		visibility = "hidden";
+		bringToFront.mockClear();
+		expect(await runChatCdpFixture([
+			"turns", "--tab", tab.id, "--role", "assistant", "--since", "latest",
+			"--expected-path", path, "--require-ready",
+		])).toEqual({ turns: [], cursor: "20000000-0000-4000-8000-000000000002" });
+		expect(bringToFront).toHaveBeenCalledOnce();
+	} else {
+		await expect(result).rejects.toThrow();
+		expect(bringToFront).not.toHaveBeenCalled();
+		expect(use).not.toHaveBeenCalled();
+	}
+});

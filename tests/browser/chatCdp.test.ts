@@ -3,6 +3,7 @@ import { parseHTML } from "linkedom";
 import { expect, test, vi } from "vitest";
 import {
 	snapshotChat,
+	chatReadiness,
 	sendChat,
 	waitChat,
 	readChatTurns,
@@ -1066,6 +1067,63 @@ const goReceipt = {
 	action: "click", baselineAssistantKeys: ["10000000-0000-4000-8000-000000000001"],
 } as const;
 
+test.each(["AI Rewriter", "Grammarly", "Go"])("Superhuman finds the %s composer", (name) => {
+	const { document } = parseHTML(
+		`<div data-testid="go-one-chat-input"><textarea placeholder="Chat with ${name}"></textarea></div>`,
+	);
+	const snapshot = snapshotChat(document, () => true, "document", false, "superhuman");
+
+	expect(chatReadiness(snapshot)).toMatchObject({
+		composer_present: true,
+		target_ready: true,
+	});
+});
+
+test("Superhuman selects the visible agent composer alongside hidden Go", () => {
+	const { document } = parseHTML(`
+		<div data-testid="go-one-chat-input">
+			<textarea hidden placeholder="Chat with Go">Hidden draft</textarea>
+			<textarea placeholder="Chat with AI Rewriter">Visible draft</textarea>
+			<button aria-label="Send message"></button>
+		</div>
+	`);
+	const snapshot = snapshotChat(document, (node) => !node.closest("[hidden]"), "document", false, "superhuman");
+
+	expect(chatReadiness(snapshot)).toMatchObject({ composer_present: true, target_ready: true });
+	expect(snapshot).toMatchObject({ composer: "Visible draft", action: "click" });
+});
+
+test.each([
+	["duplicate matches", '<div data-testid="go-one-chat-input"><textarea placeholder="Chat with AI Rewriter"></textarea><textarea placeholder="Chat with Go"></textarea></div>'],
+	["a hidden-only match", '<div data-testid="go-one-chat-input"><textarea hidden placeholder="Chat with Grammarly"></textarea></div>'],
+	["a match outside the composer", '<textarea placeholder="Chat with Grammarly"></textarea>'],
+])("Superhuman reports no ready composer with %s", (_case, html) => {
+	const { document } = parseHTML(html);
+	const snapshot = snapshotChat(document, (node) => !node.closest("[hidden]"), "document", false, "superhuman");
+
+	expect(chatReadiness(snapshot)).toMatchObject({
+		composer_present: false,
+		target_ready: false,
+	});
+});
+
+const goSendButton = '<button aria-label="Send message"></button>';
+const goAgentEditor = '<textarea placeholder="Chat with AI Rewriter">Visible draft</textarea>';
+
+test.each([
+	["sibling container", `<div data-testid="go-one-chat-input">${goAgentEditor}</div>
+		<div data-testid="go-one-chat-input">${goSendButton}</div>`],
+	["parent container", `<div data-testid="go-one-chat-input">
+		<div data-testid="go-one-chat-input">${goAgentEditor}</div>${goSendButton}</div>`],
+	["nested container", `<div data-testid="go-one-chat-input">${goAgentEditor}
+		<div data-testid="go-one-chat-input">${goSendButton}</div></div>`],
+])("Superhuman ignores Send from a %s", (_scope, html) => {
+	const { document } = parseHTML(html);
+	const snapshot = snapshotChat(document, () => true, "document", false, "superhuman");
+
+	expect(snapshot).toMatchObject({ composer: "Visible draft", action: null });
+});
+
 test("Superhuman wait fails immediately on an unknown enabled thread control", async () => {
 	const { document, visible } = fixture("superhuman-two-exchanges");
 	const thread = element(document, '[data-testid="chat-messages"]');
@@ -1272,5 +1330,30 @@ test.each([
 	} else {
 		expect(dispatch).toHaveBeenCalledExactlyOnceWith("click", syntheticPrompt, expect.any(Object));
 		expect(result).toMatchObject({ state: "sent", action: "click" });
+	}
+});
+
+test.each([
+	{ role: "log", duplicate: false, thread: true, cursor: true },
+	{ role: "region", duplicate: false, thread: true, cursor: true },
+	{ role: "region", duplicate: true, thread: true, cursor: false },
+	{ role: "region", duplicate: false, thread: false, cursor: false },
+])("Go turn baseline with scrollport $role (duplicate: $duplicate, thread: $thread)", async (scenario) => {
+	const { document, visible } = fixture("superhuman-two-exchanges");
+	Object.defineProperty(document, "visibilityState", { value: "hidden" });
+	const scrollport = element(document, '[data-testid="chat-scrollport"]');
+	scrollport.setAttribute("role", scenario.role);
+	if (scenario.duplicate) {
+		scrollport.insertAdjacentHTML("beforeend", '<div data-testid="chat-scrollport" role="log"></div>');
+	}
+	if (!scenario.thread) {
+		element(document, '[data-testid="chat-messages"]').removeAttribute("data-testid");
+	}
+	const page = { observe: async () => snapshotChat(document, visible, "document", false, "superhuman") };
+	const result = await readChatTurns(page, "latest", "assistant");
+	if (scenario.cursor) {
+		expect(result).toEqual({ turns: [], cursor: "20000000-0000-4000-8000-000000000002" });
+	} else {
+		expect(result).toMatchObject({ reason: "cursor_unavailable" });
 	}
 });

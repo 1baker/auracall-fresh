@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { Command, CommanderError, Option } from "commander";
 import { z } from "zod";
 import { CHAT_EFFORTS, ChatCdpTargetChanged, type ChatEffort, readChat, readChatTurns, sendChat, waitChat, type ChatCdpProvider, type ChatTraceDetail, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
-import { ChatCdpCommandError, parseChatTarget, resolveChatCdpEndpoint, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
+import { ChatCdpCommandError, SUPERHUMAN_TASK, parseChatTarget, resolveChatCdpEndpoint, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
 import { readSharedChatTab, sharedHubPath, type SharedEndpoint } from "../src/browser/actions/sharedChatTab.js";
 
@@ -209,7 +209,7 @@ program.command("turns")
 	.requiredOption("--tab <id>", "existing chat page target ID")
 	.option("--port <number>", portHelp)
 	.option("--since <message-id>", "visible message ID, or latest to initialize")
-	.option("--require-ready", "activate an exact ChatGPT target and wait for its composer before taking a send baseline")
+	.option("--require-ready", "activate an exact ChatGPT or Go task target and wait for its composer before taking a send baseline")
 	.option("--last <count>", "read up to 40 visible turns from an exact ChatGPT path (0 for status only)")
 	.option("--expected-path <path>", "require this exact page path during the read")
 	.addOption(
@@ -251,12 +251,14 @@ program.command("turns")
 		}
 		validateExpectedPath(options.expectedPath, options.tab);
 		const { since, role } = options;
+		const readyGoTask = options.requireReady && SUPERHUMAN_TASK.test(options.expectedPath ?? "");
 		if (!since || !role) throw new ChatCdpCommandError("invalid_target", "Supply both --since and --role.");
 		const { port } = await resolveChatCdpEndpoint(options);
 		const result = await withChatCdpPage(
 			{
 				port, target: "current", tabId: options.tab, expectedPath: options.expectedPath,
-				provider: options.requireReady ? "chatgpt" : undefined, requireReady: options.requireReady,
+				provider: readyGoTask ? "superhuman" : options.requireReady ? "chatgpt" : undefined,
+				requireReady: options.requireReady, guarded: readyGoTask,
 			},
 			(page) => readChatTurns(page, since, role, {
 				...timing,

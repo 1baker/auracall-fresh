@@ -38,7 +38,7 @@ const CHATGPT = CHAT_CDP_PROVIDERS.chatgpt.origin;
 const CLAUDE = CHAT_CDP_PROVIDERS.claude.origin;
 const CLAUDE_PATH = /^(?:\/new|\/chat\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i;
 const SUPERHUMAN = CHAT_CDP_PROVIDERS.superhuman.origin;
-const SUPERHUMAN_TASK = /^\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
+export const SUPERHUMAN_TASK = /^\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
 const HOST = "127.0.0.1";
 const CLAUDE_INSPECTION_INPUT = 'input[type="file"][data-testid="file-upload"]';
 
@@ -256,6 +256,11 @@ export async function withChatCdpPage<T>(
 	if (tab.id === options.refuseTabId)
 		throw new ChatCdpCommandError("shared_tab_owned_by_hub", "The communications hub owns the shared ChatGPT tab.");
 	const provider = providerOf(tab.url)!;
+	const requiresReady = options.requireReady && (provider !== "superhuman" || options.expectedPath !== undefined);
+	if (requiresReady && provider === "superhuman" &&
+		(target !== "current" || !options.tabId || !SUPERHUMAN_TASK.test(options.expectedPath ?? ""))) {
+		throw new ChatCdpCommandError("invalid_target", "Go readiness requires an exact task path and tab ID.");
+	}
 	const { origin } = CHAT_CDP_PROVIDERS[provider];
 	// Build the socket URL from the validated loopback endpoint. Never follow an advertised remote host.
 	const socket = new URL(tab.webSocketDebuggerUrl);
@@ -1442,7 +1447,6 @@ export async function withChatCdpPage<T>(
 		} while (performance.now() < deadline);
 		throw new ChatCdpCommandError("target_unavailable", "The sidebar click did not reach the configured chat.");
 	};
-	const requiresReady = options.requireReady && provider !== "superhuman";
 	const useSelectedPage = async () => {
 		if (requiresReady) {
 			const deadline = new AbortController();
