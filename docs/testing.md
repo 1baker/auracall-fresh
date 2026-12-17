@@ -1,3 +1,5 @@
+- Claude #2304 reply readback fixtures cover a hidden disabled Send control beside the empty editor, with complete, streaming and busy transcript cases. Run both chat-cdp suites with a throwaway home.
+
 - Superhuman #2287 source fixtures exercise task and plain composer echoes with screen-reader-only labels, quoted multiline prompts and trailing blank quote lines. Changed prompts stay uncertain after one mocked dispatch. Run both chat-cdp suites with a throwaway home.
 
 - Claude paste confirmation fixtures model keyed human rows with immediate or delayed thumbnails, reject stale or mismatched evidence, and assert a single dispatch. Use the chat-cdp fixture suites below with a throwaway home.

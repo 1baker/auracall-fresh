@@ -613,6 +613,13 @@ export function chatDom(
 	};
 	const composerText = composer ? text(composer, composerDiagnostic) : null;
 	const idleSend = buttons.length === 1 && !send && composerText === "";
+	// Claude can hide the disabled Send control when the composer is empty.
+	const hiddenClaudeSend = buttons.length === 0
+		? claudeComposerScope?.querySelector(selectors.send.join(", "))
+		: null;
+	const claudeIdleSend = idleSend || (
+		composerText === "" && hiddenClaudeSend != null && !enabled(hiddenClaudeSend)
+	);
 	const goEchoText = (node: HTMLElement): string => {
 		const hiddenLabel = ".origin-sr-only";
 		if (!node.querySelector(hiddenLabel)) return node.innerText ?? node.textContent ?? "";
@@ -706,7 +713,7 @@ export function chatDom(
 					key,
 					position: order.get(node) ?? -1,
 					text: content ? text(content as HTMLElement) : "",
-					complete: idleSend && message?.getAttribute(transcript.streaming) === "false",
+					complete: claudeIdleSend && message?.getAttribute(transcript.streaming) === "false",
 				...(role === "user" && {
 						attachments: attachmentNodes(node).map(attachment => readAttachment(attachment)),
 					}),

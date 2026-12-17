@@ -1,3 +1,7 @@
+## 2026-12-17 · #2304 Claude reply readback
+
+The payload-free fixture reproduced an empty result after the user cursor. Visibility filtering excluded the disabled Send control and made the Claude completion check false. A unique disabled Send control in the empty editor’s composer scope now confirms idle state even when hidden. The source fixture covers completed, streaming and busy replies. The PM owns live verification.
+
 ## 2026-12-17 · Hidden chat frame capture
 
 The synthetic hidden-tab fixture reproduced the outgoing 1×1 clip request. The frame capture now uses an unclipped JPEG and checks viewport width before and after capture. Synthetic tests cover healthy, newly collapsed and already collapsed viewports. The cause of the live collapse remains unverified.

@@ -1241,6 +1241,52 @@ test("Claude waits for the paired assistant to finish streaming and the idle Sen
 	});
 });
 
+test.each([
+	{ scenario: "complete", streaming: false, busy: false, disabled: true, expected: {
+		cursor: "fixture-assistant",
+		turns: [{ id: "fixture-assistant", role: "assistant", text: "Fixture answer", complete: true }],
+	} },
+	{ scenario: "streaming", streaming: true, busy: false, disabled: true, expected: {
+		state: "failed", reason: "wait_timeout",
+	} },
+	{ scenario: "busy", streaming: false, busy: true, disabled: true, expected: {
+		state: "failed", reason: "wait_timeout",
+	} },
+	{ scenario: "hidden but enabled Send", streaming: false, busy: false, disabled: false, expected: {
+		cursor: "fixture-user", turns: [],
+	} },
+])("Claude reads only a completed idle reply with hidden Send ($scenario)", async ({
+	streaming, busy, disabled, expected,
+}) => {
+	const { document } = parseHTML(`
+		<main>
+			<div data-testid="pane-scroller"></div>
+			<article data-transcript-row="true" data-perf-row="human" data-of="fixture-user">
+				<div data-testid="user-message"><p>Fixture question</p></div>
+			</article>
+			<article data-transcript-row="true" data-perf-row="assistant" data-perf-row-streaming="${busy}" data-of="fixture-assistant">
+				<div data-cds="AssistantMessage" data-is-streaming="${streaming}">
+					<div data-cds="Prose"><div>Fixture answer</div></div>
+				</div>
+			</article>
+			<form>
+				<div contenteditable="true" class="tiptap ProseMirror" data-testid="chat-input"><p><br></p></div>
+				<button data-testid="chat-input-send" ${disabled ? "disabled" : ""} hidden></button>
+			</form>
+		</main>`);
+	// The captured scroller lacked a layout box while its transcript rows were visible.
+	const visible = (node: Element) => !node.closest("[hidden]") && !node.matches('[data-testid="pane-scroller"]');
+	const page = { observe: async () => snapshotChat(document, visible, "document", false, "claude") };
+	let elapsed = 0;
+	const timing = {
+		now: () => elapsed,
+		pause: async () => { elapsed += 100; },
+		stableMs: 100,
+		timeoutMs: 500,
+	};
+	expect(await readChatTurns(page, "fixture-user", "assistant", timing)).toEqual(expected);
+});
+
 test("Claude reads a two-exchange transcript and completes its second reply using visible article rows", async () => {
 	const { document, visible } = fixture("claude-two-exchanges");
 	const firstUser = "10000000-0000-4000-8000-000000000001";
