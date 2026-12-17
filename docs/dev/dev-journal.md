@@ -55804,3 +55804,5 @@ covers the 30-second pre-dispatch readiness window, exact-prompt cleanup and
 timestamped tracing. Local fixture validation exercises completion of the
 previous reply and a disabled Send, timeout cleanup, a concurrent draft edit
 and a lost dispatch acknowledgement. Review remains with the PM.
+
+- 2026-12-17: Added Go task cursor and exact-path readiness fixtures. Operational acceptance is tracked separately.
