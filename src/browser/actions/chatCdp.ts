@@ -126,9 +126,32 @@ export function chatReadiness({ visibility, composer }: Pick<ChatSnapshot, "visi
 	};
 }
 
+export type ClaudeAttachment = { name: string; bytes: number; characters: number };
+type ClaudeChip = { name: string; labels: string[]; pending: boolean };
+
+export function matchesClaudeAttachment(chips: ClaudeChip[] | undefined, expected: ClaudeAttachment): boolean {
+	if (chips?.length !== 1 || chips[0]?.name !== expected.name || chips[0].pending) return false;
+	for (const label of chips[0].labels) {
+		const metadata = label.replace(expected.name, "");
+		for (const match of metadata.matchAll(/([0-9][0-9,]*)\s*(?:characters?|chars?)\b/gi)) {
+			if (Number(match[1]!.replace(/,/g, "")) !== expected.characters) return false;
+		}
+		for (const match of metadata.matchAll(/([0-9][0-9,]*(?:\.[0-9]+)?)\s*(bytes?|[kmgt]i?b|b)\b/gi)) {
+			const raw = match[1]!.replace(/,/g, "");
+			const unit = match[2]!.toLowerCase();
+			const exponent = ["k", "m", "g", "t"].indexOf(unit[0]!) + 1;
+			const decimals = raw.split(".")[1]?.length ?? 0;
+			const displays = (base: number) => Number((expected.bytes / base ** exponent).toFixed(decimals));
+			if (Number(raw) !== displays(1024) && (unit.includes("i") || Number(raw) !== displays(1000))) return false;
+		}
+	}
+	return true;
+}
+
 type Turn = {
 	key: string; position: number; text: string; complete: boolean;
 	transcriptTurnKey?: string | null;
+	attachmentNames?: string[];
 	code?: string[];
 	links?: [string, string][];
 };
@@ -142,6 +165,8 @@ export type ChatSnapshot = {
 	assistants: Turn[];
 	busy: boolean;
 	claude?: true;
+	claudeUrl?: string;
+	draftAttachments?: ClaudeChip[];
 	superhuman?: {
 		approvalMode: string | null;
 		unknownControl?: string;
@@ -191,7 +216,8 @@ export interface ChatPage {
 	observe(signal?: AbortSignal): Promise<ChatSnapshot>;
 	type(text: string, document: string, onInsert: () => void): Promise<void>;
 	clearPrompt?(prompt: string, document: string): Promise<boolean>;
-	dispatch(action: Action, prompt: string, baseline: ChatSnapshot): Promise<void>;
+	attachMarkdown?(prompt: string, baseline: ChatSnapshot): Promise<ClaudeAttachment>;
+	dispatch(action: Action, prompt: string, baseline: ChatSnapshot, attachment?: ClaudeAttachment): Promise<void | false>;
 	forceFrame?(signal: AbortSignal): Promise<void>;
 	screenshot(): Promise<string>;
 }
@@ -261,7 +287,7 @@ type ComposerMismatch = {
 	observed_code_point: number | "eof";
 };
 type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
-	reason: FailureReason | "send_not_ready" | EffortFailure | ModelFailure;
+	reason: FailureReason | "send_not_ready" | "attachment_unconfirmed" | EffortFailure | ModelFailure;
 })) & { composer_left_text: boolean; cleared: boolean; visibility: ChatVisibility | null; composer_mismatch?: ComposerMismatch; effort_predicate?: EffortPredicate };
 const SEND_READINESS_MS = 30_000;
 const GO_CONFIRMATION_MS = 30_000;
@@ -281,6 +307,7 @@ export type SentChat = {
 	baselineAssistantKeys: string[];
 	predicates?: ChatPredicates;
 	userText: string;
+	attachmentName?: string;
 };
 type WaitReceipt = Omit<SentChat, "visibility"> | (
 	{ state: "uncertain"; reason: "send_unconfirmed" } & SuperhumanSendBaseline
@@ -367,6 +394,41 @@ export function chatDom(
 	const buttons = dotsButtons.length
 		? dotsButtons.filter((node) => visible(node) && !node.closest('dialog, [role="dialog"]'))
 		: form ? choose(form, selectors.send) : [];
+	const claudeComposerScope = (() => {
+		if (!transcript || !composer || buttons.length !== 1) return null;
+		const form = composer.closest("form");
+		if (form?.contains(buttons[0]!)) return form;
+		for (let scope = composer.parentElement; scope && scope !== document.body; scope = scope.parentElement) {
+			if (scope.contains(buttons[0]!)) return scope;
+		}
+		return null;
+	})();
+	const attachmentSelector = '[data-testid="attachment-chip"], [data-testid="file-thumbnail"], [data-testid="file-card"]';
+	const attachments = (root: ParentNode | null, draft = false): ClaudeChip[] => {
+		const cards = Array.from(root?.querySelectorAll(attachmentSelector) ?? []).filter(node =>
+			visible(node) && !node.parentElement?.closest(attachmentSelector) &&
+			(!draft || !node.closest(`${selectors.region}, ${selectors.turn}, dialog, [role="dialog"]`)));
+		return cards.map(node => {
+			const filename = node.querySelector('[data-testid="attachment-name"], [data-testid="file-name"]');
+			const labels = [(node as HTMLElement).innerText ?? node.textContent ?? ""];
+			for (const part of [node, ...node.querySelectorAll("[aria-label], [title], [data-file-size], [data-character-count]")]) {
+				for (const attribute of ["aria-label", "title"]) {
+					const label = part.getAttribute(attribute);
+					if (label) labels.push(label);
+				}
+				const bytes = part.getAttribute("data-file-size");
+				const characters = part.getAttribute("data-character-count");
+				if (bytes !== null) labels.push(`${bytes} bytes`);
+				if (characters !== null) labels.push(`${characters} characters`);
+			}
+			return {
+				name: (node.getAttribute("data-filename") ?? filename?.textContent ?? node.getAttribute("title") ?? "").trim(),
+				labels,
+				pending: node.matches('[aria-busy="true"], [data-state="uploading"], [data-state="error"]') ||
+					Boolean(node.querySelector('[aria-busy="true"], [role="progressbar"]')),
+			};
+		});
+	};
 	const send = buttons.length === 1 && enabled(buttons[0]) ? (buttons[0] as HTMLButtonElement) : null;
 	const hasSend = dotsButtons.length > 0 || Boolean(form?.querySelector(selectors.send.join(", ")));
 	const action: Action | null = composer && (send ? "click" : hasSend || transcript || superhuman ? null : "enter");
@@ -460,6 +522,9 @@ export function chatDom(
 					position: order.get(node) ?? -1,
 					text: content ? text(content as HTMLElement) : "",
 					complete: idleSend && message?.getAttribute(transcript.streaming) === "false",
+				...(role === "user" && {
+						attachmentNames: attachments(node).map(chip => chip.pending ? "" : chip.name),
+					}),
 					...(role === "assistant" && {
 						transcriptTurnKey: message?.getAttribute(transcript.pairAttribute) ?? null,
 					}),
@@ -543,11 +608,12 @@ export function chatDom(
 	}
 	return {
 		composer,
+		claudeComposerScope,
 		send,
 		action,
 		snapshot: {
 			dots, visibility, composer: composerText, action, users, assistants, busy,
-			...(transcript && { claude: true as const }),
+			...(transcript && { claude: true as const, draftAttachments: attachments(claudeComposerScope, true) }),
 			...(approval && { superhuman: approval }),
 		},
 	};
@@ -696,13 +762,16 @@ export async function sendChat(
 
 async function sendChatOnce(
 	page: ChatPage,
-	prompt: string,
+	originalPrompt: string,
 	timing: Timing,
 	selection?: {
 		set(document: string): Promise<EffortFailure | ModelFailure | undefined>;
 		verify(document: string): Promise<EffortFailure | ModelFailure | undefined>;
 	},
 ): Promise<SentChat | SendFailure> {
+	let prompt = originalPrompt;
+	let attachment: ClaudeAttachment | undefined;
+	let needsAttachment = false;
 	let dispatchedVisibility: ChatVisibility | undefined;
 	let composerMismatch: ComposerMismatch | undefined;
 	let typedIn: string | undefined;
@@ -730,7 +799,7 @@ async function sendChatOnce(
 			visibility: dispatchedVisibility ?? lastSnapshot?.visibility ?? null,
 			composer_left_text: Boolean(lastSnapshot?.composer),
 			cleared,
-			screenshotPath: goBaseline ? null : await evidence(page),
+			screenshotPath: goBaseline || needsAttachment ? null : await evidence(page),
 		};
 		if (reason === "send_unconfirmed") {
 			timing.trace?.("uncertain", receipt.visibility ?? undefined);
@@ -743,11 +812,21 @@ async function sendChatOnce(
 	try {
 		timing.trace?.("observing");
 		const before = await observe();
+		needsAttachment = before.claude === true && prompt.length > 12_000;
 		if (before.composer === null || before.busy) return finish("composer_unavailable");
 		if (before.composer !== "") return finish("composer_not_empty");
 		if (selection) {
 			const reason = await selection.set(before.document).catch(() => "effort_unconfirmed" as const);
 			if (reason) return finish(reason);
+		}
+		if (needsAttachment) {
+			if (!page.attachMarkdown) return finish("attachment_unconfirmed");
+			try {
+				attachment = await page.attachMarkdown(originalPrompt, before);
+			} catch (error) {
+				return finish(error instanceof ChatCdpTargetChanged ? "target_changed" : "attachment_unconfirmed");
+			}
+			prompt = "Grade the attached document exactly as instructed in it.";
 		}
 		timing.trace?.("typing");
 		await page.type(prompt, before.document, () => {
@@ -773,7 +852,8 @@ async function sendChatOnce(
 			]).finally(() => clearTimeout(timer));
 			if (!typed || timing.now() >= readinessDeadline) break;
 			lastSnapshot = typed;
-			if (typed.document !== before.document || typed.dots !== before.dots)
+			if (typed.document !== before.document || typed.dots !== before.dots ||
+				(attachment && typed.claudeUrl !== before.claudeUrl))
 				return finish("target_changed");
 			// On a virtualized list, only the newest visible user turn is relevant.
 			const userChanged = before.dots
@@ -784,6 +864,7 @@ async function sendChatOnce(
 				return finish("send_unconfirmed");
 			}
 			if (typed.composer !== prompt) {
+				if (attachment) return finish("attachment_unconfirmed");
 				if (!typed.superhuman) {
 					const observed = typed.composer ?? "";
 					let offset = 0;
@@ -798,6 +879,11 @@ async function sendChatOnce(
 				}
 				return finish("composer_mismatch");
 			}
+			if (attachment && !matchesClaudeAttachment(typed.draftAttachments, attachment)) {
+				const left = readinessDeadline - timing.now();
+				if (left > 0) await timing.pause(left);
+				continue;
+			}
 			// A temporarily unmounted Send button does not authorize Enter.
 			if (typed.action !== "enter") needsButton = true;
 			if (
@@ -810,7 +896,8 @@ async function sendChatOnce(
 			const left = readinessDeadline - timing.now();
 			if (left > 0) await timing.pause(left);
 		}
-		if (!ready?.action) return finish("send_not_ready");
+		if (!ready?.action) return finish(attachment && !matchesClaudeAttachment(lastSnapshot?.draftAttachments, attachment)
+			? "attachment_unconfirmed" : "send_not_ready");
 		if (selection) {
 			const reason = await selection.verify(before.document).catch(() => "effort_unconfirmed" as const);
 			if (reason) return finish(reason);
@@ -830,7 +917,13 @@ async function sendChatOnce(
 			};
 		}
 		try {
-			await page.dispatch(ready.action, prompt, ready);
+			const dispatched = attachment
+				? await page.dispatch(ready.action, prompt, ready, attachment)
+				: await page.dispatch(ready.action, prompt, ready);
+			if (attachment && dispatched === false) {
+				dispatchedVisibility = undefined;
+				return finish("attachment_unconfirmed");
+			}
 			timing.trace?.("dispatch_acknowledged");
 		} catch {
 			// A lost acknowledgement does not prove whether the page handled the action.
@@ -867,14 +960,17 @@ async function sendChatOnce(
 				(current.claude === true && current.composer !== null && /^\n+$/.test(current.composer));
 			const go = current.superhuman;
 			const newest = go ? go.latestUser : current.users.at(-1);
-			const promptMatches = Boolean(newest && matchesEcho(current, newest, prompt));
+			const promptMatches = Boolean(newest && matchesEcho(current, newest, prompt) &&
+				(!attachment || (newest.attachmentNames?.length === 1 && newest.attachmentNames[0] === attachment.name)));
 			const newUsers = current.users.filter(({ key }) => !priorUsers.includes(key));
 			const newGoUsers = go && goBaseline ? go.userCount - goBaseline.baselineUserCount : undefined;
 			const newUserCountAdmissible = newGoUsers !== undefined
 				? newGoUsers <= 1 : !goBaseline && (before.dots || newUsers.length <= 1);
 			const hasEcho = promptMatches && (newGoUsers !== undefined
 				? newGoUsers === 1 : Boolean(newest && !priorUsers.includes(newest.key)));
-			const conversationModeMatches = current.dots === before.dots;
+			const conversationModeMatches = current.dots === before.dots && (!attachment ||
+				current.claudeUrl === before.claudeUrl || (/\/new\/?$/.test(before.claudeUrl ?? "") &&
+					Boolean(current.claudeUrl && new URL(current.claudeUrl).pathname.startsWith("/chat/"))));
 			predicates = {
 				...chatReadiness(current),
 				composer_empty: composerEmpty,
@@ -908,6 +1004,7 @@ async function sendChatOnce(
 					userKey: newest.key,
 					action: ready.action,
 					userText: prompt,
+					...(attachment && { attachmentName: attachment.name }),
 					baselineAssistantKeys: before.assistants.map(({ key }) => key),
 					...(!goBaseline && { predicates }),
 				};
@@ -997,7 +1094,9 @@ export async function waitChat(
 					await pauseForReply();
 					continue;
 				}
-				const matchesPrompt = user && matchesEcho(current, user, sent.userText);
+				const attachmentName = sent.state === "sent" ? sent.attachmentName : undefined;
+				const matchesPrompt = user && matchesEcho(current, user, sent.userText) &&
+					(!attachmentName || (current.claude && user.attachmentNames?.length === 1 && user.attachmentNames[0] === attachmentName));
 				if (!user || user.key !== userKey || !matchesPrompt)
 					return failure(page, "turn_changed");
 				const followsUser = ({ key, position }: Turn) => position > user.position &&

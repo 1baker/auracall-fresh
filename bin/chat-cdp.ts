@@ -14,6 +14,7 @@ const sent = z.object({
 	action: z.enum(["click", "enter"]),
 	baselineAssistantKeys: z.array(z.string()),
 	userText: z.string().min(1),
+	attachmentName: z.string().regex(/^claude-brief-[A-Za-z0-9]+\.md$/).optional(),
 	tabId: z.string().min(1),
 	port: z.number().int().min(1).max(65_535),
 	session: z.string().min(1).optional(),
@@ -296,6 +297,26 @@ program.command("inspect-menu")
 			(page) => page.inspectMenu(),
 		);
 		console.log(JSON.stringify({ items }));
+	});
+
+program.command("inspect-effort")
+	.description("Read ChatGPT effort popup structure and verify it closes")
+	.addOption(new Option("--provider <provider>", "provider").choices(["chatgpt"]).makeOptionMandatory())
+	.requiredOption("--tab <id>", "full CDP page target ID")
+	.option("--port <number>", portHelp)
+	.action(async (options: { tab: string; port?: string; provider: "chatgpt" }) => {
+		if (!/^[A-Za-z0-9_-]+$/.test(options.tab))
+			throw new ChatCdpCommandError("invalid_target", "Expected a full CDP page target ID.");
+		const { port } = await resolveChatCdpEndpoint(options);
+		const binding = await readSharedChatTab();
+		const inspection = await withChatCdpPage(
+			{
+				port, target: "current", tabId: options.tab, provider: options.provider, activateForMenus: true,
+				refuseTabId: binding?.port === port ? binding.tabId : undefined,
+			},
+			(page) => page.inspectEffort(),
+		);
+		console.log(JSON.stringify(inspection));
 	});
 
 try {

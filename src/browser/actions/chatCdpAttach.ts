@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import CDP from "../cdp.js";
 import { withCdpCommandTimeout } from "../../../packages/browser-service/src/guardedCdp.js";
@@ -11,6 +11,9 @@ import {
 	CHAT_CDP_PROVIDERS,
 	CLAUDE_MODELS,
 	type ChatCdpProvider,
+	matchesClaudeAttachment,
+	type EffortMode,
+	type EffortProbe,
 	type EffortResult,
 	type EffortPredicate,
 	type ModelStep,
@@ -34,9 +37,15 @@ const SUPERHUMAN_TASK = /^\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/
 const HOST = "127.0.0.1";
 
 type ClaudeMenuItem = { role: "menuitem" | "menuitemradio"; text: string };
+type EffortInspection = {
+	nodes: { tag: string; role: string | null; attributes: Record<string, string>; text: string }[];
+	slider: { min: number | null; max: number | null; now: number | null } | null;
+	heading: string | null;
+};
 type AttachedChatPage = ChatPage & {
 	inspect(): Promise<ChatTurnStructure[]>;
 	inspectMenu(): Promise<ClaudeMenuItem[]>;
+	inspectEffort(): Promise<EffortInspection>;
 };
 
 export type ChatTarget = "current" | "new" | URL;
@@ -52,6 +61,8 @@ type CommandFailure =
 	| "chat_cdp_receipt_port_mismatch"
 	| "invalid_prompt"
 	| "invalid_receipt"
+	| "effort_unavailable"
+	| "effort_unconfirmed"
 	| "shared_chat_tab_invalid"
 	| "shared_tab_owned_by_hub"
 	| "target_not_found"
@@ -267,6 +278,13 @@ export async function withChatCdpPage<T>(
 				: null;
 		};
 	`;
+	const popups = `
+		const popupSelector = '[data-radix-popper-content-wrapper], [role="menu"]';
+		const controlledId = button?.getAttribute("aria-controls");
+		const popovers = controlledId ? [document.getElementById(controlledId)].filter(Boolean) :
+			[...document.querySelectorAll(popupSelector)].filter(node => !node.parentElement?.closest(popupSelector));
+	`;
+	const headingsSelector = 'h1,h2,h3,h4,h5,h6,[role="heading"]';
 	let effortUrl: string | undefined;
 	const evaluateEffort = async <R>(body: string, scanner?: string): Promise<R> => {
 		const result = await evaluate<R | "route_changed">(body, scanner);
@@ -275,8 +293,9 @@ export async function withChatCdpPage<T>(
 	};
 	// Bind effort proof to the URL as well as the document. ChatGPT changes
 	// conversation routes without replacing the document.
-	let effortSelection: { range: number; index: number; label: string | null } | undefined;
-	const effort: NonNullable<ChatPage["effort"]> = async (target, originalDocument, mode, probe) => {
+	let effortSelection: { range: number; index: number; priorLabel: string } | undefined;
+	const effort = async (target: number, originalDocument: string, mode: "inspect" | EffortMode,
+		probe?: (detail: EffortProbe) => void, inspected?: (result: EffortInspection) => void): Promise<EffortResult> => {
 		if (mode === "set") effortSelection = undefined;
 		const expectedUrl = mode === "verify" || mode === "rollback" ? effortUrl : undefined;
 		const guard = `
@@ -297,10 +316,10 @@ export async function withChatCdpPage<T>(
 		let buttonEnabled = false;
 		let snapshot = {
 			expanded: false, sliderFound: false, value: null as number | null,
-			range: null as number | null, targetIndex: null as number | null, targetLabel: null as string | null,
+			range: null as number | null, selectedLabel: "",
 			predicate: null as EffortPredicate | null, proven: false, locked: false, limited: false, start: null as Point | null, end: null as Point | null,
 		};
-		const report = () => probe?.({
+		const report = () => mode !== "inspect" && probe?.({
 			mode, sessionFound, buttonVisible, buttonEnabled,
 			expanded: snapshot.expanded, sliderFound: snapshot.sliderFound, value: snapshot.value,
 			positionMatched: snapshot.proven, locked: snapshot.locked, branch,
@@ -337,10 +356,7 @@ export async function withChatCdpPage<T>(
 				${guard}
 				if (location.href !== ${JSON.stringify(session?.url)}) return "route_changed";
 				${controls}
-				const popupSelector = '[data-radix-popper-content-wrapper], [role="menu"]';
-				const controlledId = button?.getAttribute("aria-controls");
-				const popovers = controlledId ? [document.getElementById(controlledId)].filter(Boolean) :
-					[...document.querySelectorAll(popupSelector)].filter(node => !node.parentElement?.closest(popupSelector));
+				${popups}
 				const expanded = button?.getAttribute("aria-expanded") === "true";
 				// The owned Radix thumb can have no layout box and can be
 				// excluded from the accessibility tree while still accepting focus.
@@ -364,52 +380,40 @@ export async function withChatCdpPage<T>(
 				const rows = labels.flatMap(node => {
 					const label = text(node);
 					const match = label.match(/(?:^|[,\\s])([0-9])\\s+of\\s+([0-9])(?:$|[.!?](?:\\s|$))/i);
-					return match ? [{ ordinal: Number(match[1]), count: Number(match[2]),
-						label: label.slice(0, match.index).replace(/,?\\s*$/, "").trim().toLowerCase() }] : [];
+					return match ? [{ ordinal: Number(match[1]), count: Number(match[2]) }] : [];
 				});
 				const positions = new Set(rows.map(row => row.ordinal));
-				const stops = range === 5 ? [...owner.querySelectorAll("[data-value]")].filter(node =>
-					visible(node) && /^[0-5]$/.test(node.getAttribute("data-value") ?? "")) : [];
-				const indexOf = node => Number(node.getAttribute("data-value"));
-				const labelOf = node => text(node).toLowerCase();
 				const requested = ${target};
-				const semantic = range === 5 && ${mode === "set" || mode === "verify"};
-				const candidates = stops.filter(node => {
-					if (semantic && requested === 3) return ["extra high", "heavy"].includes(labelOf(node));
-					if (semantic && requested === 4) return labelOf(node) === "max";
-					return indexOf(node) === requested;
-				});
-				const stop = candidates.length === 1 ? candidates[0] : null;
-				const targetIndex = range === 5 ? (stop ? indexOf(stop) : null) : requested;
-				const targetLabel = stop ? labelOf(stop) : null;
-				const selected = stops.filter(node => indexOf(node) === value);
-				const selectedLabels = new Set(rows.map(row => row.label));
+				const headings = [...owner?.querySelectorAll(${JSON.stringify(headingsSelector)}) ?? []].filter(visible);
+				const selectedLabel = headings.length === 1 ? text(headings[0]).toLowerCase() : "";
+				const restoring = ${mode === "rollback" || mode === "restore"};
+				const expectedLabels = restoring ? [${JSON.stringify(effortSelection?.priorLabel ?? "")}] :
+					requested === 3 ? ["extra high", "heavy"] : requested === 4 ? ["max"] : [];
 				let predicate = null;
 				if (range === null) predicate = "slider_range";
 				else if (value === null) predicate = "slider_value";
-				else if (positions.size === 0) predicate = "ordinal_missing";
+				else if (range === 5) {
+					if (!selectedLabel || requested === 5 || (value === requested && expectedLabels.length &&
+						!expectedLabels.includes(selectedLabel))) predicate = "label_mismatch";
+				} else if (positions.size === 0) predicate = "ordinal_missing";
 				else if (positions.size !== 1 || !positions.has(value + 1) ||
 					rows.some(row => row.count !== range + 1)) predicate = "ordinal_mismatch";
-				else if (range === 5 && (targetIndex === null || !targetLabel || targetLabel === "pro" ||
-					stops.filter(node => indexOf(node) === targetIndex).length !== 1 ||
-					selected.length !== 1 || !labelOf(selected[0]) ||
-					selectedLabels.size !== 1 || !selectedLabels.has(labelOf(selected[0])))) predicate = "label_mismatch";
 				const locked = Boolean(slider && (disabled(slider) ||
-					[...popup.querySelectorAll('[data-value="' + targetIndex + '"]')].some(node => visible(node) && disabled(node))));
+					[...popup.querySelectorAll('[data-value="' + requested + '"]')].some(node => visible(node) && disabled(node))));
 				const limited = requested === 4 && labels.some(node => /^Usage limit reached\\b/i.test(text(node)));
 				${pointHelper}
 				const thumb = slider?.getBoundingClientRect();
 				const track = slider?.parentElement?.closest('[data-orientation="horizontal"]');
 				const rail = track?.getBoundingClientRect();
 				let start = null, end = null;
-				if (value !== null && targetIndex !== null && rail?.width > (thumb?.width ?? 0) && rail.height > 0) {
+				if (value !== null && rail?.width > (thumb?.width ?? 0) && rail.height > 0) {
 					const y = rail.top + rail.height / 2;
 					const xAt = index => rail.left + Math.max(0.5, Math.min(rail.width - 0.5,
 						rail.width * (getComputedStyle(track).direction === "rtl" ? range - index : index) / range));
 					start = center(slider) ?? { x: xAt(value), y };
-					end = { x: xAt(targetIndex), y };
+					end = { x: xAt(requested), y };
 				}
-				return { expanded, sliderFound: Boolean(slider), value, range, targetIndex, targetLabel,
+				return { expanded, sliderFound: Boolean(slider), value, range, selectedLabel,
 					predicate, proven: predicate === null, locked, limited, start, end };
 			`, "() => null");
 				return snapshot;
@@ -423,41 +427,92 @@ export async function withChatCdpPage<T>(
 				return current;
 			};
 			const apply = async (): Promise<EffortResult> => {
+				if (mode === "inspect") {
+					const read = () => evaluateEffort<EffortInspection | null>(`
+						${guard}
+						${controls}
+						${popups}
+						if (location.href !== ${JSON.stringify(session?.url)}) return "route_changed";
+						const candidates = popovers.filter(node =>
+							visible(node) && (controlledId || node.querySelector('[role="slider"]')));
+						const owner = candidates.length === 1 ? candidates[0] : null;
+						if (button?.getAttribute("aria-expanded") !== "true" || !owner ||
+							owner.matches("main, form, article, [contenteditable]") ||
+							owner.querySelector("form, article, [contenteditable], textarea, [data-message-author-role]")) return null;
+						const redactText = raw => {
+							const value = raw.trim().replace(/\\s+/g, " ");
+							if (!value) return "";
+							return /^(?:(?:low|light|standard|extended|high|extra high|heavy|max|pro)(?:, [0-9] of [0-9])?|[0-9]+(?:\\.[0-9]+)? (?:Astra|Pro|Thinking|Instant)(?: [›>])?|Usage limit reached|Use Left and Right arrow keys to adjust power)$/i.test(value)
+								? value.slice(0, 24) : "[redacted]";
+						};
+						const attributeValue = value => /^(?:-?[0-9]{1,3}|true|false|menu|horizontal|vertical|open|closed|checked|unchecked|on|off|selected|active|inactive|)$/i.test(value)
+							? value : redactText(value);
+						const nodes = [owner, ...owner.querySelectorAll("*")].map(node => ({
+							tag: node.tagName.toLowerCase(),
+							role: node.hasAttribute("role")
+								? (/^(?:button|dialog|group|heading|menu|menuitem|menuitemradio|menuitemcheckbox|none|presentation|separator|slider|status|switch|tooltip)$/.test(node.getAttribute("role"))
+									? node.getAttribute("role") : "[redacted]")
+								: null,
+							attributes: Object.fromEntries([...node.attributes]
+								.filter(({ name }) => /^(?:aria|data)-/.test(name))
+								.map(({ name, value }) => [name, attributeValue(value)])),
+							text: visible(node) ? redactText(node.innerText ?? node.textContent ?? "") : "",
+						}));
+						const sliders = [...owner.querySelectorAll('[role="slider"]')].filter(node => !node.closest("[hidden], [inert]"));
+						const number = (node, name) => {
+							const value = node.getAttribute("aria-value" + name);
+							return value !== null && /^-?[0-9]{1,3}$/.test(value) ? Number(value) : null;
+						};
+						const slider = sliders.length === 1 ? sliders[0] : null;
+						const headings = [...owner.querySelectorAll(${JSON.stringify(headingsSelector)})].filter(visible);
+						return {
+							nodes,
+							slider: slider && { min: number(slider, "min"), max: number(slider, "max"), now: number(slider, "now") },
+							heading: headings.length === 1 ? redactText(headings[0].innerText ?? headings[0].textContent ?? "") : null,
+						};
+					`, "() => null");
+					let inspection = await read();
+					for (let tries = 0; !inspection && tries < 5; tries++) {
+						await delay(50);
+						inspection = await read();
+					}
+					if (!inspection) return fail("menu_not_expanded", "effort_unavailable");
+					inspected?.(inspection);
+					return {};
+				}
 				const current = await sample(mode === "verify" ? effortSelection?.index : undefined);
 				if (!current.sliderFound) return fail(current.expanded ? "slider_missing" : "menu_not_expanded",
 					mode === "set" ? "effort_unavailable" : "effort_unconfirmed");
 				if (current.predicate) return fail(current.predicate);
-				const { range, targetIndex, targetLabel } = current;
-				if (range === null || targetIndex === null || current.value === null) return fail("slider_value");
-				const unchangedTarget = (next: typeof snapshot) =>
-					next.range === range && next.targetIndex === targetIndex && next.targetLabel === targetLabel;
+				const { range } = current;
+				if (range === null || current.value === null) return fail("slider_value");
 				if (effortSelection && mode !== "set" && range !== effortSelection.range) return fail("slider_range");
-				if (mode === "verify" && (!effortSelection || targetIndex !== effortSelection.index || targetLabel !== effortSelection.label))
+				if (mode === "verify" && (!effortSelection || target !== effortSelection.index))
 					return fail("label_mismatch");
-				if (mode === "verify" && current.value !== targetIndex) return fail("selection_changed");
+				if (mode === "verify" && current.value !== target) return fail("selection_changed");
 				if (range === 5 && current.locked)
 					return current.limited ? fail("usage_limited", "effort_limited") : fail("locked", "effort_unavailable");
 				let confirmed = current;
-				if (current.value !== targetIndex) {
+				if (current.value !== target) {
 					if (!current.start || !current.end) return fail("slider_geometry_unconfirmed");
 					if (mode === "set") {
 						previous = current.value;
-						effortSelection = { range, index: targetIndex, label: targetLabel };
+						effortSelection = { range, index: target, priorLabel: current.selectedLabel };
 					}
 					// Avoid a midway pointer sample on a different six-stop detent.
 					await mouseGesture(current.start, current.end, 0, range === 4);
-					confirmed = await sample(targetIndex);
+					confirmed = await sample(target);
 					if (confirmed.locked && (range === 5 || confirmed.value === current.value)) {
 						return confirmed.limited ? fail("usage_limited", "effort_limited", "usage_limit") :
 							fail("locked", "effort_unavailable", "target_locked");
 					}
 					if (!confirmed.sliderFound) return fail("slider_missing");
 					if (confirmed.predicate) return fail(confirmed.predicate);
-					if (!unchangedTarget(confirmed)) return fail("label_mismatch");
-					if (confirmed.value !== targetIndex) return fail("selection_changed", "effort_unconfirmed", "drag_unconfirmed");
+					if (confirmed.range !== range) return fail("slider_range");
+					if (confirmed.value !== target) return fail("selection_changed", "effort_unconfirmed", "drag_unconfirmed");
 				}
 				if (confirmed.limited && (mode === "set" || mode === "verify")) return fail("usage_limited", "effort_limited", "usage_limit");
-				if (mode === "set") effortSelection = { range, index: targetIndex, label: targetLabel };
+				if (mode === "set") effortSelection = { range, index: target, priorLabel: current.selectedLabel };
 				branch = "confirmed";
 				return {};
 			};
@@ -476,17 +531,26 @@ export async function withChatCdpPage<T>(
 					return button.getAttribute("aria-expanded") === "true" ? center(button) : null;
 				`, "() => null");
 				if (closeAt) await mouseGesture(closeAt);
-				await evaluateEffort(`
+				const readClosed = () => evaluateEffort<boolean>(`
 					${guard}
 					${controls}
 					if (location.href !== ${JSON.stringify(session.url)}) return "route_changed";
-					if (!button ||
-						button.getAttribute("aria-expanded") === "true") throw Error("Effort menu remains open");
+					if (!button || button.getAttribute("aria-expanded") === "true") return false;
+					${mode === "inspect" ? `${popups}
+						if (popovers.some(visible)) return false;
+					` : ""}
 					if (${session.composerFocused}) dom.composer?.focus();
 					return true;
 				`);
+				let closed = await readClosed();
+				for (let tries = 0; mode === "inspect" && !closed && tries < 5; tries++) {
+					await delay(50);
+					closed = await readClosed();
+				}
+				if (!closed) throw Error("Effort menu remains open");
 			} catch (error) {
-				if (!result.reason) result = fail(error instanceof ChatCdpTargetChanged ? "route_changed" : "menu_close_unconfirmed");
+				if (mode === "inspect" || !result.reason)
+					result = fail(error instanceof ChatCdpTargetChanged ? "route_changed" : "menu_close_unconfirmed");
 			}
 		}
 		report();
@@ -521,7 +585,10 @@ export async function withChatCdpPage<T>(
 			return { url: location.href, document: identity, current: current ?? null, button: center(button),
 				menuOpen: menus.length > 0, menuCount: menus.length, item: center(item), more: center(more),
 				checked: item?.getAttribute("aria-checked") === "true",
-				items: ${name === undefined} ? entries.map(node => ({ role: node.getAttribute("role"), text: text(node) })) : [] };
+				items: ${name === undefined} ? entries.map(node => ({ role: node.hasAttribute("role")
+								? (/^(?:button|dialog|group|heading|menu|menuitem|menuitemradio|menuitemcheckbox|none|presentation|separator|slider|status|switch|tooltip)$/.test(node.getAttribute("role"))
+									? node.getAttribute("role") : "[redacted]")
+								: null, text: text(node) })) : [] };
 		`, "() => null");
 	type ClaudeMenu = Awaited<ReturnType<typeof scanClaudeMenu>>;
 	const waitForClaudeMenu = async (
@@ -676,13 +743,60 @@ export async function withChatCdpPage<T>(
 			};
 		}
 	};
+	let attachmentUrl: string | undefined;
+	const attachmentDirectories: string[] = [];
+	const attachMarkdown: NonNullable<ChatPage["attachMarkdown"]> = async (prompt, baseline) => {
+		const bytes = Buffer.from(prompt, "utf8");
+		const directory = await mkdtemp(join(tmpdir(), "claude-brief-"));
+		// A File selected through CDP can still be read after Chrome acknowledges the command.
+		attachmentDirectories.push(directory);
+		const name = `${basename(directory)}.md`;
+		const file = join(directory, name);
+		await writeFile(file, bytes, { mode: 0o600 });
+		const { result, exceptionDetails } = await command(() => client.Runtime.evaluate({
+			expression: pageExpression(provider, `
+				if (identity !== ${JSON.stringify(baseline.document)} ||
+					location.href !== ${JSON.stringify(baseline.claudeUrl)} ||
+					!(${CLAUDE_PATH}).test(location.pathname) ||
+					dom.snapshot.composer !== "" || dom.snapshot.busy || dom.snapshot.draftAttachments.length)
+					return null;
+				const inputs = [...dom.claudeComposerScope?.querySelectorAll('input[type="file"]') ?? []]
+					.filter(node => !node.matches(":disabled") && !node.closest('dialog, [role="dialog"], article, [data-testid="pane-scroller"]'));
+				return inputs.length === 1 && inputs[0].files?.length === 0 ? inputs[0] : null;
+			`, undefined, options.expectedPath, options.guarded),
+			returnByValue: false,
+		}));
+		if (exceptionDetails || !result.objectId || result.subtype === "null") {
+			throw new ChatCdpCommandError("target_unavailable", "Could not resolve the Claude composer file input.");
+		}
+		const objectId = result.objectId;
+		try {
+			await command(() => client.DOM.setFileInputFiles({ objectId, files: [file] }));
+			attachmentUrl = baseline.claudeUrl;
+			return { name, bytes: bytes.length, characters: prompt.length };
+		} finally {
+			await command(() => client.Runtime.releaseObject({ objectId })).catch(() => undefined);
+		}
+	};
 	const page: AttachedChatPage = {
 		model: provider === "claude" ? claudeModel : undefined,
 		effort: provider === "chatgpt" ? effort : provider === "claude" ? claudeEffort : undefined,
+		inspectEffort: async () => {
+			if (provider !== "chatgpt") throw new ChatCdpCommandError("invalid_target", "Expected a ChatGPT effort popup.");
+			const document = await evaluate<string>("return identity;", "() => null");
+			let inspection: EffortInspection | undefined;
+			const result = await effort(0, document, "inspect", undefined, (value) => { inspection = value; });
+			if (result.reason || !inspection) throw new ChatCdpCommandError(
+				result.reason === "effort_unavailable" ? result.reason : "effort_unconfirmed",
+				"Could not inspect and close the effort popup.",
+			);
+			return inspection;
+		},
 		inspectMenu: inspectClaudeMenu,
+		attachMarkdown: provider === "claude" ? attachMarkdown : undefined,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: (signal) => evaluate<ChatSnapshot>(
-			`return { ...dom.snapshot, document: identity${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
+			`return { ...dom.snapshot, document: identity${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
 			undefined, signal,
 		),
 		type: async (prompt, identity, onInsert) => {
@@ -700,7 +814,7 @@ export async function withChatCdpPage<T>(
 			}
 			const insertion = await evaluate<boolean>(`
 				if (identity !== ${JSON.stringify(identity)} ||
-					(${JSON.stringify(effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
+					(${JSON.stringify(attachmentUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(attachmentUrl ?? effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.composer !== "" || dom.snapshot.busy) {
 					throw Error("Composer changed");
 				}
 				dom.composer.focus();
@@ -724,6 +838,7 @@ export async function withChatCdpPage<T>(
 		clearPrompt: (prompt, originalDocument) => evaluate<boolean>(`
 			const editor = dom.composer;
 			if (identity !== ${JSON.stringify(originalDocument)} || !editor ||
+				(${JSON.stringify(attachmentUrl)} !== undefined && location.href !== ${JSON.stringify(attachmentUrl)}) ||
 				dom.snapshot.composer !== ${JSON.stringify(prompt)}) return false;
 			if (editor.tagName === "TEXTAREA") {
 				Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(editor, "");
@@ -734,15 +849,21 @@ export async function withChatCdpPage<T>(
 			editor.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward" }));
 			return editor.tagName === "TEXTAREA" ? editor.value === "" : editor.textContent === "";
 		`),
-		dispatch: async (action, prompt, baseline) => {
+		dispatch: async (action, prompt, baseline, attachment) => {
 			const newest = baseline.users.at(-1);
 			const userChanged = baseline.dots
 				? `dom.snapshot.users.at(-1)?.key !== ${JSON.stringify(newest?.key)} ||
 					dom.snapshot.users.at(-1)?.text !== ${JSON.stringify(newest?.text)}`
 				: `JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}`;
-			await evaluate(`
+			const dispatched = await evaluate<boolean>(`
+				${attachment ? `
+					if (identity === ${JSON.stringify(baseline.document)} && location.href === ${JSON.stringify(attachmentUrl)} &&
+						(dom.snapshot.composer !== ${JSON.stringify(prompt)} ||
+							!(${matchesClaudeAttachment.toString()})(dom.snapshot.draftAttachments, ${JSON.stringify(attachment)})))
+						return false;
+				` : ""}
 				if (identity !== ${JSON.stringify(baseline.document)} ||
-					(${JSON.stringify(effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(effortUrl ?? modelUrl)}) || dom.action !== ${JSON.stringify(action)} ||
+					(${JSON.stringify(attachmentUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(attachmentUrl ?? effortUrl ?? modelUrl)}) || dom.action !== ${JSON.stringify(action)} ||
 					dom.snapshot.composer !== ${JSON.stringify(prompt)} || dom.snapshot.busy ||
 					dom.snapshot.dots !== ${baseline.dots} ||
 					dom.snapshot.superhuman?.userCount !== ${JSON.stringify(baseline.superhuman?.userCount)} ||
@@ -763,6 +884,7 @@ export async function withChatCdpPage<T>(
 				`
 				}
 			`);
+			if (!dispatched) return false;
 			if (action === "enter") {
 				await dispatchComposerEnter({
 					dispatchKeyEvent: (event) => command(() => client.Input.dispatchKeyEvent(event)),
@@ -930,5 +1052,11 @@ export async function withChatCdpPage<T>(
 		return await useSelectedPage();
 	} finally {
 		await client.close().catch(() => undefined);
+		for (const directory of attachmentDirectories) {
+			await rm(directory, { recursive: true, force: true }).catch(() => {
+				// A filesystem cleanup error cannot invalidate an already-confirmed send.
+				console.error(JSON.stringify({ state: "attachment_cleanup_failed" }));
+			});
+		}
 	}
 }

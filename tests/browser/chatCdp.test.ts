@@ -1213,7 +1213,7 @@ test("stale effort proof prevents typing and dispatch", async () => {
 
 const syntheticQuote = ">> “Synthetic”\n>\n> *sample*";
 const syntheticTail = "\n\n| A | B |\n| - | - |\n| X | Y |\n>";
-const syntheticBody = "Inventory line for synthetic fixture 0123456789.\n".repeat(390).trimEnd();
+const syntheticBody = "Inventory line for synthetic fixture 0123456789.\n".repeat(230).trimEnd();
 const syntheticPrompt = syntheticQuote + "\n\n" + syntheticBody + syntheticTail;
 
 test.each([
@@ -1223,7 +1223,7 @@ test.each([
 	{ scenario: "missing interior marker", edit: [15, 16, ""] as const, offset: 15, expected: 0x3e, observed: 0x0a },
 	{ scenario: "missing terminal marker", edit: [-1] as const, offset: syntheticPrompt.length - 1, expected: 0x3e },
 	{ scenario: "truncated tail", edit: [-syntheticTail.length] as const, offset: syntheticPrompt.length - syntheticTail.length, expected: 0x0a },
-])("Claude checks a long composer with $scenario before dispatch", async (row) => {
+])("Claude checks a typed composer with $scenario before dispatch", async (row) => {
 	const { document, visible } = fixture("claude-composer");
 	const editor = element(document, '[data-testid="chat-input"]');
 	const button = element(document, '[data-testid="chat-input-send"]');
@@ -1259,7 +1259,7 @@ test.each([
 		dispatch,
 		screenshot: async () => "fixture.png",
 	}, syntheticPrompt, { now: () => elapsed, pause: async () => { elapsed += 100; }, timeoutMs: 300 });
-	expect(syntheticPrompt.length).toBeGreaterThan(19_000);
+	expect(syntheticPrompt.length).toBeLessThanOrEqual(12_000);
 	if (row.edit) {
 		expect(dispatch).not.toHaveBeenCalled();
 		expect(result).toMatchObject({
