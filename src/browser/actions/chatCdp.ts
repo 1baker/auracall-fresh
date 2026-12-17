@@ -223,6 +223,7 @@ export type ChatSnapshot = {
 	dots: boolean;
 	composer: string | null;
 	composerDiagnostic?: ComposerDiagnostic;
+	viewportCollapsed?: boolean;
 	action: Action | null;
 	users: Turn[];
 	assistants: Turn[];
@@ -278,7 +279,7 @@ export interface ChatPage {
 	effort?(target: number, document: string, mode: EffortMode,
 		probe?: (detail: EffortProbe) => void): Promise<EffortResult>;
 	observe(signal?: AbortSignal): Promise<ChatSnapshot>;
-	type(text: string, document: string, onInsert: () => void): Promise<void>;
+	type(text: string, document: string, onInsert: () => void): Promise<void | "viewport_collapsed">;
 	clearPrompt?(prompt: string, document: string): Promise<boolean>;
 	pasteClaude?(prompt: string, baseline: ChatSnapshot): Promise<ChatSnapshot>;
 	clearClaudePaste?(): Promise<boolean>;
@@ -319,6 +320,7 @@ const defaultTiming: Timing = {
 export class ChatCdpTargetChanged extends Error {}
 
 type FailureReason =
+	| "viewport_collapsed"
 	| "composer_unavailable"
 	| "composer_not_empty"
 	| "composer_mismatch"
@@ -450,14 +452,15 @@ export function chatDom(
 	dots: boolean,
 	findTurns = findChatTurns,
 	guarded = false,
+	layoutEligible?: (node: Element) => boolean,
 ) {
 	const enabled = (node: Element) =>
 		!node.hasAttribute("disabled") &&
 		node.getAttribute("aria-disabled") !== "true" &&
 		node.getAttribute("data-disabled") !== "true";
-	const choose = (root: ParentNode, choices: readonly string[]) => {
+	const choose = (root: ParentNode, choices: readonly string[], accept = visible) => {
 		for (const choice of choices) {
-			const nodes = Array.from(root.querySelectorAll(choice)).filter(visible);
+			const nodes = Array.from(root.querySelectorAll(choice)).filter(accept);
 			if (nodes.length) return nodes;
 		}
 		return [];
@@ -469,6 +472,13 @@ export function chatDom(
 	const editors = editorCandidates.filter(
 		(node) => (!superhuman || visible(node)) && !node.closest('dialog, [role="dialog"]') && enabled(node),
 	);
+	// Check geometry separately because the normal visibility filter excludes zero-size editors.
+	const layoutCandidates = layoutEligible && editors.length === 0
+		? choose(document, selectors.composer, node =>
+			layoutEligible(node) && !node.closest('dialog, [role="dialog"]') && enabled(node))
+		: [];
+	const editorRect = layoutCandidates.length === 1 ? layoutCandidates[0]?.getBoundingClientRect() : undefined;
+	const zeroEditorRect = editorRect?.width === 0 || editorRect?.height === 0;
 	const regions = Array.from(document.querySelectorAll(selectors.region)).filter(visible);
 	const region = regions.length === 1 ? regions[0] : regions.length === 0 && !superhuman ? document : null;
 	const composer = (region || (superhuman && regions.length === 0)) && editors.length === 1
@@ -783,6 +793,7 @@ export function chatDom(
 	}
 	return {
 		composer,
+		zeroEditorRect,
 		composerDiagnostic,
 		claudeComposerScope,
 		claudeAttachmentNodes,
@@ -1050,7 +1061,7 @@ async function sendChatOnce(
 		}
 		// Preserve the last Go sample once dispatch starts. A second read or
 		// screenshot could extend the confirmation deadline on a stalled tab.
-		if (!goBaseline) await observe().catch(() => undefined);
+		if (!goBaseline && reason !== "viewport_collapsed") await observe().catch(() => undefined);
 		const draftUncleared = !dispatchedVisibility && typedIn !== undefined && !cleared &&
 			(reason === "composer_mismatch" || reason === "send_not_ready" || reason.startsWith("effort_"));
 		const receipt = {
@@ -1058,7 +1069,7 @@ async function sendChatOnce(
 			composer_left_text: draftUncleared ||
 				(Boolean(lastSnapshot?.composer) && !(pastedIn && lastSnapshot?.claudePasteReadiness?.composer_empty)),
 			cleared,
-			screenshotPath: goBaseline || needsAttachment ? null : await evidence(page),
+			screenshotPath: goBaseline || needsAttachment || reason === "viewport_collapsed" ? null : await evidence(page),
 		};
 		if (reason === "send_unconfirmed") {
 			timing.trace?.("uncertain", receipt.visibility ?? undefined);
@@ -1075,6 +1086,7 @@ async function sendChatOnce(
 	try {
 		timing.trace?.("observing");
 		const before = await observe();
+		if (before.viewportCollapsed) return finish("viewport_collapsed");
 		needsAttachment = before.claude === true && prompt.length > 12_000;
 		const composerEmpty = before.composer === "" || (needsAttachment && before.claudePasteReadiness?.composer_empty);
 		if (before.composer === null || before.busy || !composerEmpty) {
@@ -1111,9 +1123,10 @@ async function sendChatOnce(
 			prompt = "Grade the attached document exactly as instructed in it.";
 		}
 		timing.trace?.("typing");
-		await page.type(prompt, before.document, () => {
+		const insertion = await page.type(prompt, before.document, () => {
 			typedIn = before.document;
 		});
+		if (insertion === "viewport_collapsed") return finish(insertion);
 		typedIn = before.document;
 		timing.onTyped?.();
 		timing.trace?.("typed");

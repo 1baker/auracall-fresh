@@ -1,3 +1,7 @@
+## 2026-12-17 · #2301 collapsed viewport guard
+
+The PM observed a 1×1 inner viewport and a zero-width composer. ChatGPT send now refuses a collapsed viewport or zero-size eligible editor at readiness and again before insertion. Synthetic fixtures cover width, height and editor geometry without focus or input. The r3 mismatch diagnostics remain available.
+
 ## 2026-12-17 · #2301 composer mismatch diagnostics
 
 The synthetic ProseMirror composer with quoted paragraphs reads the full draft on the reported base. The live empty observation remains unexplained. ChatGPT composer mismatches now save counts, extraction branch, tag names, lengths and document identity hashes from the exact failing observation in the private local diagnostics directory. The receipt and send decisions are unchanged.

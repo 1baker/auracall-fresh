@@ -110,6 +110,7 @@ type CommandFailure =
 	| "target_not_found"
 	| "ambiguous_target"
 	| "target_not_ready"
+	| "viewport_collapsed"
 	| "target_unavailable"
 	| "connection_failed";
 
@@ -210,14 +211,20 @@ function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatD
 		${expectedPath ? `if (location.pathname !== ${JSON.stringify(expectedPath)}) ${guarded ? "return { chatCdpTargetChanged: true };" : 'throw Error("Chat path changed");'}` : ""}
 		const identity = String(performance.timeOrigin);
 		const __name = (value) => value;
+		const layoutEligible = (node) => {
+			const style = getComputedStyle(node);
+			return style.visibility === "visible" && style.display !== "none" &&
+				!node.closest("[hidden], [inert], [aria-hidden=true]");
+		};
 		const visible = (node) => {
 			const rect = node.getBoundingClientRect();
-			const style = getComputedStyle(node);
-			return rect.width > 0 && rect.height > 0 && style.visibility === "visible" &&
-				style.display !== "none" && !node.closest("[hidden], [inert], [aria-hidden=true]");
+			return rect.width > 0 && rect.height > 0 && layoutEligible(node);
 		};
 		const dom = (${scanner})(document, visible, ${JSON.stringify(selectors)},
-			${provider === "chatgpt"} && location.pathname.startsWith("/dots/"), (${findChatTurns.toString()}), ${guarded});
+			${provider === "chatgpt"} && location.pathname.startsWith("/dots/"), (${findChatTurns.toString()}), ${guarded},
+			${provider === "chatgpt" ? "layoutEligible" : "undefined"});
+		const viewportCollapsed = ${provider === "chatgpt"} &&
+			(globalThis.innerWidth <= 1 || globalThis.innerHeight <= 1 || dom?.zeroEditorRect === true);
 		${body}
 	})()`;
 }
@@ -1302,7 +1309,7 @@ export async function withChatCdpPage<T>(
 		clearClaudePaste: provider === "claude" ? clearClaudePaste : undefined,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: (signal) => evaluate<ChatSnapshot>(
-			`return { ...dom.snapshot, document: identity${provider === "chatgpt" ? ", composerDiagnostic: dom.composerDiagnostic" : ""}${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
+			`return { ...dom.snapshot, document: identity${provider === "chatgpt" ? ", composerDiagnostic: dom.composerDiagnostic, viewportCollapsed" : ""}${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
 			undefined, signal,
 		),
 		type: async (prompt, identity, onInsert) => {
@@ -1318,9 +1325,13 @@ export async function withChatCdpPage<T>(
 				`);
 				return;
 			}
-			const insertion = await evaluate<boolean>(`
+			const insertion = await evaluate<boolean | "viewport_collapsed">(`
 				if (identity !== ${JSON.stringify(identity)} ||
-					(${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)}) || !dom.composer || dom.snapshot.busy ||
+					(${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)} !== undefined && location.href !== ${JSON.stringify(pasteUrl ?? effortUrl ?? modelUrl)})) {
+					throw Error("Composer changed");
+				}
+				if (viewportCollapsed) return "viewport_collapsed";
+				if (!dom.composer || dom.snapshot.busy ||
 					${pasteUrl !== undefined ? "!dom.snapshot.claudePasteReadiness?.composer_empty" : 'dom.snapshot.composer !== ""'}) {
 					throw Error("Composer changed");
 				}
@@ -1339,6 +1350,7 @@ export async function withChatCdpPage<T>(
 					return document.execCommand("insertText", false, ${JSON.stringify(prompt)});
 				` : "return true;"}
 			`);
+			if (insertion === "viewport_collapsed") return insertion;
 			if (options.guarded) {
 				onInsert();
 				if (!insertion) throw new ChatCdpCommandError("target_unavailable", "Could not insert text into the guarded composer.");
@@ -1490,21 +1502,30 @@ export async function withChatCdpPage<T>(
 		} while (performance.now() < deadline);
 		throw new ChatCdpCommandError("target_unavailable", "The sidebar click did not reach the configured chat.");
 	};
+	const collapsedViewportError = () => new ChatCdpCommandError("viewport_collapsed", "ChatGPT viewport or composer has collapsed.");
 	const useSelectedPage = async () => {
 		if (requiresReady) {
 			const deadline = new AbortController();
 			const timer = setTimeout(() => deadline.abort(), 10_000);
 			let predicates: ChatPredicates = { observation_available: false, target_ready: false };
 			try {
-				await evaluate("return true;", "() => null", deadline.signal);
+				if (provider === "chatgpt") {
+					if (await evaluate<boolean>("return viewportCollapsed;", undefined, deadline.signal))
+						throw collapsedViewportError();
+				} else {
+					await evaluate("return true;", "() => null", deadline.signal);
+				}
 				await command(() => client.Page.bringToFront(), deadline.signal);
 				while (!deadline.signal.aborted) {
-					predicates = chatReadiness(await page.observe(deadline.signal));
+					const snapshot = await page.observe(deadline.signal);
+					if (snapshot.viewportCollapsed) throw collapsedViewportError();
+					predicates = chatReadiness(snapshot);
 					if (predicates.target_ready && !deadline.signal.aborted) break;
 					await delay(100, undefined, { signal: deadline.signal });
 				}
 			} catch (error) {
-				if (error instanceof ChatCdpTargetChanged) throw error;
+				if (error instanceof ChatCdpTargetChanged ||
+					(error instanceof ChatCdpCommandError && error.reason === "viewport_collapsed")) throw error;
 				throw new ChatCdpCommandError("target_not_ready", "Could not establish chat target readiness.", predicates);
 			} finally {
 				clearTimeout(timer);
@@ -1544,6 +1565,7 @@ export async function withChatCdpPage<T>(
 				return await useSelectedPage();
 			}
 			const previous = await page.observe();
+			if (requiresReady && previous.viewportCollapsed) throw collapsedViewportError();
 			const result = await command(() => client.Page.navigate({ url: expected.href }));
 			if (result.errorText || !result.loaderId)
 				throw new ChatCdpCommandError(
@@ -1556,7 +1578,7 @@ export async function withChatCdpPage<T>(
 				try {
 					ready = await evaluate<boolean>(`
 						return identity !== ${JSON.stringify(previous.document)} &&
-							${atExpectedPath} && dom.snapshot.composer !== null;
+							${atExpectedPath} && (dom.snapshot.composer !== null || (${Boolean(requiresReady)} && viewportCollapsed));
 					`);
 				} catch {
 					// The old document can disappear before the new one can be observed.

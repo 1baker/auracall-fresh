@@ -1,3 +1,7 @@
+## 2026-12-17 · Refuse ChatGPT sends on collapsed viewports
+
+ChatGPT CLI sends return `viewport_collapsed` before typing when the viewport is at most one pixel in either dimension or the uniquely matched eligible composer has a zero-size dimension. The pre-typing check also catches collapse after readiness.
+
 ## 2026-12-17 · ChatGPT composer cleanup after effort proof
 
 Use the same guarded composer focus restoration for closed-pill proof and popup verification. If rendered text is stale and empty, cleanup may clear the exact inserted text from a text-only editor on the same document and bound route. Keep edited drafts and report when cleanup cannot be confirmed.
