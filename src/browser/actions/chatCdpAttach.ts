@@ -1302,7 +1302,7 @@ export async function withChatCdpPage<T>(
 		clearClaudePaste: provider === "claude" ? clearClaudePaste : undefined,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
 		observe: (signal) => evaluate<ChatSnapshot>(
-			`return { ...dom.snapshot, document: identity${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
+			`return { ...dom.snapshot, document: identity${provider === "chatgpt" ? ", composerDiagnostic: dom.composerDiagnostic" : ""}${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
 			undefined, signal,
 		),
 		type: async (prompt, identity, onInsert) => {

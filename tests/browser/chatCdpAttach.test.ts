@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -2248,9 +2248,36 @@ test.each([
 		try {
 			const file = join(directory, "prompt.txt");
 			writeFileSync(file, "Reply OK");
-			return await runChatCdpFixture([
+			const state = join(directory, "state");
+			vi.stubEnv("XDG_STATE_HOME", state);
+			const diag = join(state, "chat-cdp", "diag");
+			if (fixture.mismatch) {
+				mkdirSync(diag, { recursive: true, mode: 0o700 });
+				for (let day = 1; day <= 20; day++) {
+					writeFileSync(join(diag, `2000-01-${String(day).padStart(2, "0")}T00:00:00.000Z-composer_mismatch.json`), "{}");
+				}
+				writeFileSync(join(diag, "unrelated.json"), "{}");
+			}
+			const result = await runChatCdpFixture([
 				"send", "--tab", tab.id, "--prompt-file", file, "--effort", fixture.heavy ? "heavy" : "current",
 			], diagnostic);
+			if (fixture.mismatch) {
+				const filenames = readdirSync(diag).sort();
+				expect(filenames).toHaveLength(21);
+				expect(filenames[0]).toBe("2000-01-02T00:00:00.000Z-composer_mismatch.json");
+				expect(filenames.at(-1)).toBe("unrelated.json");
+				const path = join(diag, filenames.at(-2)!);
+				expect(statSync(diag).mode & 0o777).toBe(0o700);
+				expect(statSync(path).mode & 0o777).toBe(0o600);
+				const digest = createHash("sha256").update("123").digest("hex");
+				expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+					editors: 1, regions: 1, composer_null: false,
+					text_branch: "fallback", paragraph_count: 0, child_tags: [],
+					expected_length: 8, observed_length: 8,
+					baseline_document_sha256: digest, observed_document_sha256: digest,
+				});
+			}
+			return result;
 		} finally {
 			rmSync(directory, { recursive: true, force: true });
 		}

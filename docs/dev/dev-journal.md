@@ -1,3 +1,7 @@
+## 2026-12-17 · #2301 composer mismatch diagnostics
+
+The synthetic ProseMirror composer with quoted paragraphs reads the full draft on the reported base. The live empty observation remains unexplained. ChatGPT composer mismatches now save counts, extraction branch, tag names, lengths and document identity hashes from the exact failing observation in the private local diagnostics directory. The receipt and send decisions are unchanged.
+
 ## 2026-12-17 · #2301 composer focus and cleanup
 
 A synthetic stale editor fixture reproduced the 25,052-character composer mismatch and false empty-draft receipt. The closed Astra effort path now shares popup focus restoration. Cleanup can clear an exact text-only draft despite stale rendered text, and reports unconfirmed cleanup when draft ownership cannot be established.
