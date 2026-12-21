@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { chmodSync, closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +17,14 @@ import {
 const cdp = vi.hoisted(() => ({ attach: vi.fn(), list: vi.fn() }));
 vi.mock("../../src/browser/cdp.js", () => ({
 	// biome-ignore lint/style/useNamingConvention: CDP library API property.
-	default: Object.assign(cdp.attach, { List: cdp.list }),
+	default: Object.assign(async (...args: unknown[]) => {
+		const client = await cdp.attach(...args);
+		client.Page ??= {};
+		client.Page.getLayoutMetrics ??= async () => ({
+			cssLayoutViewport: { clientWidth: 1439, clientHeight: 812 },
+		});
+		return client;
+	}, { List: cdp.list }),
 }));
 
 const tab = {
@@ -2449,6 +2457,162 @@ test.each(["hidden", "hydrated"] as const)("bound ChatGPT send preflight with a 
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+test("send refuses a measured zero CSS viewport before inspecting the composer", async () => {
+	const home = mkdtempSync(join(tmpdir(), "chat-cdp-renderer-"));
+	const prompt = join(home, "prompt.txt");
+	writeFileSync(prompt, "fixture");
+	const evaluate = vi.fn().mockResolvedValue({ result: { value: true } });
+	const getLayoutMetrics = vi.fn().mockResolvedValue({
+		cssLayoutViewport: { clientWidth: 0, clientHeight: 0 },
+		layoutViewport: { clientWidth: 1440, clientHeight: 900 },
+	});
+	const reload = vi.fn();
+	cdp.attach.mockResolvedValue({
+		close: vi.fn().mockResolvedValue(undefined),
+		Page: { getLayoutMetrics, reload },
+		Runtime: { evaluate },
+	});
+	try {
+		expect(await runChatCdpFixture([
+			"send", "--tab", tab.id, "--prompt-file", prompt,
+		], undefined, "failure")).toMatchObject({
+			state: "failed", reason: "renderer_zero_viewport",
+			viewport: { tabId: tab.id, width: 0, height: 0 },
+		});
+		expect(getLayoutMetrics).toHaveBeenCalledOnce();
+		expect(evaluate).not.toHaveBeenCalled();
+		expect(reload).not.toHaveBeenCalled();
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+function rendererRecoveryFixture(markup = "", url = new URL("/c/renderer-fixture", tab.url).href) {
+	const selectedTab = { ...tab, url };
+	const otherTab = { ...tab, id: "other", webSocketDebuggerUrl: tab.webSocketDebuggerUrl.replace(tab.id, "other") };
+	const otherReload = vi.fn();
+	const client = new EventEmitter();
+	const { document } = parseHTML(markup);
+	const location = new URL(url);
+	let reloaded = false;
+	const getLayoutMetrics = vi.fn<() => Promise<{ cssLayoutViewport?: { clientWidth: number; clientHeight: number } }>>()
+		.mockResolvedValueOnce({ cssLayoutViewport: { clientWidth: 1439, clientHeight: 1 } })
+		.mockResolvedValue({ cssLayoutViewport: { clientWidth: 1439, clientHeight: 812 } });
+	const reload = vi.fn(async () => {
+		reloaded = true;
+		client.emit("Page.loadEventFired", {});
+	});
+	const getFrameTree = vi.fn(async () => ({
+		frameTree: { frame: { url, loaderId: reloaded ? "after" : "before" } },
+	}));
+	const evaluate = vi.fn(async ({ expression }: { expression: string }) => ({
+		result: { value: runInNewContext(expression, {
+			document, location, performance: { timeOrigin: reloaded ? 200 : 100 },
+			getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+		}) },
+	}));
+	cdp.list.mockResolvedValue([otherTab, selectedTab]);
+	cdp.attach.mockImplementation(async ({ target }) => target === otherTab.webSocketDebuggerUrl
+		? { Page: { reload: otherReload }, close: vi.fn() }
+		: Object.assign(client, {
+			Page: { getLayoutMetrics, reload, getFrameTree, enable: vi.fn().mockResolvedValue(undefined) },
+			Runtime: { evaluate },
+			"Page.loadEventFired": (listener: () => void) => {
+				client.on("Page.loadEventFired", listener);
+				return () => client.removeListener("Page.loadEventFired", listener);
+			},
+			close: vi.fn().mockResolvedValue(undefined),
+		}));
+	return { getLayoutMetrics, reload, otherReload, evaluate };
+}
+
+const recoveryComposer =
+	'<form data-chatgpt-composer><div id="prompt-textarea" contenteditable="true"><p><br></p></div>' +
+	'<button data-testid="send-button" disabled>Send</button></form>';
+
+test("opt-in recovery reloads the selected socket once and re-measures before use", async () => {
+	const { reload, otherReload, getLayoutMetrics } = rendererRecoveryFixture(recoveryComposer);
+	const use = vi.fn().mockResolvedValue("ready");
+	await expect(withChatCdpPage({
+		port: 9333, target: "current", tabId: tab.id, rendererViewport: "recover",
+	}, use)).resolves.toBe("ready");
+	expect(cdp.attach).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: tab.webSocketDebuggerUrl }));
+	expect(reload).toHaveBeenCalledExactlyOnceWith({ loaderId: "before" });
+	expect(otherReload).not.toHaveBeenCalled();
+	expect(getLayoutMetrics).toHaveBeenCalledTimes(2);
+	expect(getLayoutMetrics.mock.invocationCallOrder[0]).toBeLessThan(reload.mock.invocationCallOrder[0]);
+	expect(getLayoutMetrics.mock.invocationCallOrder[1]).toBeGreaterThan(reload.mock.invocationCallOrder[0]);
+	expect(getLayoutMetrics.mock.invocationCallOrder[1]).toBeLessThan(use.mock.invocationCallOrder[0]);
+});
+
+test("a healthy CSS viewport never reloads even with recovery enabled", async () => {
+	const { reload, getLayoutMetrics } = rendererRecoveryFixture(recoveryComposer);
+	getLayoutMetrics.mockReset().mockResolvedValue({ cssLayoutViewport: { clientWidth: 1439, clientHeight: 812 } });
+	const use = vi.fn().mockResolvedValue("ready");
+	await expect(withChatCdpPage({
+		port: 9333, target: "current", tabId: tab.id, rendererViewport: "recover",
+	}, use)).resolves.toBe("ready");
+	expect(getLayoutMetrics).toHaveBeenCalledOnce();
+	expect(reload).not.toHaveBeenCalled();
+});
+
+test("a reload rejected by the target is never retried", async () => {
+	const { reload, otherReload, getLayoutMetrics } = rendererRecoveryFixture(recoveryComposer);
+	reload.mockRejectedValueOnce(Error("fixture loader changed"));
+	const use = vi.fn();
+	await expect(withChatCdpPage({
+		port: 9333, target: "current", tabId: tab.id, rendererViewport: "recover",
+	}, use)).rejects.toMatchObject({ reason: "recovery_unsafe" });
+	expect(reload).toHaveBeenCalledOnce();
+	expect(otherReload).not.toHaveBeenCalled();
+	expect(getLayoutMetrics).toHaveBeenCalledOnce();
+	expect(use).not.toHaveBeenCalled();
+});
+
+test.each([
+	{ scenario: "a text draft", markup: recoveryComposer.replace("<br>", "unsent fixture") },
+	{ scenario: "a draft attachment", markup: recoveryComposer.replace("</form>", '<div data-testid="attachment-chip"></div></form>') },
+	{ scenario: "a streaming reply", markup: recoveryComposer + '<div data-talvt-turn-state="in_progress"></div>' },
+	{ scenario: "unknown idle state", markup: recoveryComposer.replace(" disabled", "") },
+	{ scenario: "missing composer", markup: "" },
+	{ scenario: "Claude.ai", url: "https://claude.ai/new" },
+	{ scenario: "Superhuman", url: "https://go.superhuman.com/" },
+])("send refuses opt-in recovery with $scenario", async ({ markup, url }) => {
+	const { reload, otherReload, getLayoutMetrics } = rendererRecoveryFixture(markup, url);
+	const home = mkdtempSync(join(tmpdir(), "chat-cdp-renderer-"));
+	const prompt = join(home, "prompt.txt");
+	writeFileSync(prompt, "fixture");
+	try {
+		expect(await runChatCdpFixture([
+			"send", "--tab", tab.id, "--recover-zero-viewport", "--prompt-file", prompt,
+		], undefined, "failure")).toMatchObject({
+			state: "failed", reason: "recovery_unsafe",
+			viewport: { tabId: tab.id, width: 1439, height: 1 },
+		});
+		expect(getLayoutMetrics).toHaveBeenCalledOnce();
+		expect(reload).not.toHaveBeenCalled();
+		expect(otherReload).not.toHaveBeenCalled();
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test.each([
+	{ finalMetrics: { cssLayoutViewport: { clientWidth: 0, clientHeight: 900 } }, reason: "renderer_zero_viewport" },
+	{ finalMetrics: {}, reason: "target_unavailable" },
+])("opt-in recovery stops after one reload with $reason", async ({ finalMetrics, reason }) => {
+	const { reload, otherReload, getLayoutMetrics } = rendererRecoveryFixture(recoveryComposer);
+	getLayoutMetrics.mockResolvedValue(finalMetrics);
+	const use = vi.fn();
+	await expect(withChatCdpPage({
+		port: 9333, target: "current", tabId: tab.id, rendererViewport: "recover",
+	}, use)).rejects.toMatchObject({ reason });
+	expect(reload).toHaveBeenCalledOnce();
+	expect(otherReload).not.toHaveBeenCalled();
+	expect(getLayoutMetrics).toHaveBeenCalledTimes(2);
+	expect(use).not.toHaveBeenCalled();
 });
 
 test.each(["collapsed viewport", "zero editor rect", "late collapse", "collapsed new target"] as const)(

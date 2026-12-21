@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import CDP from "../cdp.js";
 import { withCdpCommandTimeout } from "../../../packages/browser-service/src/guardedCdp.js";
+import { reloadAndSettle } from "../../../packages/browser-service/src/service/ui.js";
 import {
 	CHAT_CDP_PROVIDERS,
 	CLAUDE_MODELS,
@@ -110,15 +111,20 @@ type CommandFailure =
 	| "target_not_found"
 	| "ambiguous_target"
 	| "target_not_ready"
+	| "renderer_zero_viewport"
+	| "recovery_unsafe"
 	| "viewport_collapsed"
 	| "target_unavailable"
 	| "connection_failed";
+
+type RendererViewport = { tabId: string; width: number; height: number };
 
 export class ChatCdpCommandError extends Error {
 	constructor(
 		readonly reason: CommandFailure,
 		message: string,
 		readonly predicates?: ChatPredicates,
+		readonly viewport?: RendererViewport,
 	) {
 		super(message);
 	}
@@ -231,7 +237,7 @@ function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatD
 
 /** Attach to a single existing page. Releasing the client only disconnects its socket. */
 export async function withChatCdpPage<T>(
-	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; requireReady?: boolean; refuseTabId?: string; expectedPath?: string; guarded?: boolean; visibleDestination?: string },
+	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; requireReady?: boolean; refuseTabId?: string; expectedPath?: string; guarded?: boolean; visibleDestination?: string; rendererViewport?: "check" | "recover" },
 	use: (page: AttachedChatPage, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const target = typeof options.target === "string" ? options.target : parseChatTarget(options.target.href);
@@ -302,6 +308,99 @@ export async function withChatCdpPage<T>(
 		if (options.guarded && result.result.value?.chatCdpTargetChanged === true) throw new ChatCdpTargetChanged();
 		return result.result.value as R;
 	};
+	const measureRendererViewport = async (): Promise<RendererViewport> => {
+		const metrics = await command(() => client.Page.getLayoutMetrics()).catch(() => undefined);
+		const width = metrics?.cssLayoutViewport?.clientWidth;
+		const height = metrics?.cssLayoutViewport?.clientHeight;
+		if (typeof width !== "number" || !Number.isFinite(width) ||
+			typeof height !== "number" || !Number.isFinite(height)) {
+			throw new ChatCdpCommandError("target_unavailable", "Could not measure the CSS layout viewport.");
+		}
+		return { tabId: tab.id, width, height };
+	};
+	const zeroRendererViewport = (viewport: RendererViewport) => new ChatCdpCommandError(
+		"renderer_zero_viewport", "The chat tab has a zero renderer viewport.", undefined, viewport,
+	);
+
+	const recoverRendererViewport = async (viewport: RendererViewport) => {
+		const unsafe = () => new ChatCdpCommandError(
+			"recovery_unsafe", "Could not prove that this chat tab was safe to reload.", undefined, viewport,
+		);
+		if (provider !== "chatgpt") throw unsafe();
+
+		try {
+			await command(() => client.Page.enable());
+			const readFrame = async () => (await command(() => client.Page.getFrameTree())).frameTree.frame;
+			const before = await readFrame();
+			if (!before.loaderId || before.url !== tab.url) throw unsafe();
+
+			// Use the canonical editor and explicit idle Send control. Geometry is
+			// unusable here, so hidden drafts and busy markers also block recovery.
+			const safe = await evaluate<boolean>(`
+				if (location.href !== ${JSON.stringify(tab.url)}) return false;
+				const candidates = document.querySelectorAll(${JSON.stringify(CHAT_CDP_PROVIDERS.chatgpt.selectors.composer.join(", "))});
+				if (candidates.length !== 1) return false;
+				const editor = candidates[0];
+				if (!editor.matches("#prompt-textarea") || !layoutEligible(editor) ||
+					editor.closest('dialog, [role="dialog"]') || editor.matches('[disabled], [aria-disabled="true"], [readonly]')) return false;
+				const form = editor.closest("form");
+				if (!form) return false;
+				const send = form.querySelectorAll(${JSON.stringify(CHAT_CDP_PROVIDERS.chatgpt.selectors.send.join(", "))});
+				if (send.length !== 1 || !layoutEligible(send[0]) ||
+					!send[0].matches('[disabled], [aria-disabled="true"]')) return false;
+				if (document.querySelector(${JSON.stringify(CHAT_CDP_PROVIDERS.chatgpt.selectors.stop +
+					', [aria-busy="true"], [data-talvt-turn-state="in_progress"], [data-is-streaming="true"]')})) return false;
+				if (form.querySelector('[data-testid*="attachment"], [data-testid*="chip"], [data-testid="file-thumbnail"], ' +
+					'[data-testid="file-card"], [data-inline-selection-pill], [role="progressbar"], button[aria-label^="Remove" i]') ||
+					Array.from(form.querySelectorAll('input[type="file"]')).some(input => input.files?.length)) return false;
+				if (editor.tagName === "TEXTAREA") return editor.value === "";
+				if (!editor.matches('[contenteditable="true"]') || editor.textContent !== "") return false;
+				return editor.childNodes.length === 0 ||
+					(editor.childNodes.length === 1 && editor.firstElementChild?.matches("p") &&
+						(editor.firstElementChild.childNodes.length === 0 ||
+							(editor.firstElementChild.childNodes.length === 1 && editor.firstElementChild.firstElementChild?.matches("br"))));
+			`, "() => null");
+			if (safe !== true) throw unsafe();
+
+			// The loader ID makes Chromium reject a racing cross-document navigation.
+			// Register before issuing reload, then wait for the same tab to load once.
+			let unsubscribe!: () => void;
+			const loaded = new Promise<void>(resolve => {
+				unsubscribe = client["Page.loadEventFired"](() => resolve());
+			});
+			try {
+				const reload = await command(() => reloadAndSettle(client, {
+					expectedLoaderId: before.loaderId,
+					waitForDocumentReady: false,
+					mutationSource: "chat-cdp:zero-renderer-viewport",
+				}));
+				if (!reload.ok) throw unsafe();
+				const deadline = AbortSignal.timeout(10_000);
+				await Promise.race([
+					loaded,
+					new Promise<never>((_, reject) => {
+						deadline.addEventListener("abort", () => reject(deadline.reason), { once: true });
+					}),
+				]);
+			} finally {
+				unsubscribe();
+			}
+			const after = await readFrame();
+			if (!after.loaderId || after.loaderId === before.loaderId || after.url !== tab.url) throw unsafe();
+			reloadPath = new URL(tab.url).pathname;
+		} catch {
+			throw unsafe();
+		}
+	};
+	const preflightRendererViewport = async () => {
+		const viewport = await measureRendererViewport();
+		if (viewport.width > 1 && viewport.height > 1) return;
+		if (options.rendererViewport !== "recover") throw zeroRendererViewport(viewport);
+		await recoverRendererViewport(viewport);
+		const after = await measureRendererViewport();
+		if (after.width <= 1 || after.height <= 1) throw zeroRendererViewport(after);
+	};
+
 	type Point = { x: number; y: number };
 	const mouseMove = (point: Point) => command(() => client.Input.dispatchMouseEvent({ type: "mouseMoved", ...point }));
 	const mouseGesture = async (start: Point, end?: Point, hoverMs = 0, intermediate = true) => {
@@ -1287,7 +1386,10 @@ export async function withChatCdpPage<T>(
 			);
 			if (document === null) throw new ChatCdpTargetChanged();
 			reloadPath = pathname;
-			await command(() => client.Page.reload());
+			await command(() => reloadAndSettle(client, {
+				waitForDocumentReady: false,
+				mutationSource: "chat-cdp:rescan",
+			}));
 			return document;
 		},
 		model: provider === "claude" ? claudeModel : undefined,
@@ -1551,6 +1653,7 @@ export async function withChatCdpPage<T>(
 		return use(page, tab.id);
 	};
 	try {
+		if (options.rendererViewport) await preflightRendererViewport();
 		if (!requiresReady || target !== "current" || options.visibleDestination) {
 			await evaluate("return true;", "() => null");
 		}

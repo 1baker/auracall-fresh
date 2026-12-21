@@ -1,3 +1,7 @@
+## 2026-12-21 · #2302 zero renderer viewport
+
+The fake CDP regression supplied a 0×0 CSS viewport with healthy legacy metrics. The base returned the older collapse refusal without measuring the renderer. Send preflight now reports the exact tab ID and CSS viewport size. Fake transport coverage verifies a single reload on the selected socket, post-reload measurement, and refusal when safety cannot be established.
+
 ## 2026-12-17 · #2304 Claude reply readback
 
 The payload-free fixture reproduced an empty result after the user cursor. Visibility filtering excluded the disabled Send control and made the Claude completion check false. A unique disabled Send control in the empty editor’s composer scope now confirms idle state even when hidden. The source fixture covers completed, streaming and busy replies. The PM owns live verification.
