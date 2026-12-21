@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { chmodSync, closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -34,13 +34,22 @@ const tab = {
 	webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/page/retained",
 };
 
+let fixturePolicyDir: string;
 beforeEach(() => {
+	fixturePolicyDir = mkdtempSync(join(tmpdir(), "chat-cdp-terms-"));
+	const terms = join(fixturePolicyDir, "terms.txt");
+	writeFileSync(terms, "");
+	vi.stubEnv("CODEX_OPS_PRIVATE_TERMS", terms);
+	vi.stubEnv("CODEX_OPS_CALLER", "fixture");
 	vi.stubEnv("CHAT_CDP_PORT", "9333");
 	vi.resetAllMocks();
 	cdp.list.mockResolvedValue([tab]);
 });
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+	vi.unstubAllEnvs();
+	rmSync(fixturePolicyDir, { recursive: true, force: true });
+});
 
 async function runChatCdpFixture(args: string[], diagnostic?: object, expectedExit?: "success" | "failure") {
 	const argv = process.argv;
@@ -67,6 +76,93 @@ async function runChatCdpFixture(args: string[], diagnostic?: object, expectedEx
 		stderr.mockRestore();
 	}
 }
+
+test("CLI refuses a private-term hit before any fake CDP calls", async () => {
+	const home = mkdtempSync(join(tmpdir(), "chat-cdp-policy-"));
+	const terms = join(home, "terms.txt");
+	const prompt = join(home, "prompt.txt");
+	const term = "[" + randomUUID() + "]Σ";
+	vi.stubEnv("HOME", home);
+	vi.stubEnv("CODEX_OPS_PRIVATE_TERMS", terms);
+	vi.stubEnv("CODEX_OPS_CALLER", "fixture");
+	const evaluate = vi.fn().mockRejectedValue(new Error("Fake CDP stop"));
+	const insertText = vi.fn();
+	cdp.attach.mockResolvedValue({ Runtime: { evaluate }, Input: { insertText }, close: vi.fn() });
+	try {
+		writeFileSync(terms, term + "\n");
+		writeFileSync(prompt, "Prefix\n" + term.toLowerCase().slice(0, -1) + "ς");
+		const result = await runChatCdpFixture(["send", "--tab", tab.id, "--prompt-file", prompt]);
+		expect(result.reason).toBe("private_term_hit");
+		expect(result.hit_count).toBe(1);
+		expect(result.term_indices).toEqual([1]);
+		expect(JSON.stringify(result).includes(term.slice(1, -2))).toBe(false);
+		expect(cdp.list).not.toHaveBeenCalled();
+		expect(cdp.attach).not.toHaveBeenCalled();
+		expect(evaluate).not.toHaveBeenCalled();
+		expect(insertText).not.toHaveBeenCalled();
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test.each([
+	{ scenario: "bound caller", expected: "target_not_found" },
+	{ scenario: "default terms path", expected: "target_not_found" },
+	{ scenario: "different caller", expected: "private_term_hit" },
+	{ scenario: "changed terms bytes", expected: "private_term_hit" },
+	{ scenario: "partial allowance", expected: "private_term_hit" },
+	{ scenario: "missing terms", expected: "private_terms_unavailable" },
+	{ scenario: "non-file terms", expected: "private_terms_unavailable" },
+	{ scenario: "missing caller", expected: "private_terms_unavailable" },
+	{ scenario: "malformed allow policy", expected: "allow_file_invalid" },
+	{ scenario: "out-of-range index", expected: "allow_file_invalid" },
+])("CLI checks private-term policy for $scenario", async ({ scenario, expected }) => {
+	const home = mkdtempSync(join(tmpdir(), "chat-cdp-allow-"));
+	const terms = join(home, ".local", "state", "private-term-scan", "terms.txt");
+	const config = join(home, ".config", "codex-ops");
+	const prompt = join(home, "prompt.txt");
+	const first = randomUUID();
+	const second = randomUUID();
+	const bytes = first + "\n\n" + second + "\n";
+	vi.stubEnv("HOME", home);
+	vi.stubEnv("CODEX_OPS_PRIVATE_TERMS", scenario === "default terms path" ? undefined : terms);
+	vi.stubEnv("CODEX_OPS_CALLER", scenario === "missing caller" ? undefined : "fixture");
+	cdp.list.mockResolvedValue([]);
+	try {
+		mkdirSync(join(home, ".local", "state", "private-term-scan"), { recursive: true });
+		mkdirSync(config, { recursive: true });
+		if (scenario === "non-file terms") mkdirSync(terms);
+		else if (scenario !== "missing terms") writeFileSync(terms, scenario === "changed terms bytes" ? bytes + "\n" : bytes);
+		writeFileSync(prompt, first + "\n" + second.toUpperCase());
+		const indices = scenario === "out-of-range index" ? [1, 2, 3] : scenario === "partial allowance" ? [1] : [1, 2];
+		const policy = { version: 1, entries: [{
+			caller: scenario === "different caller" ? "other" : "fixture",
+			indices,
+			terms_sha256: createHash("sha256").update(bytes).digest("hex"),
+			ticket: "fixture",
+		}] };
+		writeFileSync(join(config, "chat-send-allow.json"),
+			scenario === "malformed allow policy" ? JSON.stringify({ version: 1, entries: null }) : JSON.stringify(policy));
+
+		const result = await runChatCdpFixture(["send", "--tab", tab.id, "--prompt-file", prompt], undefined, "failure");
+		expect(result.reason).toBe(expected);
+		if (expected === "target_not_found") {
+			expect(cdp.list).toHaveBeenCalledOnce();
+		} else {
+			expect(cdp.list).not.toHaveBeenCalled();
+		}
+		if (expected === "private_term_hit") {
+			const expectedIndices = scenario === "partial allowance" ? [2] : [1, 2];
+			expect(result.term_indices).toEqual(expectedIndices);
+			expect(result.hit_count).toBe(expectedIndices.length);
+		}
+		const verdict = JSON.stringify(result).toLowerCase();
+		expect(verdict.includes(first) || verdict.includes(second)).toBe(false);
+		expect(cdp.attach).not.toHaveBeenCalled();
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
 
 function sharedTabFixture() {
 	const home = mkdtempSync(join(tmpdir(), "chat-cdp-shared-"));
@@ -230,6 +326,16 @@ test.skipIf(process.platform !== "linux")("hub navigation requires the inherited
 		expect(cdp.list).not.toHaveBeenCalled();
 		const locked = spawnSync("flock", ["-x", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
 		expect(locked.status).toBe(0);
+		const term = randomUUID();
+		writeFileSync(join(fixturePolicyDir, "terms.txt"), term);
+		writeFileSync(join(home, ".config", "codex-ops", "fixture-prompt.txt"), term);
+		const refusal = await runChatCdpFixture(hubSend);
+		expect(refusal.reason).toBe("private_term_hit");
+		expect(refusal.hit_count).toBe(1);
+		expect(refusal.term_indices).toEqual([1]);
+		expect(JSON.stringify(refusal).includes(term)).toBe(false);
+		expect(cdp.list).not.toHaveBeenCalled();
+		expect(cdp.attach).not.toHaveBeenCalled();
 		cdp.attach.mockResolvedValue({
 			close: vi.fn().mockResolvedValue(undefined),
 			Runtime: { evaluate: async () => ({ result: { value: true } }) },
