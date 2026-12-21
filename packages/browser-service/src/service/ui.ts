@@ -587,6 +587,8 @@ export type NavigateAndSettleResult = {
 
 export type ReloadAndSettleOptions = WaitForPredicateOptions & {
   ignoreCache?: boolean;
+  /** Reload only the main document the caller verified. Disables fallback. */
+  expectedLoaderId?: string;
   waitForDocumentReady?: boolean;
   documentReadyStates?: Array<'loading' | 'interactive' | 'complete'>;
   requireVisibleDocument?: boolean;
@@ -1507,10 +1509,25 @@ export async function reloadAndSettle(
     return { ok: true, fallbackUsed, documentReady };
   };
 
+  const { expectedLoaderId } = options;
+  const matchesExpectedLoader = async () =>
+    (await client.Page.getFrameTree()).frameTree.frame.loaderId === expectedLoaderId;
+  const refuseChangedLoader = async (): Promise<ReloadAndSettleResult> => {
+    await settleActiveAction({ outcome: 'failed', reason: 'reload_target_changed', fallbackUsed: false });
+    return { ok: false, fallbackUsed: false, reason: 'reload_target_changed' };
+  };
+
   try {
+    if (expectedLoaderId !== undefined && !(await matchesExpectedLoader())) {
+      return await refuseChangedLoader();
+    }
     try {
-      const reloadCommand = client.Page.reload({ ignoreCache: options.ignoreCache });
+      const reloadCommand = client.Page.reload({
+        ignoreCache: options.ignoreCache,
+        ...(expectedLoaderId !== undefined && { loaderId: expectedLoaderId }),
+      });
       if (options.completionSignal) {
+        if (expectedLoaderId !== undefined) await reloadCommand;
         const commandFailure = new Promise<never>((_resolve, reject) => {
           void reloadCommand.catch(reject);
         });
@@ -1531,6 +1548,13 @@ export async function reloadAndSettle(
       }
       await reloadCommand;
     } catch (error) {
+      if (expectedLoaderId !== undefined) {
+        // CDP checks loaderId again when it receives the reload command.
+        if (await matchesExpectedLoader().catch(() => undefined) === false) {
+          return await refuseChangedLoader();
+        }
+        throw error;
+      }
       if (!options.fallbackToLocationReload) {
         throw error;
       }

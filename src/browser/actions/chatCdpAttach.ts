@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import CDP from "../cdp.js";
 import { withCdpCommandTimeout } from "../../../packages/browser-service/src/guardedCdp.js";
+import { reloadAndSettle } from "../../../packages/browser-service/src/service/ui.js";
 import {
 	CHAT_CDP_PROVIDERS,
 	CLAUDE_MODELS,
@@ -368,7 +369,12 @@ export async function withChatCdpPage<T>(
 				unsubscribe = client["Page.loadEventFired"](() => resolve());
 			});
 			try {
-				await command(() => client.Page.reload({ loaderId: before.loaderId }));
+				const reload = await command(() => reloadAndSettle(client, {
+					expectedLoaderId: before.loaderId,
+					waitForDocumentReady: false,
+					mutationSource: "chat-cdp:zero-renderer-viewport",
+				}));
+				if (!reload.ok) throw unsafe();
 				const deadline = AbortSignal.timeout(10_000);
 				await Promise.race([
 					loaded,
@@ -1380,7 +1386,10 @@ export async function withChatCdpPage<T>(
 			);
 			if (document === null) throw new ChatCdpTargetChanged();
 			reloadPath = pathname;
-			await command(() => client.Page.reload());
+			await command(() => reloadAndSettle(client, {
+				waitForDocumentReady: false,
+				mutationSource: "chat-cdp:rescan",
+			}));
 			return document;
 		},
 		model: provider === "claude" ? claudeModel : undefined,

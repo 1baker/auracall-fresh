@@ -1667,6 +1667,39 @@ describe('browser-service ui wait helpers', () => {
     ]);
   });
 
+  test('reloadAndSettle refuses a different loader without reload or fallback', async () => {
+    const Page = {
+      getFrameTree: vi.fn(async () => ({ frameTree: { frame: { loaderId: 'new-document' } } })),
+      reload: vi.fn(async () => undefined),
+    };
+    const Runtime = { evaluate: vi.fn() };
+    await expect(reloadAndSettle({ Page: Page as never, Runtime: Runtime as never }, {
+      expectedLoaderId: 'verified-document',
+      fallbackToLocationReload: true,
+      waitForDocumentReady: false,
+    })).resolves.toEqual({ ok: false, fallbackUsed: false, reason: 'reload_target_changed' });
+    expect(Page.getFrameTree).toHaveBeenCalledOnce();
+    expect(Page.reload).not.toHaveBeenCalled();
+    expect(Runtime.evaluate).not.toHaveBeenCalled();
+  });
+
+  test('reloadAndSettle passes the verified loader to CDP and refuses a racing navigation', async () => {
+    const Page = {
+      getFrameTree: vi.fn()
+        .mockResolvedValueOnce({ frameTree: { frame: { loaderId: 'verified-document' } } })
+        .mockResolvedValueOnce({ frameTree: { frame: { loaderId: 'new-document' } } }),
+      reload: vi.fn().mockRejectedValue(new Error('fixture: loader changed')),
+    };
+    const Runtime = { evaluate: vi.fn() };
+    await expect(reloadAndSettle({ Page: Page as never, Runtime: Runtime as never }, {
+      expectedLoaderId: 'verified-document',
+      fallbackToLocationReload: true,
+      waitForDocumentReady: false,
+    })).resolves.toEqual({ ok: false, fallbackUsed: false, reason: 'reload_target_changed' });
+    expect(Page.reload).toHaveBeenCalledExactlyOnceWith({ loaderId: 'verified-document', ignoreCache: undefined });
+    expect(Runtime.evaluate).not.toHaveBeenCalled();
+  });
+
   test('reloadAndSettle can settle from an external response while the command remains pending', async () => {
     const mutationLog = createInMemoryBrowserMutationLog();
     let releaseReload: (() => void) | undefined;
