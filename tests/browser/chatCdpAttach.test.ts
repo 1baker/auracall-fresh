@@ -38,7 +38,7 @@ let fixturePolicyDir: string;
 beforeEach(() => {
 	fixturePolicyDir = mkdtempSync(join(tmpdir(), "chat-cdp-terms-"));
 	const terms = join(fixturePolicyDir, "terms.txt");
-	writeFileSync(terms, "");
+	writeFileSync(terms, randomUUID() + "\n");
 	vi.stubEnv("CODEX_OPS_PRIVATE_TERMS", terms);
 	vi.stubEnv("CODEX_OPS_CALLER", "fixture");
 	vi.stubEnv("CHAT_CDP_PORT", "9333");
@@ -105,11 +105,52 @@ test("CLI refuses a private-term hit before any fake CDP calls", async () => {
 	}
 });
 
+test.for([
+	{ scenario: "whitespace-only terms", terms: " \t\r\n\t\n", prompt: "fixture", expected: "private_terms_unavailable" },
+	{ scenario: "padded CRLF terms", terms: " \tfixture\t \r\n", prompt: "fixture", expected: "private_term_hit" },
+	{ scenario: "full-width term", terms: "ＦＩＸＴＵＲＥ", prompt: "fixture", expected: "private_term_hit" },
+	{ scenario: "full-width prompt", terms: "fixture", prompt: "ＦＩＸＴＵＲＥ", expected: "private_term_hit" },
+	{ scenario: "invalid UTF-8 regression", terms: Buffer.from([0xc3, 0x28]), prompt: "fixture", expected: "private_terms_unavailable" },
+	{ scenario: "unreadable file regression", terms: "fixture", prompt: "fixture", expected: "private_terms_unavailable" },
+	{ scenario: "dangling symlink regression", terms: "fixture", prompt: "fixture", expected: "private_terms_unavailable" },
+])("CLI checks private-term policy for $scenario", async ({ scenario, terms, prompt, expected }, { skip }) => {
+	if (scenario === "unreadable file regression" && process.getuid?.() === 0) {
+		skip("Root can read a mode-000 file.");
+	}
+	const home = mkdtempSync(join(tmpdir(), "chat-cdp-terms-"));
+	const termsPath = join(home, "terms.txt");
+	const promptPath = join(home, "prompt.txt");
+	vi.stubEnv("HOME", home);
+	vi.stubEnv("CODEX_OPS_PRIVATE_TERMS", termsPath);
+	vi.stubEnv("CODEX_OPS_CALLER", "fixture");
+	cdp.list.mockResolvedValue([]);
+	try {
+		if (scenario === "dangling symlink regression") {
+			symlinkSync(join(home, "missing.txt"), termsPath);
+		} else {
+			writeFileSync(termsPath, terms);
+			if (scenario === "unreadable file regression") chmodSync(termsPath, 0o000);
+		}
+		writeFileSync(promptPath, prompt);
+
+		const result = await runChatCdpFixture(["send", "--tab", tab.id, "--prompt-file", promptPath], undefined, "failure");
+		expect(result.reason).toBe(expected);
+		if (expected === "private_term_hit") {
+			expect(result.term_indices).toEqual([1]);
+			expect(result.hit_count).toBe(1);
+		}
+		expect(cdp.list).not.toHaveBeenCalled();
+		expect(cdp.attach).not.toHaveBeenCalled();
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
 test.each([
-	{ scenario: "bound caller", expected: "target_not_found" },
+	{ scenario: "bound caller and raw digest regression", expected: "target_not_found" },
 	{ scenario: "default terms path", expected: "target_not_found" },
 	{ scenario: "different caller", expected: "private_term_hit" },
-	{ scenario: "changed terms bytes", expected: "private_term_hit" },
+	{ scenario: "changed terms bytes regression", expected: "private_term_hit" },
 	{ scenario: "partial allowance", expected: "private_term_hit" },
 	{ scenario: "missing terms", expected: "private_terms_unavailable" },
 	{ scenario: "non-file terms", expected: "private_terms_unavailable" },
@@ -132,7 +173,7 @@ test.each([
 		mkdirSync(join(home, ".local", "state", "private-term-scan"), { recursive: true });
 		mkdirSync(config, { recursive: true });
 		if (scenario === "non-file terms") mkdirSync(terms);
-		else if (scenario !== "missing terms") writeFileSync(terms, scenario === "changed terms bytes" ? bytes + "\n" : bytes);
+		else if (scenario !== "missing terms") writeFileSync(terms, scenario === "changed terms bytes regression" ? bytes + "\n" : bytes);
 		writeFileSync(prompt, first + "\n" + second.toUpperCase());
 		const indices = scenario === "out-of-range index" ? [1, 2, 3] : scenario === "partial allowance" ? [1] : [1, 2];
 		const policy = { version: 1, entries: [{

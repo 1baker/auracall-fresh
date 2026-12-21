@@ -1,3 +1,7 @@
+## 2026-12-21 · #2391 CLI private-term matching
+
+The mocked CLI fixtures reproduced the whitespace-only, padded CRLF, and Unicode compatibility matching gaps on the pinned base. The gate now refuses empty term lists and matches trimmed NFKC terms against the NFKC prompt with Unicode case-insensitive matching. The regression fixtures protect fail-closed file handling, allow entries bound to raw file bytes, and numeric-only match diagnostics.
+
 ## 2026-12-21 · #2378 CLI private-term gate
 
 The CLI now checks the loaded prompt against private-term policy before attaching to CDP. Fixture coverage checks numeric refusal diagnostics, caller and digest binding, and unavailable or invalid policy. Production installation is gated separately.
