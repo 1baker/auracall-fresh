@@ -34,13 +34,24 @@ const tab = {
 	webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/page/retained",
 };
 
+let scanHome: string;
+
 beforeEach(() => {
+	scanHome = mkdtempSync(join(tmpdir(), "chat-cdp-scan-"));
+	const termsPath = join(scanHome, "terms.txt");
+	writeFileSync(termsPath, "synthetic-unmatched-2378\n", { mode: 0o600 });
+	vi.stubEnv("HOME", scanHome);
+	vi.stubEnv("CODEX_OPS_PRIVATE_TERMS", termsPath);
+	vi.stubEnv("CODEX_OPS_CALLER", "fixture-caller");
 	vi.stubEnv("CHAT_CDP_PORT", "9333");
 	vi.resetAllMocks();
 	cdp.list.mockResolvedValue([tab]);
 });
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+	vi.unstubAllEnvs();
+	rmSync(scanHome, { recursive: true, force: true });
+});
 
 async function runChatCdpFixture(args: string[], diagnostic?: object, expectedExit?: "success" | "failure") {
 	const argv = process.argv;

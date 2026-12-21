@@ -1,3 +1,7 @@
+## 2026-12-21 · #2378 private-term checks in chat-cdp send
+
+A synthetic prompt took the CLI through fake CDP on the ticket baseline. The send command now checks the loaded prompt before attaching. The source fixtures exercise caller and terms-file digest binding, redacted refusals, and the shared hub entry with a fixture lock. Deployment requires separate approval.
+
 ## 2026-12-21 · #2302 zero renderer viewport
 
 The fake CDP regression supplied a 0×0 CSS viewport with healthy legacy metrics. The base returned the older collapse refusal without measuring the renderer. Send preflight now reports the exact tab ID and CSS viewport size. Fake transport coverage verifies a single reload on the selected socket, post-reload measurement, and refusal when safety cannot be established.

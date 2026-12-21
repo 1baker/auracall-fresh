@@ -1,3 +1,7 @@
+## 2026-12-21 · Check private terms before chat-cdp attaches
+
+Direct CLI sends now check the same caller and terms-file approval binding used by the MCP wrapper. Refusals report only hit counts and indices and stop before CDP attachment or viewport recovery.
+
 ## 2026-12-21 · Detect a zero renderer viewport before chat-cdp send
 
 Measure the CSS layout viewport on the selected tab before composer lookup. The explicit recovery flag allows one guarded reload of a verified empty, idle ChatGPT tab and requires a fresh healthy measurement. Claude.ai and Superhuman refuse recovery because the available composer checks cannot establish reload safety.

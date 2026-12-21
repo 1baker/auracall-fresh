@@ -5,6 +5,7 @@ import { z } from "zod";
 import { CHAT_EFFORTS, ChatCdpTargetChanged, type ChatEffort, readChat, readChatTurns, rescanChat, sendChat, waitChat, type ChatCdpProvider, type ChatTraceDetail, type ChatVisibility } from "../src/browser/actions/chatCdp.js";
 import { ChatCdpCommandError, SUPERHUMAN_TASK, parseChatCdpPort, parseChatTarget, resolveChatCdpEndpoint, withChatCdpPage } from "../src/browser/actions/chatCdpAttach.js";
 
+import { privateTermRefusal } from "../src/browser/actions/chatCdpPrivateTerms.js";
 import { readSharedChatTab, sharedHubPath, type SharedEndpoint } from "../src/browser/actions/sharedChatTab.js";
 
 const sent = z.object({
@@ -115,6 +116,17 @@ function configureSend(command: Command, hub: boolean) {
 				throw new ChatCdpCommandError("invalid_prompt", "Expected a readable prompt file.");
 			});
 			if (!prompt.trim()) throw new ChatCdpCommandError("invalid_prompt", "Prompt file is empty.");
+			const refused = await privateTermRefusal(prompt);
+			if (refused) {
+				trace?.(refused.reason);
+				trace?.("failed");
+				console.log(JSON.stringify({
+					state: "failed", ...refused, screenshotPath: null,
+					composer_left_text: false, cleared: false, visibility: null,
+				}));
+				process.exitCode = 1;
+				return;
+			}
 			trace?.("attaching");
 			const result = await withChatCdpPage(
 				{

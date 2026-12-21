@@ -421,6 +421,15 @@ trace records omit prompt and reply text. Failure receipts include a screenshot 
 when capture succeeds. The receipt and screenshot can contain conversation
 text. Keep them local.
 
+Before attaching, `chat-cdp send` scans the complete prompt file for
+case-insensitive private-term matches. It reads terms from
+`CODEX_OPS_PRIVATE_TERMS` or the default private-term scanner file. Allow
+entries apply only to the current `CODEX_OPS_CALLER` and exact terms-file
+digest. A `private_term_hit` verdict reports the count and one-based indices
+among nonblank terms. Missing or unreadable terms report
+`private_terms_unavailable`. Invalid allow data or an absent caller reports
+`allow_file_invalid`. Each refusal stops before CDP attachment.
+
 Before looking up the composer, `chat-cdp send` measures the selected tab's
 CSS layout viewport. A width or height of one pixel or less reports
 `renderer_zero_viewport` with the tab ID and measured dimensions.
