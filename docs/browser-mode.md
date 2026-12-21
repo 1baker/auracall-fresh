@@ -377,6 +377,15 @@ uses the current page without reloading. Paired Derpy URLs accept a dashed UUID 
 `~` and a 32-character hexadecimal ID. Pairs of two 32-character
 hexadecimal IDs are also accepted.
 
+Before attaching, `chat-cdp send` checks the full prompt file for
+case-insensitive private-term matches. Set `CODEX_OPS_CALLER` to the caller
+identity and supply a terms file through `CODEX_OPS_PRIVATE_TERMS` or the default
+`~/.local/state/private-term-scan/terms.txt`. Send can proceed when every hit
+has an allowance for the caller and the exact terms-file digest in
+`~/.config/codex-ops/chat-send-allow.json`. A refusal reports only the hit
+count and indices. An absent allow file gives zero allowances. Missing caller
+or unavailable terms, and invalid allowance policy, stop the send.
+
 ```bash
 chat-cdp send --target current --prompt-file prompt.txt > sent.json
 chat-cdp wait --receipt sent.json > done.json

@@ -1,3 +1,7 @@
+## 2026-12-21 · #2378 CLI private-term gate
+
+The CLI now checks the loaded prompt against private-term policy before attaching to CDP. Fixture coverage checks numeric refusal diagnostics, caller and digest binding, and unavailable or invalid policy. Production installation is gated separately.
+
 ## 2026-12-21 · #2302 zero renderer viewport
 
 The fake CDP regression supplied a 0×0 CSS viewport with healthy legacy metrics. The base returned the older collapse refusal without measuring the renderer. Send preflight now reports the exact tab ID and CSS viewport size. Fake transport coverage verifies a single reload on the selected socket, post-reload measurement, and refusal when safety cannot be established.

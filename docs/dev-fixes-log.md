@@ -1,3 +1,7 @@
+## 2026-12-21 · #2378 CLI private-term gate
+
+Check private-term policy against the same prompt string dispatched by the CLI. Both send verbs use the same gate. A refusal occurs before the browser is attached and reports only numeric match details.
+
 ## 2026-12-21 · Detect a zero renderer viewport before chat-cdp send
 
 Measure the CSS layout viewport on the selected tab before composer lookup. The explicit recovery flag allows one guarded reload of a verified empty, idle ChatGPT tab and requires a fresh healthy measurement. Claude.ai and Superhuman refuse recovery because the available composer checks cannot establish reload safety.
