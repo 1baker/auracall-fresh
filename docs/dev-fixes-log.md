@@ -1,3 +1,7 @@
+## 2026-12-21 · #2391 CLI private-term matching
+
+Reject whitespace-only private-term policy files and trim CRLF or padded term lines. Normalize the terms and prompt with NFKC before Unicode case-insensitive matching. Continue to bind allow entries to the SHA-256 of the original file bytes.
+
 ## 2026-12-21 · #2378 CLI private-term gate
 
 Check private-term policy against the same prompt string dispatched by the CLI. Both send verbs use the same gate. A refusal occurs before the browser is attached and reports only numeric match details.

@@ -44,7 +44,10 @@ export async function privateTermRefusal(prompt: string): Promise<PrivateTermRef
 	try {
 		const bytes = await readPolicyFile(process.env.CODEX_OPS_PRIVATE_TERMS ??
 			join(home, ".local", "state", "private-term-scan", "terms.txt"));
-		terms = decoder.decode(bytes).split("\n").filter((term) => term.trim().length > 0);
+		terms = decoder.decode(bytes).split("\n")
+			.map((term) => term.trim().normalize("NFKC"))
+			.filter((term) => term.length > 0);
+		if (terms.length === 0) return { reason: "private_terms_unavailable" };
 		digest = createHash("sha256").update(bytes).digest("hex");
 	} catch {
 		return { reason: "private_terms_unavailable" };
@@ -63,11 +66,12 @@ export async function privateTermRefusal(prompt: string): Promise<PrivateTermRef
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { reason: "allow_file_invalid" };
 	}
 
+	const normalizedPrompt = prompt.normalize("NFKC");
 	const indices = terms.flatMap((term, offset) => {
 		const index = offset + 1;
 		if (approved.has(index)) return [];
 		const literal = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		return new RegExp(literal, "iu").test(prompt) ? [index] : [];
+		return new RegExp(literal, "iu").test(normalizedPrompt) ? [index] : [];
 	});
 	if (indices.length > 0) {
 		return { reason: "private_term_hit", hit_count: indices.length, term_indices: indices };
