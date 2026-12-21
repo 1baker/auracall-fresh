@@ -421,6 +421,15 @@ trace records omit prompt and reply text. Failure receipts include a screenshot 
 when capture succeeds. The receipt and screenshot can contain conversation
 text. Keep them local.
 
+Before looking up the composer, `chat-cdp send` measures the selected tab's
+CSS layout viewport. A width or height of one pixel or less reports
+`renderer_zero_viewport` with the tab ID and measured dimensions.
+`--recover-zero-viewport` allows one reload of the selected ChatGPT tab if
+the command can verify an empty composer and an idle reply state. After the
+reload, both dimensions must exceed one pixel before sending can proceed.
+Recovery returns `recovery_unsafe` if the safety check fails, including on
+Claude.ai and Superhuman. Omitting the flag leaves the tab as it is.
+
 For Claude.ai, prompts longer than 12,000 UTF-16 units are pasted once into
 the empty composer. The command checks that Claude created a single pasted-text
 card with the expected preview and line count, then types and verifies the short

@@ -66,7 +66,7 @@ const program = new Command().name("chat-cdp");
 type SendOptions = {
 	promptFile: string; model?: string; modelRestore?: boolean; effort: ChatEffort;
 	effortRestore: boolean; target: string; tab?: string; port?: string; trace?: boolean;
-	provider?: ChatCdpProvider; endpoint?: SharedEndpoint; hubLockFd?: string; expectedPath?: string;
+	recoverZeroViewport?: boolean; provider?: ChatCdpProvider; endpoint?: SharedEndpoint; hubLockFd?: string; expectedPath?: string;
 };
 
 function validateExpectedPath(path: string | undefined, tabId: string | undefined) {
@@ -78,7 +78,8 @@ function configureSend(command: Command, hub: boolean) {
 	if (hub) {
 		command.requiredOption("--endpoint <endpoint>").requiredOption("--hub-lock-fd <fd>");
 	} else {
-		command.option("--expected-path <path>", "require this exact page path while sending");
+		command.option("--expected-path <path>", "require this exact page path while sending")
+			.option("--recover-zero-viewport", "reload the selected ChatGPT tab once if its viewport is zero and its composer is empty and idle");
 	}
 	return command
 		.exitOverride()
@@ -119,6 +120,7 @@ function configureSend(command: Command, hub: boolean) {
 				{
 					port, target, tabId: options.tab, provider: options.provider ?? (options.expectedPath === undefined ? undefined : "chatgpt"), expectedPath, refuseTabId, guarded: options.expectedPath !== undefined,
 					requireReady: true,
+					rendererViewport: hub ? undefined : options.recoverZeroViewport ? "recover" : "check",
 				},
 				async (page, tabId) => ({
 					...await sendChat(page, prompt, {
@@ -260,6 +262,7 @@ program.command("turns")
 				port, target: "current", tabId: options.tab, expectedPath: options.expectedPath,
 				provider: readyGoTask ? "superhuman" : options.requireReady ? "chatgpt" : undefined,
 				requireReady: options.requireReady, guarded: readyGoTask,
+				rendererViewport: options.requireReady ? "check" : undefined,
 			},
 			(page) => readChatTurns(page, since, role, {
 				...timing,
@@ -388,6 +391,7 @@ try {
 			state: "failed",
 			reason,
 			...(error instanceof ChatCdpCommandError && error.predicates && { predicates: error.predicates }),
+			...(error instanceof ChatCdpCommandError && error.viewport && { viewport: error.viewport, message: error.message }),
 			...((reason === "target_not_found" || reason === "shared_tab_owned_by_hub") &&
 				error instanceof ChatCdpCommandError && { message: error.message }),
 			screenshotPath: null,
