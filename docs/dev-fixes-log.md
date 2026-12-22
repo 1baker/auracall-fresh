@@ -1,3 +1,15 @@
+## 2026-12-21 · #2393 Chat CDP private-term matching and index parity
+
+The CLI folds terms and prompts with Unicode NFKC and Python-compatible full case folding, ignoring the five zero-width characters specified for the gate. The terms reader counts lines using Python's whitespace rules before folding. A retained term that folds to empty keeps its allow-file index and cannot match a prompt.
+
+Generate the case-fold exception rows offline with Python 3.12.3 (Unicode 15.0.0) and Node (Unicode 16.0). The command compares every code point against the JavaScript fallback. Non-ASCII characters in the committed rows are written as Unicode escapes for readability.
+
+```sh
+python3 -c 'import json; print(json.dumps({i:chr(i).casefold() for i in range(0x110000) if chr(i).casefold()!=chr(i)}))' | node -e 'const p=JSON.parse(require("node:fs").readFileSync(0,"utf8")); for(let i=0;i<0x110000;i++){const c=String.fromCodePoint(i),f=p[i]??c;if(c.toUpperCase().toLowerCase()!==f)console.log("\t["+JSON.stringify(c)+", "+JSON.stringify(f)+"],");}'
+```
+
+In plain English: the command prints the characters that require an explicit mapping to agree with Python. Runtime matching and Vitest use the committed table directly.
+
 ## 2026-12-21 · #2391 CLI private-term matching
 
 Reject whitespace-only private-term policy files and trim CRLF or padded term lines. Normalize the terms and prompt with NFKC before Unicode case-insensitive matching. Continue to bind allow entries to the SHA-256 of the original file bytes.

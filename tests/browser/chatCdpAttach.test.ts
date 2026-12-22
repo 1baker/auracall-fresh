@@ -106,6 +106,16 @@ test("CLI refuses a private-term hit before any fake CDP calls", async () => {
 });
 
 test.for([
+	{ scenario: "full fold expands sharp S", terms: "straße", prompt: "STRASSE", expected: "private_term_hit" },
+	{ scenario: "full fold expands sharp S in prompt", terms: "STRASSE", prompt: "straße", expected: "private_term_hit" },
+	{ scenario: "full fold preserves dotted I", terms: "İstanbul", prompt: "i\u0307stanbul", expected: "private_term_hit" },
+	{ scenario: "full fold matches final sigma", terms: "ΟΣ", prompt: "ος", expected: "private_term_hit" },
+	{ scenario: "zero-width characters in prompt", terms: "fixture", prompt: "fix\u200b\u200c\u200d\u2060\ufeffture", expected: "private_term_hit" },
+	{ scenario: "zero-width characters in term", terms: "fix\u200b\u200c\u200d\u2060\ufeffture", prompt: "fixture", expected: "private_term_hit" },
+	{ scenario: "Python skips whitespace-only lines", terms: "\u001c\n\u0085\n\u001d\u001e\u001f\n\u0085fixture\u001c", prompt: "fixture", expected: "private_term_hit", indices: [1] },
+	{ scenario: "Python retains lines that fold to empty", terms: "\ufeff\n\u001c\n\u200b\n\u0085\nfixture", prompt: "fixture", expected: "private_term_hit", indices: [3] },
+	{ scenario: "retained empty fold never matches", terms: "\ufeff\nfixture", prompt: "\u200b", expected: "target_not_found" },
+	{ scenario: "empty terms", terms: "", prompt: "fixture", expected: "private_terms_unavailable" },
 	{ scenario: "whitespace-only terms", terms: " \t\r\n\t\n", prompt: "fixture", expected: "private_terms_unavailable" },
 	{ scenario: "padded CRLF terms", terms: " \tfixture\t \r\n", prompt: "fixture", expected: "private_term_hit" },
 	{ scenario: "full-width term", terms: "ＦＩＸＴＵＲＥ", prompt: "fixture", expected: "private_term_hit" },
@@ -113,7 +123,7 @@ test.for([
 	{ scenario: "invalid UTF-8 regression", terms: Buffer.from([0xc3, 0x28]), prompt: "fixture", expected: "private_terms_unavailable" },
 	{ scenario: "unreadable file regression", terms: "fixture", prompt: "fixture", expected: "private_terms_unavailable" },
 	{ scenario: "dangling symlink regression", terms: "fixture", prompt: "fixture", expected: "private_terms_unavailable" },
-])("CLI checks private-term policy for $scenario", async ({ scenario, terms, prompt, expected }, { skip }) => {
+])("CLI checks private-term policy for $scenario", async ({ scenario, terms, prompt, expected, indices = [1] }, { skip }) => {
 	if (scenario === "unreadable file regression" && process.getuid?.() === 0) {
 		skip("Root can read a mode-000 file.");
 	}
@@ -136,10 +146,14 @@ test.for([
 		const result = await runChatCdpFixture(["send", "--tab", tab.id, "--prompt-file", promptPath], undefined, "failure");
 		expect(result.reason).toBe(expected);
 		if (expected === "private_term_hit") {
-			expect(result.term_indices).toEqual([1]);
-			expect(result.hit_count).toBe(1);
+			expect(result.term_indices).toEqual(indices);
+			expect(result.hit_count).toBe(indices.length);
 		}
-		expect(cdp.list).not.toHaveBeenCalled();
+		if (expected === "target_not_found") {
+			expect(cdp.list).toHaveBeenCalledOnce();
+		} else {
+			expect(cdp.list).not.toHaveBeenCalled();
+		}
 		expect(cdp.attach).not.toHaveBeenCalled();
 	} finally {
 		rmSync(home, { recursive: true, force: true });
@@ -164,7 +178,7 @@ test.each([
 	const prompt = join(home, "prompt.txt");
 	const first = randomUUID();
 	const second = randomUUID();
-	const bytes = first + "\n\n" + second + "\n";
+	const bytes = "\u001c\n" + first + "\n\n" + second + "\n\u0085\n";
 	vi.stubEnv("HOME", home);
 	vi.stubEnv("CODEX_OPS_PRIVATE_TERMS", scenario === "default terms path" ? undefined : terms);
 	vi.stubEnv("CODEX_OPS_CALLER", scenario === "missing caller" ? undefined : "fixture");
