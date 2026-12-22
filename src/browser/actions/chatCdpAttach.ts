@@ -82,11 +82,19 @@ type PasteInspection = {
 	card: (ClaudeAttachment & { nodes: { tag: string; role: string | null; attributes: Record<string, string>; text: string }[] }) | null;
 	cleared: boolean;
 } & ({ state: "inspected" } | { state: "failed"; reason: "attachment_unconfirmed" | "attachment_remove_unconfirmed" });
+type ChatStateInspection = {
+	provider: ChatCdpProvider;
+	model_label: string | null;
+	effort_label: null;
+	composer_length: number | null;
+};
+
 type AttachedChatPage = ChatPage & {
 	reload(): Promise<string>;
 	inspect(): Promise<ChatTurnStructure[]>;
 	inspectMenu(): Promise<ClaudeMenuItem[]>;
 	inspectEffort(): Promise<EffortInspection>;
+	inspectState(): Promise<ChatStateInspection>;
 	inspectAttachment(mode: "paste" | "upload"): Promise<PasteInspection | AttachmentInspection>;
 };
 
@@ -237,7 +245,7 @@ function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatD
 
 /** Attach to a single existing page. Releasing the client only disconnects its socket. */
 export async function withChatCdpPage<T>(
-	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; requireReady?: boolean; refuseTabId?: string; expectedPath?: string; guarded?: boolean; visibleDestination?: string; rendererViewport?: "check" | "recover" },
+	options: { port: number; target: ChatTarget; tabId?: string; provider?: ChatCdpProvider; activateForMenus?: boolean; requireReady?: boolean; refuseTabId?: string; expectedPath?: string; guarded?: boolean; visibleDestination?: string; rendererViewport?: "check" | "recover"; inspectStateOnAttach?: true },
 	use: (page: AttachedChatPage, tabId: string) => Promise<T>,
 ): Promise<T> {
 	const target = typeof options.target === "string" ? options.target : parseChatTarget(options.target.href);
@@ -1378,6 +1386,7 @@ export async function withChatCdpPage<T>(
 			...(pasteGuard && { paste_guard: pasteGuard }),
 		};
 	};
+	let attachedState: ChatStateInspection | undefined;
 	const page: AttachedChatPage = {
 		reload: async () => {
 			const pathname = new URL(tab.url).pathname;
@@ -1394,6 +1403,28 @@ export async function withChatCdpPage<T>(
 		},
 		model: provider === "claude" ? claudeModel : undefined,
 		effort: provider === "chatgpt" ? effort : provider === "claude" ? claudeEffort : undefined,
+		inspectState: async () => {
+			if (attachedState) return attachedState;
+			const chatgpt = provider === "chatgpt";
+			const modelSelector = chatgpt
+				? 'button[aria-label="Select ChatGPT model"][aria-haspopup="menu"]'
+				: 'button[aria-label^="Model: "]';
+			const composerSelector = chatgpt
+				? '#prompt-textarea, textarea[name="prompt-textarea"], textarea[aria-label="Message ChatGPT"]'
+				: CHAT_CDP_PROVIDERS.claude.selectors.composer.join(", ");
+			return evaluate<ChatStateInspection>(`
+				const models = [...document.querySelectorAll(${JSON.stringify(modelSelector)})].filter(visible);
+				const model = models.length === 1 ? models[0] : null;
+				const composers = document.querySelectorAll(${JSON.stringify(composerSelector)});
+				const composer = composers.length === 1 ? composers[0] : null;
+				return {
+					provider: ${JSON.stringify(provider)},
+					model_label: model ? ${chatgpt ? 'model.innerText.trim()' : 'model.getAttribute("aria-label").slice("Model: ".length)'} : null,
+					effort_label: null,
+					composer_length: composer ? (composer.matches("textarea") ? composer.value : composer.innerText).length : null,
+				};
+			`, "() => null");
+		},
 		inspectEffort: async () => {
 			if (provider !== "chatgpt") throw new ChatCdpCommandError("invalid_target", "Expected a ChatGPT effort popup.");
 			const document = await evaluate<string>("return identity;", "() => null");
@@ -1655,7 +1686,9 @@ export async function withChatCdpPage<T>(
 	try {
 		if (options.rendererViewport) await preflightRendererViewport();
 		if (!requiresReady || target !== "current" || options.visibleDestination) {
-			await evaluate("return true;", "() => null");
+			// The state read includes the same origin check as the standalone preflight.
+			if (options.inspectStateOnAttach) attachedState = await page.inspectState();
+			else await evaluate("return true;", "() => null");
 		}
 		if (options.visibleDestination) {
 			if (provider !== "chatgpt" || !options.tabId || target !== "current")
