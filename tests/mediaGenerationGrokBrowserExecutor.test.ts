@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { connectToChromeTarget } from '../packages/browser-service/src/chromeLifecycle.js';
 
 const browserClient = {
   runPrompt: vi.fn(),
@@ -13,6 +14,11 @@ vi.mock('../src/browser/client.js', () => ({
   BrowserAutomationClient: {
     fromConfig,
   },
+}));
+
+vi.mock('../packages/browser-service/src/chromeLifecycle.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../packages/browser-service/src/chromeLifecycle.js')>()),
+  connectToChromeTarget: vi.fn().mockRejectedValue(new Error('DevTools unavailable in test')),
 }));
 
 describe('Grok browser media generation executor', () => {
@@ -845,6 +851,7 @@ describe('Grok browser media generation executor', () => {
   });
 
   it('runs the disabled Grok video readback probe when explicit metadata provides an existing tab', async () => {
+    expect(vi.isMockFunction(connectToChromeTarget)).toBe(true);
     const { createGrokBrowserMediaGenerationExecutor } = await import('../src/media/grokBrowserExecutor.js');
     const artifactDir = '/tmp/auracall-grok-video-media-artifacts';
     browserClient.getFeatureSignature
@@ -917,6 +924,11 @@ describe('Grok browser media generation executor', () => {
       tabTargetId: 'grok-video-tab-probe',
       preserveActiveTab: true,
     }));
+    expect(connectToChromeTarget).toHaveBeenCalledWith({
+      host: '127.0.0.1',
+      port: 38261,
+      target: 'grok-video-tab-probe',
+    });
     expect(timelineEvents).toEqual([
       'capability_selected',
       'composer_ready',
