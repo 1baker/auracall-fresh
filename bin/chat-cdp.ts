@@ -391,6 +391,27 @@ program.command("inspect-effort")
 		console.log(JSON.stringify(inspection));
 	});
 
+program.command("inspect-state")
+	.description("Read the model label and composer length without interacting with the tab")
+	.addOption(new Option("--provider <provider>", "provider").choices(["chatgpt", "claude"]).makeOptionMandatory())
+	.requiredOption("--tab <id>", "full CDP page target ID")
+	.option("--port <number>", portHelp)
+	.action(async (options: { tab: string; port?: string; provider: "chatgpt" | "claude" }) => {
+		if (!/^[A-Za-z0-9_-]+$/.test(options.tab)) {
+			throw new ChatCdpCommandError("invalid_target", "Expected a full CDP page target ID.");
+		}
+		const { port } = await resolveChatCdpEndpoint(options);
+		const binding = await readSharedChatTab();
+		if (binding?.port === port && binding.tabId === options.tab) {
+			throw new ChatCdpCommandError("shared_tab_owned_by_hub", "The communications hub owns the shared tab.");
+		}
+		const result = await withChatCdpPage(
+			{ port, target: "current", tabId: options.tab, provider: options.provider, inspectStateOnAttach: true },
+			(page) => page.inspectState(),
+		);
+		console.log(JSON.stringify(result));
+	});
+
 try {
 	await program.parseAsync();
 } catch (error) {

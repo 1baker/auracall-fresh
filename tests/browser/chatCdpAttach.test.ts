@@ -77,6 +77,93 @@ async function runChatCdpFixture(args: string[], diagnostic?: object, expectedEx
 	}
 }
 
+function inspectStateFixture(markup: string, url = tab.url, pageUrl = url) {
+	const { document } = parseHTML(markup);
+	for (const node of document.querySelectorAll("*")) {
+		node.getBoundingClientRect = vi.fn().mockReturnValue({ width: 10, height: 10 });
+	}
+	const evaluate = vi.fn(async ({ expression }: { expression: string }) => ({
+		result: { value: runInNewContext(expression, {
+			document, location: new URL(pageUrl), performance: { timeOrigin: 123 },
+			getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+		}) },
+	}));
+	const Input = { insertText: vi.fn(), dispatchMouseEvent: vi.fn(), dispatchKeyEvent: vi.fn() };
+	const bringToFront = vi.fn();
+	cdp.list.mockResolvedValue([{ ...tab, url }]);
+	cdp.attach.mockResolvedValue({
+		Runtime: { evaluate }, Input, Page: { bringToFront }, close: vi.fn().mockResolvedValue(undefined),
+	});
+	return { evaluate, Input, bringToFront };
+}
+
+test("inspect-state reports ChatGPT model and composer length in one passive read", async () => {
+	const { evaluate, Input, bringToFront } = inspectStateFixture(
+		'<button aria-label="Select ChatGPT model" aria-haspopup="menu"> Astra Pro </button>' +
+		'<textarea id="prompt-textarea">hello</textarea>',
+	);
+	const result = await runChatCdpFixture(["inspect-state", "--provider", "chatgpt", "--tab", tab.id, "--port", "9333"]);
+	expect(result).toEqual({ provider: "chatgpt", model_label: "Astra Pro", effort_label: null, composer_length: 5 });
+	expect(JSON.stringify(result)).not.toContain("hello");
+	expect(evaluate).toHaveBeenCalledOnce();
+	expect(Input.insertText).not.toHaveBeenCalled();
+	expect(Input.dispatchMouseEvent).not.toHaveBeenCalled();
+	expect(Input.dispatchKeyEvent).not.toHaveBeenCalled();
+	expect(bringToFront).not.toHaveBeenCalled();
+});
+
+test("inspect-state reports the Claude model aria-label and contenteditable length", async () => {
+	const { evaluate } = inspectStateFixture(
+		'<button aria-label="Model: Fable 5.2">Different visible text</button>' +
+		'<div contenteditable="true" class="tiptap ProseMirror" data-testid="chat-input">draft text</div>',
+		"https://claude.ai/new",
+	);
+	expect(await runChatCdpFixture(["inspect-state", "--provider", "claude", "--tab", tab.id]))
+		.toEqual({ provider: "claude", model_label: "Fable 5.2", effort_label: null, composer_length: 10 });
+	expect(evaluate).toHaveBeenCalledOnce();
+});
+
+test("inspect-state returns null for ambiguous models and composers", async () => {
+	inspectStateFixture(
+		'<button aria-label="Select ChatGPT model" aria-haspopup="menu">Astra Pro</button>' +
+		'<button aria-label="Select ChatGPT model" aria-haspopup="menu">Astra</button>' +
+		'<textarea id="prompt-textarea">first</textarea><textarea name="prompt-textarea">second</textarea>',
+	);
+	expect(await runChatCdpFixture(["inspect-state", "--provider", "chatgpt", "--tab", tab.id]))
+		.toEqual({ provider: "chatgpt", model_label: null, effort_label: null, composer_length: null });
+});
+
+test("inspect-state excludes hidden model buttons and preserves an empty composer length", async () => {
+	inspectStateFixture(
+		'<div hidden><button aria-label="Select ChatGPT model" aria-haspopup="menu">Hidden</button></div>' +
+		'<button aria-label="Select ChatGPT model" aria-haspopup="menu">Astra Pro</button>' +
+		'<textarea id="prompt-textarea"></textarea>',
+	);
+	expect(await runChatCdpFixture(["inspect-state", "--provider", "chatgpt", "--tab", tab.id]))
+		.toEqual({ provider: "chatgpt", model_label: "Astra Pro", effort_label: null, composer_length: 0 });
+});
+
+test("inspect-state refuses the hub-owned tab before CDP access", async () => {
+	const { home } = sharedTabFixture();
+	try {
+		expect(await runChatCdpFixture(["inspect-state", "--provider", "chatgpt", "--tab", tab.id, "--port", "9333"]))
+			.toMatchObject({ state: "failed", reason: "shared_tab_owned_by_hub" });
+		expect(cdp.list).not.toHaveBeenCalled();
+		expect(cdp.attach).not.toHaveBeenCalled();
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("inspect-state refuses when the attached page has changed origins", async () => {
+	const { evaluate } = inspectStateFixture('<textarea id="prompt-textarea">private fixture</textarea>',
+		tab.url, "https://example.invalid/");
+	expect(await runChatCdpFixture(["inspect-state", "--provider", "chatgpt", "--tab", tab.id], undefined, "failure"))
+		.toMatchObject({ state: "failed" });
+	expect(evaluate).toHaveBeenCalledOnce();
+	await expect(evaluate.mock.results[0].value).rejects.toThrow("Chat target changed");
+});
+
 test("CLI refuses a private-term hit before any fake CDP calls", async () => {
 	const home = mkdtempSync(join(tmpdir(), "chat-cdp-policy-"));
 	const terms = join(home, "terms.txt");
