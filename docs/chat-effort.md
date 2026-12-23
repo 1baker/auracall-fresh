@@ -45,6 +45,15 @@ lower for drafts. On the six-position slider, `heavy` selects the unique
 Extra High or Heavy stop, and `max` selects the unique Max stop. The six-position
 adapter excludes Pro from selection.
 
+On the five-stop power picker, `light`, `standard`, and `heavy` use the
+indices above and verify the slider's current value. For `max`, the current
+value must equal the slider maximum, the selected stop's label must have
+`data-maximum="true"`, and the effort heading must read `Pro` regardless of
+case. A closed pill such as `6 Pro` still requires opening the picker to
+check all three. The pill must also end in `Pro` when closed before dispatch.
+If the power picker shows an ordinal row, it must agree with the slider.
+The legacy five-stop picker can prove its selection using its ordinal row.
+
 For Claude.ai, CLI `--model` and MCP `chat_send` field `model` accept
 the aliases `fable-5.2`, `opus-5.5`, `sonnet-5.5`, and `haiku-5.5`, or any
 exact visible menu name, such as `--model "Opus 4.8"`. The launcher clicks

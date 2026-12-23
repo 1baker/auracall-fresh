@@ -1,3 +1,7 @@
+## 2026-12-23 · #2226 Verify Pro on the five-stop power picker
+
+The five-stop power picker can render without an ordinal status row. Confirm the selected effort through the slider value, and require the marked maximum stop and Pro heading for Max. If the picker also shows an ordinal, require it to agree with the slider. Reopen the picker even when the closed pill says Pro.
+
 ## 2026-12-21 · #2393 Chat CDP private-term matching and index parity
 
 The CLI folds terms and prompts with Unicode NFKC and Python-compatible full case folding, ignoring the five zero-width characters specified for the gate. The terms reader counts lines using Python's whitespace rules before folding. A retained term that folds to empty keeps its allow-file index and cannot match a prompt.

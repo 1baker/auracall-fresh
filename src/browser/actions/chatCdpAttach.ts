@@ -459,7 +459,7 @@ export async function withChatCdpPage<T>(
 	};
 	// Bind effort proof to the URL as well as the document. ChatGPT changes
 	// conversation routes without replacing the document.
-	let effortSelection: { range: number; index: number; priorLabel: string } | undefined;
+	let effortSelection: { range: number; index: number; priorLabel: string; powerSlider: boolean } | undefined;
 	let closedEffortIndex: number | undefined;
 	const effort = async (target: number, originalDocument: string, mode: "inspect" | EffortMode,
 		probe?: (detail: EffortProbe) => void, inspected?: (result: EffortInspection) => void): Promise<EffortResult> => {
@@ -488,7 +488,7 @@ export async function withChatCdpPage<T>(
 		let buttonEnabled = false;
 		let snapshot = {
 			expanded: false, sliderFound: false, value: null as number | null,
-			range: null as number | null, selectedLabel: "",
+			range: null as number | null, selectedLabel: "", powerSlider: false,
 			predicate: null as EffortPredicate | null, proven: false, locked: false, limited: false, start: null as Point | null, end: null as Point | null,
 		};
 		const report = () => mode !== "inspect" && probe?.({
@@ -568,6 +568,7 @@ export async function withChatCdpPage<T>(
 				});
 				const positions = new Set(rows.map(row => row.ordinal));
 				const requested = ${target};
+				const powerSlider = range === 4 && slider.closest("[data-model-picker-power-slider]");
 				${selectedLevel}
 				const selectedLabel = level.toLowerCase();
 				const restoring = ${mode === "rollback" || mode === "restore"};
@@ -581,9 +582,17 @@ export async function withChatCdpPage<T>(
 						!expectedLabels.includes(selectedLabel))) predicate = "label_mismatch";
 					else if (owner.querySelectorAll('span[data-selected="true"]').length !== value + 1)
 						predicate = "ordinal_mismatch";
-				} else if (positions.size === 0) predicate = "ordinal_missing";
-				else if (positions.size !== 1 || !positions.has(value + 1) ||
-					rows.some(row => row.count !== range + 1)) predicate = "ordinal_mismatch";
+				} else if (positions.size === 0 && !powerSlider) predicate = "ordinal_missing";
+				else if (positions.size > 0 && (positions.size !== 1 || !positions.has(value + 1) ||
+					rows.some(row => row.count !== range + 1))) predicate = "ordinal_mismatch";
+				else if (powerSlider && value === range && requested === range) {
+					const maximumLabels = [...powerSlider.querySelectorAll('span[data-maximum="true"]')].filter(visible);
+					const maximum = maximumLabels.length === 1 ? maximumLabels[0] : null;
+					if (selectedLabel !== "pro" || !maximum ||
+						maximum.matches('[data-selected="false"]') ||
+						(maximum.hasAttribute("data-value") && maximum.getAttribute("data-value") !== max))
+						predicate = "label_mismatch";
+				}
 				const locked = Boolean(slider && (disabled(slider) ||
 					[...popup.querySelectorAll('[data-value="' + requested + '"]')].some(node => visible(node) && disabled(node))));
 				const limited = requested === 4 && labels.some(node => /^Usage limit reached\\b/i.test(text(node)));
@@ -599,7 +608,7 @@ export async function withChatCdpPage<T>(
 					start = center(slider) ?? { x: xAt(value), y };
 					end = { x: xAt(requested), y };
 				}
-				return { expanded, sliderFound: Boolean(slider), value, range, selectedLabel,
+				return { expanded, sliderFound: Boolean(slider), value, range, selectedLabel, powerSlider: Boolean(powerSlider),
 					predicate, proven: predicate === null, locked, limited, start, end };
 			`, "() => null");
 				return snapshot;
@@ -680,7 +689,8 @@ export async function withChatCdpPage<T>(
 				if (current.predicate) return fail(current.predicate);
 				const { range } = current;
 				if (range === null || current.value === null) return fail("slider_value");
-				if (effortSelection && mode !== "set" && range !== effortSelection.range) return fail("slider_range");
+				if (effortSelection && mode !== "set" &&
+					(range !== effortSelection.range || current.powerSlider !== effortSelection.powerSlider)) return fail("slider_range");
 				if (mode === "verify" && target !== provenIndex)
 					return fail("label_mismatch");
 				if (mode === "verify" && current.value !== target) return fail("selection_changed");
@@ -691,7 +701,7 @@ export async function withChatCdpPage<T>(
 					if (!current.start || !current.end) return fail("slider_geometry_unconfirmed");
 					if (mode === "set") {
 						previous = current.value;
-						effortSelection = { range, index: target, priorLabel: current.selectedLabel };
+						effortSelection = { range, index: target, priorLabel: current.selectedLabel, powerSlider: current.powerSlider };
 					}
 					// Avoid a midway pointer sample on a different six-stop detent.
 					await mouseGesture(current.start, current.end, 0, range === 4);
@@ -702,11 +712,11 @@ export async function withChatCdpPage<T>(
 					}
 					if (!confirmed.sliderFound) return fail("slider_missing");
 					if (confirmed.predicate) return fail(confirmed.predicate);
-					if (confirmed.range !== range) return fail("slider_range");
+					if (confirmed.range !== range || confirmed.powerSlider !== current.powerSlider) return fail("slider_range");
 					if (confirmed.value !== target) return fail("selection_changed", "effort_unconfirmed", "drag_unconfirmed");
 				}
 				if (confirmed.limited && (mode === "set" || mode === "verify")) return fail("usage_limited", "effort_limited", "usage_limit");
-				if (mode === "set") effortSelection = { range, index: target, priorLabel: current.selectedLabel };
+				if (mode === "set") effortSelection = { range, index: target, priorLabel: current.selectedLabel, powerSlider: current.powerSlider };
 				branch = "confirmed";
 				return {};
 			};
@@ -725,7 +735,7 @@ export async function withChatCdpPage<T>(
 					return button.getAttribute("aria-expanded") === "true" ? center(button) : null;
 				`, "() => null");
 				if (closeAt) await mouseGesture(closeAt);
-				const readClosed = () => evaluateEffort<boolean>(`
+				const readClosed = () => evaluateEffort<boolean | "label_mismatch">(`
 					${guard}
 					${controls}
 					if (location.href !== ${JSON.stringify(session.url)}) return "route_changed";
@@ -734,6 +744,10 @@ export async function withChatCdpPage<T>(
 						if (popovers.some(visible)) return false;
 					` : ""}
 					if (${session.composerFocused}) dom.composer?.focus();
+					if (${!result.reason && snapshot.powerSlider && target === 4 && (mode === "set" || mode === "verify")}) {
+						const label = (button.innerText ?? button.textContent ?? "").trim();
+						if (!/\\spro$/i.test(label)) return "label_mismatch";
+					}
 					return true;
 				`);
 				let closed = await readClosed();
@@ -741,7 +755,8 @@ export async function withChatCdpPage<T>(
 					await delay(50);
 					closed = await readClosed();
 				}
-				if (!closed) throw Error("Effort menu remains open");
+				if (closed === "label_mismatch") result = fail(closed);
+				else if (!closed) throw Error("Effort menu remains open");
 			} catch (error) {
 				if (mode === "inspect" || !result.reason)
 					result = fail(error instanceof ChatCdpTargetChanged ? "route_changed" : "menu_close_unconfirmed");
