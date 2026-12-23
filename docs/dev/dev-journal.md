@@ -1,3 +1,7 @@
+## 2026-12-23 · #2226 five-stop Pro effort
+
+The new five-stop fixture reproduced `effort_unconfirmed` with `ordinal_missing` at the pinned base. The power picker now confirms Pro from the slider maximum, the marked stop and the effort heading, then checks the closed pill. Mocked CDP fixtures cover drag, reopening, and conflicting evidence.
+
 ## 2026-12-21 · #2391 CLI private-term matching
 
 The mocked CLI fixtures reproduced the whitespace-only, padded CRLF, and Unicode compatibility matching gaps on the pinned base. The gate now refuses empty term lists and matches trimmed NFKC terms against the NFKC prompt with Unicode case-insensitive matching. The regression fixtures protect fail-closed file handling, allow entries bound to raw file bytes, and numeric-only match diagnostics.

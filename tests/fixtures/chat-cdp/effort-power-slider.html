@@ -1,0 +1,26 @@
+<main role="region" aria-label="Conversation"></main>
+<form data-chatgpt-composer>
+  <div role="textbox" contenteditable="true"></div>
+  <button type="button" aria-label="Select ChatGPT model" aria-haspopup="menu" aria-controls="model-picker" aria-expanded="false">6 Pro</button>
+</form>
+<div data-radix-popper-content-wrapper hidden>
+  <div id="model-picker" role="menu">
+    <div role="menuitem" data-model-picker-view-toggle>Effort view</div>
+    <div data-effort-header="true"><span data-effort-only>Medium</span></div>
+    <div data-model-picker-power-slider data-orientation="horizontal">
+      <span role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="4" aria-valuenow="2"></span>
+      <span data-value="0">Lowest</span>
+      <span data-value="1">Light</span>
+      <span data-value="2" data-selected="true">Medium</span>
+      <span data-value="3">Extra High</span>
+      <span data-value="4" data-maximum="true" data-max-power-selection="true">Pro</span>
+    </div>
+    <div data-model-picker-list>
+      <div role="menuitemradio" aria-checked="false">Model A</div>
+      <div role="menuitemradio" aria-checked="false">Model B</div>
+      <div role="menuitemradio" aria-checked="false">Model C</div>
+      <div role="menuitemradio" aria-checked="true">Model D</div>
+    </div>
+    <p>Use Left and Right arrow keys to adjust power</p>
+  </div>
+</div>

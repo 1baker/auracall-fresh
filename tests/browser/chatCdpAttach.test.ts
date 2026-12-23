@@ -2231,7 +2231,7 @@ test.each(["new", "current", "task", "delayed", "uncertain", "framed"] as const)
 	},
 );
 
-test.each([
+const effortFixtures = [
 	{ scenario: "CLI reports composer mismatch without draft text", cli: true, mismatch: true, current: true, start: 2, moves: [], final: 2, reason: "composer_mismatch" },
 	{ scenario: "closed Astra Extra High already proves Heavy", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, start: 3, moves: [], restore: false, final: 3 },
 	{ scenario: "closed Astra restores focus before a long draft", astra: true, heavy: true, closedPill: "Extra High", inertPicker: true, longDraft: true, start: 3, moves: [], restore: false, final: 3 },
@@ -2282,9 +2282,24 @@ test.each([
 	{ scenario: "SPA navigation before dispatch", navigate: true, start: 3, reason: "effort_unconfirmed", moves: [-1], final: 3 },
 	{ scenario: "restore fails after verified send", restoreFails: true, start: 3, moves: [-1, 1], final: 2 },
 	{ scenario: "current leaves effort alone", current: true, moves: [], final: 4 },
-])("ChatGPT effort fixture: $scenario", async (fixture) => {
+];
+
+type EffortFixtureRow = (typeof effortFixtures)[number];
+type EffortFixture = Pick<EffortFixtureRow, "scenario" | "moves" | "final"> &
+	Partial<Omit<EffortFixtureRow, "scenario" | "moves" | "final">>;
+
+interface PowerSliderFixture {
+	effort?: "light";
+	heading?: string;
+	markerMissing?: boolean;
+	ordinal?: number;
+	pickerClicks?: number;
+	fixedPill?: string;
+}
+
+async function runEffortFixture(fixture: EffortFixture, power?: PowerSliderFixture) {
 	const { document, window } = parseHTML(readFileSync(
-		new URL("../fixtures/chat-cdp/effort-slider.html", import.meta.url), "utf8",
+		new URL(power ? "../fixtures/chat-cdp/effort-power-slider.html" : "../fixtures/chat-cdp/effort-slider.html", import.meta.url), "utf8",
 	));
 	const button = document.querySelector("button")!;
 	const slider = document.querySelector<HTMLElement>('[role="slider"]')!;
@@ -2309,7 +2324,7 @@ test.each([
 		popup.toggleAttribute("hidden", !open);
 	};
 	const labels = ["Fixture 1", "Light", "Standard", "Extra High", "Pro"];
-	const effortLabel = document.createElement("span");
+	const effortLabel = document.querySelector("[data-effort-only]") ?? document.createElement("span");
 	const stops: Element[] = [];
 	if (fixture.astra) {
 		labels[4] = "Max";
@@ -2363,7 +2378,14 @@ test.each([
 			stop.setAttribute("data-selected", String(index <= value - Number(Boolean(fixture.wrongOrdinal))));
 		}
 		if (refreshLabel && fixture.astra) effortLabel.textContent = fixture.wrongSelectedLabel && value === 4 ? "Extra High" : labels[value]!;
-		if (refreshLabel && !fixture.astra) status.textContent =
+		if (power && refreshLabel) {
+			effortLabel.textContent = power.heading ?? (value === 4 ? "Pro" : labels[value]!);
+			button.textContent = power.fixedPill ?? (value === 4 ? "6 Pro" : "6 Thinking");
+			for (const stop of slider.parentElement!.querySelectorAll("[data-value]")) {
+				stop.setAttribute("data-selected", String(stop.getAttribute("data-value") === String(value)));
+			}
+		}
+		if (refreshLabel && !fixture.astra && !power) status.textContent =
 			`${labels[value]}, ${value + 1} of ${labels.length}${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
 	};
 	if (fixture.simple || fixture.uncontrolled) button.removeAttribute("aria-controls");
@@ -2375,6 +2397,13 @@ test.each([
 		slider.setAttribute("data-orientation", "horizontal");
 		slider.setAttribute("data-radix-collection-item", "");
 		slider.setAttribute("style", "transform: translateX(-50%)");
+	}
+	if (power?.markerMissing) slider.parentElement!.querySelector("[data-maximum]")!.removeAttribute("data-maximum");
+	if (power?.ordinal !== undefined) {
+		const ordinal = document.createElement("div");
+		ordinal.setAttribute("role", "status");
+		ordinal.textContent = `Fixture, ${power.ordinal} of 5`;
+		popup.append(ordinal);
 	}
 	show(fixture.start ?? 4);
 	if (fixture.closedPill) button.textContent = "6.3 Astra " + fixture.closedPill;
@@ -2494,7 +2523,7 @@ test.each([
 				submitted();
 				if (fixture.sentRoute) location = new URL("/c/fixture-sent", tab.url);
 				expect(document.activeElement).toBe(composer);
-				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? String(fixture.start ?? 4) : fixture.max ? "4" : fixture.heavy ? "3" : "2");
+				expect(slider.getAttribute("aria-valuenow")).toBe(fixture.current ? String(fixture.start ?? 4) : fixture.max ? "4" : fixture.heavy ? "3" : power?.effort === "light" ? "1" : "2");
 				composer.textContent = "";
 				conversation.innerHTML = '<section data-turn-key="sent"><div data-user-message-bubble="true"></div></section>';
 				const bubble = conversation.querySelector("[data-user-message-bubble]")!;
@@ -2533,7 +2562,7 @@ test.each([
 				trace.push(stage);
 				if (stage === "effort_probe" && detail) probes.push(detail);
 			},
-			effort: fixture.current ? undefined : fixture.max ? "max" : fixture.heavy ? "heavy" : "standard", effortRestore: fixture.restore,
+			effort: power?.effort ?? (fixture.current ? undefined : fixture.max ? "max" : fixture.heavy ? "heavy" : "standard"), effortRestore: fixture.restore,
 		}));
 	const diagnostic = fixture.cli ? fixture.mismatch ? {
 		reason: "composer_mismatch",
@@ -2591,6 +2620,7 @@ test.each([
 		if (fixture.navigate && !fixture.closedPill) expect(result.effort_restored).toBe(false);
 		expect(typed).toHaveBeenCalledTimes(fixture.reset || fixture.navigate || fixture.mismatch || fixture.changedLabel || fixture.changedPill || fixture.ordinalChanges || fixture.staleDraft ? 1 : 0);
 	} else {
+		if (power) expect(result.reason, JSON.stringify(result)).toBeUndefined();
 		expect(result, JSON.stringify(result)).toMatchObject({ state: "sent" });
 		expect(submitted).toHaveBeenCalledTimes(1);
 		if (!fixture.current) {
@@ -2638,14 +2668,50 @@ test.each([
 				sliderFound: true, value: 3, positionMatched: true, locked: false, branch: "confirmed" },
 		]);
 	}
+	if (power?.pickerClicks !== undefined) expect(pickerClicks).toHaveBeenCalledTimes(power.pickerClicks);
 	if (fixture.blocked) {
 		expect(probes[0]).toMatchObject(fixture.locked
 			? { value: fixture.start ?? 4, locked: true, branch: fixture.astra ? fixture.predicate : fixture.max ? "usage_limit" : "target_locked" }
-			: { value: 4, locked: false, branch: "drag_unconfirmed" });
+			: { value: fixture.start ?? 4, locked: false, branch: "drag_unconfirmed" });
 	}
 	expect(moves).toEqual(fixture.moves);
 	expect(slider.getAttribute("aria-valuenow")).toBe(String(fixture.final));
-});
+}
+
+test.each(effortFixtures)("ChatGPT effort fixture: $scenario", (fixture) => runEffortFixture(fixture));
+
+test("ChatGPT power-slider fixture: max from Medium proves Pro", () =>
+	runEffortFixture({ scenario: "max from Medium", max: true, start: 2, moves: [2], restore: false, final: 4 }, {}));
+
+const proAtMaximum = { max: true, start: 4, moves: [], restore: false, final: 4 };
+const unconfirmedPro = { reason: "effort_unconfirmed", predicate: "label_mismatch" };
+
+test.each([
+	{ scenario: "reopens an already-selected Pro pill before setting and dispatch", power: { pickerClicks: 4 } },
+	{ scenario: "accepts an ordinal row that agrees", power: { ordinal: 5 } },
+	{ scenario: "rejects the wrong heading despite the Pro pill", power: { heading: "Extra High" }, ...unconfirmedPro },
+	{ scenario: "rejects a missing maximum marker despite the Pro pill", power: { markerMissing: true }, ...unconfirmedPro },
+	{ scenario: "rejects a conflicting ordinal row", power: { ordinal: 4 }, ...unconfirmedPro, predicate: "ordinal_mismatch" },
+])("ChatGPT power-slider fixture: $scenario", ({ power, ...fixture }) =>
+	runEffortFixture({ ...proAtMaximum, ...fixture }, power));
+
+test("ChatGPT power-slider fixture: rejects a value below max despite the Pro pill", () =>
+	runEffortFixture({
+		...proAtMaximum, scenario: "below max", start: 2, final: 2, moves: [2], blocked: true,
+		reason: "effort_unconfirmed", predicate: "selection_changed",
+	}, { fixedPill: "6 Pro", heading: "Pro" }));
+
+test("ChatGPT power-slider fixture: rejects a stale Thinking pill after proving Pro", () =>
+	runEffortFixture({
+		...proAtMaximum, scenario: "stale Thinking pill", start: 2, moves: [2], ...unconfirmedPro,
+	}, { fixedPill: "6 Thinking", pickerClicks: 2 }));
+
+test.each([
+	{ scenario: "light", moves: [-1], final: 1, power: { effort: "light" as const } },
+	{ scenario: "standard", start: 3, moves: [-1], final: 2, power: {} },
+	{ scenario: "heavy", moves: [1], final: 3, heavy: true, power: {} },
+])("ChatGPT power-slider fixture: verifies $scenario by slider value", ({ power, ...fixture }) =>
+	runEffortFixture({ start: 2, restore: false, ...fixture }, power));
 
 test("the CLI rejects an invalid effort before inspecting the prompt or attaching", () => {
 	const result = spawnSync(process.execPath, [
