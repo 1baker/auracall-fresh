@@ -1,3 +1,7 @@
+## 2026-12-23 · #2226 Pro proof follows the captured picker structure
+
+The corrected fixture returned `effort_unconfirmed` with `label_mismatch` against `c214075b`. The maximum marker belongs to the effort header's level span outside the slider container. The source proof now checks that span and the slider's visible tick fill before accepting Pro. PM owns post-install verification.
+
 ## 2026-12-23 · #2226 five-stop Pro effort
 
 The new five-stop fixture reproduced `effort_unconfirmed` with `ordinal_missing` at the pinned base. The power picker now confirms Pro from the slider maximum, the marked stop and the effort heading, then checks the closed pill. Mocked CDP fixtures cover drag, reopening, and conflicting evidence.

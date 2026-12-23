@@ -1,3 +1,7 @@
+## 2026-12-23 · #2226 Check the Pro header marker and tick fill
+
+The five-stop power picker puts its maximum marker on the effort header level span. Require it to be the sole visible maximum marker in the popup, require all five ticks to be filled at maximum, and check ordinal agreement when the picker supplies an ordinal.
+
 ## 2026-12-23 · #2226 Verify Pro on the five-stop power picker
 
 The five-stop power picker can render without an ordinal status row. Confirm the selected effort through the slider value, and require the marked maximum stop and Pro heading for Max. If the picker also shows an ordinal, require it to agree with the slider. Reopen the picker even when the closed pill says Pro.

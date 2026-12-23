@@ -586,12 +586,13 @@ export async function withChatCdpPage<T>(
 				else if (positions.size > 0 && (positions.size !== 1 || !positions.has(value + 1) ||
 					rows.some(row => row.count !== range + 1))) predicate = "ordinal_mismatch";
 				else if (powerSlider && value === range && requested === range) {
-					const maximumLabels = [...powerSlider.querySelectorAll('span[data-maximum="true"]')].filter(visible);
-					const maximum = maximumLabels.length === 1 ? maximumLabels[0] : null;
-					if (selectedLabel !== "pro" || !maximum ||
-						maximum.matches('[data-selected="false"]') ||
-						(maximum.hasAttribute("data-value") && maximum.getAttribute("data-value") !== max))
+					const maximumLabels = [...popup.querySelectorAll('span[data-maximum="true"]')].filter(visible);
+					const ticks = [...powerSlider.querySelectorAll('span[data-selected]')].filter(visible);
+					if (selectedLabel !== "pro" || maximumLabels.length !== 1 || maximumLabels[0] !== levelNode)
 						predicate = "label_mismatch";
+					else if (ticks.length !== range + 1 ||
+						ticks.filter(tick => tick.getAttribute("data-selected") === "true").length !== value + 1)
+						predicate = "ordinal_mismatch";
 				}
 				const locked = Boolean(slider && (disabled(slider) ||
 					[...popup.querySelectorAll('[data-value="' + requested + '"]')].some(node => visible(node) && disabled(node))));
