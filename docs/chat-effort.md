@@ -47,10 +47,12 @@ adapter excludes Pro from selection.
 
 On the five-stop power picker, `light`, `standard`, and `heavy` use the
 indices above and verify the slider's current value. For `max`, the current
-value must equal the slider maximum, the selected stop's label must have
-`data-maximum="true"`, and the effort heading must read `Pro` regardless of
-case. A closed pill such as `6 Pro` still requires opening the picker to
-check all three. The pill must also end in `Pro` when closed before dispatch.
+value must equal the slider maximum. The effort header's level span must read
+`Pro` regardless of case and be the only visible span in the popup carrying
+`data-maximum="true"`. The slider must contain five visible ticks with
+`data-selected="true"` on all five at maximum. A closed pill such as `6 Pro`
+still requires reopening the picker to check this evidence. The pill must also
+end in `Pro` when closed before dispatch.
 If the power picker shows an ordinal row, it must agree with the slider.
 The legacy five-stop picker can prove its selection using its ordinal row.
 

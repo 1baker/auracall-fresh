@@ -6,15 +6,21 @@
 <div data-radix-popper-content-wrapper hidden>
   <div id="model-picker" role="menu">
     <div role="menuitem" data-model-picker-view-toggle>Effort view</div>
-    <div data-effort-header="true"><span data-effort-only>Medium</span></div>
-    <div data-model-picker-power-slider data-orientation="horizontal">
-      <span role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="4" aria-valuenow="2"></span>
-      <span data-value="0">Lowest</span>
-      <span data-value="1">Light</span>
-      <span data-value="2" data-selected="true">Medium</span>
-      <span data-value="3">Extra High</span>
-      <span data-value="4" data-maximum="true" data-max-power-selection="true">Pro</span>
+    <div data-effort-header="true">
+      <span data-effort-only="false" data-accent="true">Medium</span>
+      <div data-max-power-selection="true"></div>
     </div>
+    <div data-model-picker-power-slider>
+      <div role="menuitem" data-reasoning-slider="true" data-orientation="horizontal">
+        <span data-selected="true" data-hovered="false"></span>
+        <span data-selected="true" data-hovered="false"></span>
+        <span data-selected="true" data-hovered="false"></span>
+        <span data-selected="false" data-hovered="false"></span>
+        <span data-selected="false" data-hovered="false"></span>
+        <span role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="4" aria-valuenow="2" aria-hidden="true"></span>
+      </div>
+    </div>
+    <span role="status" aria-live="polite"></span>
     <div data-model-picker-list>
       <div role="menuitemradio" aria-checked="false">Model A</div>
       <div role="menuitemradio" aria-checked="false">Model B</div>

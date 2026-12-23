@@ -2291,7 +2291,7 @@ type EffortFixture = Pick<EffortFixtureRow, "scenario" | "moves" | "final"> &
 interface PowerSliderFixture {
 	effort?: "light";
 	heading?: string;
-	markerMissing?: boolean;
+	marker?: "missing" | "misplaced" | "duplicate";
 	ordinal?: number;
 	pickerClicks?: number;
 	fixedPill?: string;
@@ -2325,7 +2325,10 @@ async function runEffortFixture(fixture: EffortFixture, power?: PowerSliderFixtu
 	};
 	const labels = ["Fixture 1", "Light", "Standard", "Extra High", "Pro"];
 	const effortLabel = document.querySelector("[data-effort-only]") ?? document.createElement("span");
-	const stops: Element[] = [];
+	const stops: Element[] = power ? [...slider.parentElement!.querySelectorAll("span[data-selected]")] : [];
+	const otherMaximum = power?.marker === "misplaced" || power?.marker === "duplicate"
+		? document.createElement("span") : null;
+	if (otherMaximum) effortLabel.after(otherMaximum);
 	if (fixture.astra) {
 		labels[4] = "Max";
 		labels.push("Pro");
@@ -2381,9 +2384,12 @@ async function runEffortFixture(fixture: EffortFixture, power?: PowerSliderFixtu
 		if (power && refreshLabel) {
 			effortLabel.textContent = power.heading ?? (value === 4 ? "Pro" : labels[value]!);
 			button.textContent = power.fixedPill ?? (value === 4 ? "6 Pro" : "6 Thinking");
-			for (const stop of slider.parentElement!.querySelectorAll("[data-value]")) {
-				stop.setAttribute("data-selected", String(stop.getAttribute("data-value") === String(value)));
-			}
+			const atMaximum = value === 4;
+			if (atMaximum && power.marker !== "missing" && power.marker !== "misplaced") {
+				effortLabel.setAttribute("data-maximum", "true");
+			} else effortLabel.removeAttribute("data-maximum");
+			if (atMaximum) otherMaximum?.setAttribute("data-maximum", "true");
+			else otherMaximum?.removeAttribute("data-maximum");
 		}
 		if (refreshLabel && !fixture.astra && !power) status.textContent =
 			`${labels[value]}, ${value + 1} of ${labels.length}${fixture.live ? ". Use Left and Right arrow keys to adjust power" : ""}`;
@@ -2398,13 +2404,7 @@ async function runEffortFixture(fixture: EffortFixture, power?: PowerSliderFixtu
 		slider.setAttribute("data-radix-collection-item", "");
 		slider.setAttribute("style", "transform: translateX(-50%)");
 	}
-	if (power?.markerMissing) slider.parentElement!.querySelector("[data-maximum]")!.removeAttribute("data-maximum");
-	if (power?.ordinal !== undefined) {
-		const ordinal = document.createElement("div");
-		ordinal.setAttribute("role", "status");
-		ordinal.textContent = `Fixture, ${power.ordinal} of 5`;
-		popup.append(ordinal);
-	}
+	if (power?.ordinal !== undefined) status.textContent = `Fixture, ${power.ordinal} of 5`;
 	show(fixture.start ?? 4);
 	if (fixture.closedPill) button.textContent = "6.3 Astra " + fixture.closedPill;
 	if (fixture.quota) popup.querySelector("p")!.textContent = "Usage limit reached";
@@ -2680,7 +2680,7 @@ async function runEffortFixture(fixture: EffortFixture, power?: PowerSliderFixtu
 
 test.each(effortFixtures)("ChatGPT effort fixture: $scenario", (fixture) => runEffortFixture(fixture));
 
-test("ChatGPT power-slider fixture: max from Medium proves Pro", () =>
+test("ChatGPT power-slider fixture: live 12-23 structure proves Pro from Medium", () =>
 	runEffortFixture({ scenario: "max from Medium", max: true, start: 2, moves: [2], restore: false, final: 4 }, {}));
 
 const proAtMaximum = { max: true, start: 4, moves: [], restore: false, final: 4 };
@@ -2690,7 +2690,10 @@ test.each([
 	{ scenario: "reopens an already-selected Pro pill before setting and dispatch", power: { pickerClicks: 4 } },
 	{ scenario: "accepts an ordinal row that agrees", power: { ordinal: 5 } },
 	{ scenario: "rejects the wrong heading despite the Pro pill", power: { heading: "Extra High" }, ...unconfirmedPro },
-	{ scenario: "rejects a missing maximum marker despite the Pro pill", power: { markerMissing: true }, ...unconfirmedPro },
+	{ scenario: "rejects a missing maximum marker despite the Pro pill", power: { marker: "missing" as const }, ...unconfirmedPro },
+	{ scenario: "rejects the maximum marker on a different span", power: { marker: "misplaced" as const }, ...unconfirmedPro },
+	{ scenario: "rejects two visible maximum markers", power: { marker: "duplicate" as const }, ...unconfirmedPro },
+	{ scenario: "rejects four filled ticks at maximum", power: {}, wrongOrdinal: true, ...unconfirmedPro, predicate: "ordinal_mismatch" },
 	{ scenario: "rejects a conflicting ordinal row", power: { ordinal: 4 }, ...unconfirmedPro, predicate: "ordinal_mismatch" },
 ])("ChatGPT power-slider fixture: $scenario", ({ power, ...fixture }) =>
 	runEffortFixture({ ...proAtMaximum, ...fixture }, power));
