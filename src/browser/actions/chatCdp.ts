@@ -219,6 +219,7 @@ type ComposerDiagnostic = ComposerTextDiagnostic & {
 
 export type ChatSnapshot = {
 	document: string;
+	conversationPath?: string;
 	visibility: ChatVisibility;
 	dots: boolean;
 	composer: string | null;
@@ -279,6 +280,7 @@ export interface ChatPage {
 	effort?(target: number, document: string, mode: EffortMode,
 		probe?: (detail: EffortProbe) => void): Promise<EffortResult>;
 	observe(signal?: AbortSignal): Promise<ChatSnapshot>;
+	observeConfirmation?(signal?: AbortSignal): Promise<ChatSnapshot>;
 	type(text: string, document: string, onInsert: () => void): Promise<void | "viewport_collapsed">;
 	clearPrompt?(prompt: string, document: string): Promise<boolean>;
 	pasteClaude?(prompt: string, baseline: ChatSnapshot): Promise<ChatSnapshot>;
@@ -318,6 +320,7 @@ const defaultTiming: Timing = {
 	pause: (maxMs = 250) => new Promise((resolve) => setTimeout(resolve, Math.min(250, maxMs))),
 };
 export class ChatCdpTargetChanged extends Error {}
+export class ChatCdpInsertionTimeout extends Error {}
 
 type FailureReason =
 	| "viewport_collapsed"
@@ -354,7 +357,7 @@ type ComposerMismatch = {
 	observed_code_point: number | "eof";
 };
 type SendFailure = (Uncertain | (Omit<Failure, "reason"> & {
-	reason: FailureReason | "send_not_ready" | "attachment_unconfirmed" | EffortFailure | ModelFailure;
+	reason: FailureReason | "insertion_timeout" | "send_not_ready" | "attachment_unconfirmed" | EffortFailure | ModelFailure;
 })) & { composer_left_text: boolean; cleared: boolean; visibility: ChatVisibility | null; composer_mismatch?: ComposerMismatch; effort_predicate?: EffortPredicate; paste_guard?: ClaudePasteGuard };
 const SEND_READINESS_MS = 30_000;
 const GO_CONFIRMATION_MS = 30_000;
@@ -367,6 +370,7 @@ const READ_TURNS_TIMEOUT_MS = 30_000;
 
 export type SentChat = {
 	state: "sent";
+	conversationPath?: string;
 	visibility: ChatVisibility;
 	document: string;
 	userKey: string;
@@ -1044,8 +1048,10 @@ async function sendChatOnce(
 	let lastSnapshot: ChatSnapshot | undefined;
 	let goBaseline: SuperhumanSendBaseline | undefined;
 	let predicates: ChatPredicates = { observation_available: false };
-	const observe = async (signal?: AbortSignal) => {
-		lastSnapshot = await page.observe(signal);
+	const observe = async (signal?: AbortSignal, confirmation = false) => {
+		lastSnapshot = await (confirmation && page.observeConfirmation
+			? page.observeConfirmation(signal)
+			: page.observe(signal));
 		return lastSnapshot;
 	};
 	const finish = async (reason: SendFailure["reason"]): Promise<SendFailure> => {
@@ -1229,7 +1235,11 @@ async function sendChatOnce(
 				return finish("attachment_unconfirmed");
 			}
 			timing.trace?.("dispatch_acknowledged");
-		} catch {
+		} catch (error) {
+			if (page.observeConfirmation && error instanceof ChatCdpTargetChanged) {
+				dispatchedVisibility = undefined;
+				return finish("target_changed");
+			}
 			// A lost acknowledgement does not prove whether the page handled the action.
 			timing.trace?.("dispatch_unacknowledged");
 		}
@@ -1252,7 +1262,7 @@ async function sendChatOnce(
 			const signal = goBaseline
 				? AbortSignal.timeout(Math.ceil(Math.min(GO_POLL_MS, remaining)))
 				: undefined;
-			const current = await observe(signal).catch(() => null);
+			const current = await observe(signal, true).catch(() => null);
 			if (!current) {
 				if (goBaseline) timing.trace?.("confirmation_read_failed");
 				await pauseConfirmation(sampleStarted);
@@ -1304,6 +1314,7 @@ async function sendChatOnce(
 				timing.trace?.("sent");
 				return {
 					state: "sent",
+					...(current.conversationPath && { conversationPath: current.conversationPath }),
 					visibility: ready.visibility,
 					document: before.document,
 					userKey: newest.key,
@@ -1318,6 +1329,14 @@ async function sendChatOnce(
 			await pauseConfirmation(sampleStarted);
 		}
 	} catch (error) {
+		if (error instanceof ChatCdpInsertionTimeout) {
+			timing.trace?.("insertion_timeout");
+			timing.trace?.("failed", lastSnapshot?.visibility);
+			return {
+				state: "failed", reason: "insertion_timeout", cleared: false, composer_left_text: true,
+				visibility: lastSnapshot?.visibility ?? null, screenshotPath: null,
+			};
+		}
 		if (!dispatchedVisibility) return finish(error instanceof ChatCdpTargetChanged ? "target_changed" :
 			needsAttachment ? "attachment_unconfirmed" : "page_unavailable");
 	}

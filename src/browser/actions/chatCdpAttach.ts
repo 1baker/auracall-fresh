@@ -26,6 +26,7 @@ import {
 	chatDom,
 	chatReadiness,
 	ChatCdpTargetChanged,
+	ChatCdpInsertionTimeout,
 	findChatTurns,
 	inspectChatTurns,
 	type ChatPage,
@@ -37,9 +38,12 @@ import { dispatchComposerEnter } from "./domEvents.js";
 
 const CHATGPT = CHAT_CDP_PROVIDERS.chatgpt.origin;
 const CLAUDE = CHAT_CDP_PROVIDERS.claude.origin;
-const CLAUDE_PATH = /^(?:\/new|\/chat\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i;
+const CLAUDE_CONVERSATION = /^\/chat\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
+const CLAUDE_PATH = new RegExp(`^/new/?$|${CLAUDE_CONVERSATION.source}`, "i");
 const SUPERHUMAN = CHAT_CDP_PROVIDERS.superhuman.origin;
 export const SUPERHUMAN_TASK = /^\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
+const CHATGPT_CONVERSATION = /^\/c\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
+const INSERTION_TIMEOUT_MESSAGE = "Chat composer insertion timed out.";
 const HOST = "127.0.0.1";
 const CLAUDE_INSPECTION_INPUT = 'input[type="file"][data-testid="file-upload"]';
 
@@ -217,13 +221,18 @@ function providerOf(value: string): ChatCdpProvider | undefined {
 	if (url?.origin === SUPERHUMAN && (url.pathname === "/" || SUPERHUMAN_TASK.test(url.pathname))) return "superhuman";
 }
 
-function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatDom.toString(), expectedPath?: string, guarded = false): string {
+function pageExpression(provider: ChatCdpProvider, body: string, scanner = chatDom.toString(), expectedPath?: string, guarded = false,
+	confirmation?: { document: string; conversation: RegExp }): string {
 	const { origin, selectors } = CHAT_CDP_PROVIDERS[provider];
 	return `(() => {
 		if (location.origin !== ${JSON.stringify(origin)}) ${guarded ? "return { chatCdpTargetChanged: true };" : 'throw Error("Chat target changed");'}
 		${provider === "superhuman" ? `if (location.pathname !== "/" && !${SUPERHUMAN_TASK}.test(location.pathname)) throw Error("Chat target changed");` : ""}
-		${expectedPath ? `if (location.pathname !== ${JSON.stringify(expectedPath)}) ${guarded ? "return { chatCdpTargetChanged: true };" : 'throw Error("Chat path changed");'}` : ""}
 		const identity = String(performance.timeOrigin);
+		${confirmation ? `
+			if (identity !== ${JSON.stringify(confirmation.document)} ||
+				!${confirmation.conversation}.test(location.pathname))
+				return { chatCdpTargetChanged: true };
+		` : expectedPath ? `if (location.pathname !== ${JSON.stringify(expectedPath)}) ${guarded ? "return { chatCdpTargetChanged: true };" : 'throw Error("Chat path changed");'}` : ""}
 		const __name = (value) => value;
 		const layoutEligible = (node) => {
 			const style = getComputedStyle(node);
@@ -295,21 +304,33 @@ export async function withChatCdpPage<T>(
 	}).catch(() => {
 		throw new ChatCdpCommandError("connection_failed", "Could not attach to the selected page.");
 	});
-	const command = <R>(effect: () => Promise<R>, abortSignal?: AbortSignal) =>
+	const command = <R>(effect: () => Promise<R>, abortSignal?: AbortSignal, insertion = false) =>
 		withCdpCommandTimeout(
 			client,
-			{ timeoutMs: 10_000, timeoutMessage: "Chat page command timed out.", abortSignal },
+			{
+				timeoutMs: insertion ? 60_000 : 10_000,
+				timeoutMessage: insertion ? INSERTION_TIMEOUT_MESSAGE : "Chat page command timed out.",
+				abortSignal,
+			},
 			effect,
-		);
+		).catch((error: unknown) => {
+			if (insertion && error instanceof Error && error.message === INSERTION_TIMEOUT_MESSAGE)
+				throw new ChatCdpInsertionTimeout();
+			throw error;
+		});
 	let reloadPath: string | undefined;
-	const evaluate = async <R>(body: string, scanner?: string, signal?: AbortSignal): Promise<R> => {
+	const evaluate = async <R>(
+		body: string, scanner?: string, signal?: AbortSignal,
+		effect?: "insertion" | { document: string; conversation: RegExp },
+	): Promise<R> => {
 		const result = await command(() =>
 			client.Runtime.evaluate({
-				expression: pageExpression(provider, body, scanner, options.expectedPath ?? reloadPath, options.guarded),
+				expression: pageExpression(provider, body, scanner, options.expectedPath ?? reloadPath, options.guarded,
+					typeof effect === "object" ? effect : undefined),
 				returnByValue: true,
 				awaitPromise: false,
 			}),
-			signal,
+			signal, effect === "insertion",
 		);
 		if (result.exceptionDetails || result.result.value === undefined)
 			throw new ChatCdpCommandError("target_unavailable", "Chat page evaluation failed.");
@@ -1403,6 +1424,19 @@ export async function withChatCdpPage<T>(
 		};
 	};
 	let attachedState: ChatStateInspection | undefined;
+	// Only confirmation reads can follow a new-chat URL after a dispatch.
+	const conversation = !options.guarded ? undefined
+		: provider === "claude" && options.expectedPath === "/new" ? CLAUDE_CONVERSATION
+		: provider === "chatgpt" && options.expectedPath === "/" ? CHATGPT_CONVERSATION
+		: undefined;
+	let dispatchDocument: string | undefined;
+	let boundConversationId: string | undefined;
+	let conversationChanged = false;
+	const observe = (signal?: AbortSignal, confirmation?: { document: string; conversation: RegExp }) => evaluate<ChatSnapshot>(
+		`return { ...dom.snapshot, document: identity${confirmation ? `, conversationPath: location.pathname` : ""}${provider === "chatgpt" ? ", composerDiagnostic: dom.composerDiagnostic, viewportCollapsed" : ""}${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
+		undefined, signal, confirmation,
+	);
+
 	const page: AttachedChatPage = {
 		reload: async () => {
 			const pathname = new URL(tab.url).pathname;
@@ -1457,10 +1491,20 @@ export async function withChatCdpPage<T>(
 		pasteClaude: provider === "claude" ? pasteClaude : undefined,
 		clearClaudePaste: provider === "claude" ? clearClaudePaste : undefined,
 		inspect: () => evaluate("return dom;", inspectChatTurns.toString()),
-		observe: (signal) => evaluate<ChatSnapshot>(
-			`return { ...dom.snapshot, document: identity${provider === "chatgpt" ? ", composerDiagnostic: dom.composerDiagnostic, viewportCollapsed" : ""}${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
-			undefined, signal,
-		),
+		observe,
+		observeConfirmation: conversation ? async (signal) => {
+			if (!dispatchDocument) throw new ChatCdpTargetChanged();
+			if (conversationChanged) throw new ChatCdpTargetChanged();
+			const snapshot = await observe(signal, { document: dispatchDocument, conversation });
+			const id = snapshot.conversationPath?.split("/")[2]?.toLowerCase();
+			if (!id) throw new ChatCdpTargetChanged();
+			if (boundConversationId && boundConversationId !== id) {
+				conversationChanged = true;
+				throw new ChatCdpTargetChanged();
+			}
+			boundConversationId = id;
+			return snapshot;
+		} : undefined,
 		type: async (prompt, identity, onInsert) => {
 			if (provider === "superhuman") {
 				onInsert();
@@ -1471,7 +1515,7 @@ export async function withChatCdpPage<T>(
 					Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(editor, ${JSON.stringify(prompt)});
 					editor.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText" }));
 					return true;
-				`);
+				`, undefined, undefined, "insertion");
 				return;
 			}
 			const insertion = await evaluate<boolean | "viewport_collapsed">(`
@@ -1498,7 +1542,7 @@ export async function withChatCdpPage<T>(
 						return { chatCdpTargetChanged: true };
 					return document.execCommand("insertText", false, ${JSON.stringify(prompt)});
 				` : "return true;"}
-			`);
+			`, undefined, undefined, options.guarded ? "insertion" : undefined);
 			if (insertion === "viewport_collapsed") return insertion;
 			if (options.guarded) {
 				onInsert();
@@ -1508,7 +1552,7 @@ export async function withChatCdpPage<T>(
 			await command(() => {
 				onInsert();
 				return client.Input.insertText({ text: prompt });
-			});
+			}, undefined, true);
 		},
 		clearPrompt: (prompt, originalDocument) => evaluate<boolean>(`
 			const editor = dom.composer;
@@ -1537,6 +1581,7 @@ export async function withChatCdpPage<T>(
 				? `dom.snapshot.users.at(-1)?.key !== ${JSON.stringify(newest?.key)} ||
 					dom.snapshot.users.at(-1)?.text !== ${JSON.stringify(newest?.text)}`
 				: `JSON.stringify(dom.snapshot.users) !== ${JSON.stringify(JSON.stringify(baseline.users))}`;
+			if (conversation && action === "click") dispatchDocument = baseline.document;
 			const dispatched = await evaluate<boolean>(`
 				${attachment ? `
 					const probe = ${pasteProbe}?.probe;
@@ -1566,9 +1611,16 @@ export async function withChatCdpPage<T>(
 					return true;
 				`
 				}
-			`);
-			if (!dispatched) return false;
+			`).catch((error: unknown) => {
+				if (error instanceof ChatCdpTargetChanged || error instanceof ChatCdpCommandError) dispatchDocument = undefined;
+				throw error;
+			});
+			if (!dispatched) {
+				dispatchDocument = undefined;
+				return false;
+			}
 			if (action === "enter") {
+				if (conversation) dispatchDocument = baseline.document;
 				await dispatchComposerEnter({
 					dispatchKeyEvent: (event) => command(() => client.Input.dispatchKeyEvent(event)),
 				});

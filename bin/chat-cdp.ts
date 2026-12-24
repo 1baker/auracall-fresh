@@ -138,8 +138,8 @@ function configureSend(command: Command, hub: boolean) {
 					requireReady: true,
 					rendererViewport: hub ? undefined : options.recoverZeroViewport ? "recover" : "check",
 				},
-				async (page, tabId) => ({
-					...await sendChat(page, prompt, {
+				async (page, tabId) => {
+					const receipt = await sendChat(page, prompt, {
 						...timing,
 						trace,
 						model: options.model,
@@ -148,13 +148,16 @@ function configureSend(command: Command, hub: boolean) {
 						effortRestore: options.effortRestore,
 						onEffortSet: trace ? undefined : () => console.error(JSON.stringify({ state: "effort_set" })),
 						onTyped: trace ? undefined : () => console.error(JSON.stringify({ state: "typed" })),
-					}),
-					tabId,
-					port,
-					session,
-					expectedPath: options.expectedPath,
-					...(options.expectedPath !== undefined && options.provider === "claude" && { provider: "claude" }),
-				}),
+					});
+					return {
+						...receipt,
+						tabId,
+						port,
+						session,
+						expectedPath: (receipt.state === "sent" ? receipt.conversationPath : undefined) ?? options.expectedPath,
+						...(options.expectedPath !== undefined && options.provider === "claude" && { provider: "claude" }),
+					};
+				},
 			);
 			console.log(JSON.stringify(result));
 			if (result.state !== "sent") {
