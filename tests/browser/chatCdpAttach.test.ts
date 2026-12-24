@@ -680,6 +680,15 @@ test.each([
 	{ urlTarget: false, hidden: false, guarded: true, insertionDelay: 10_100, transition: "chatgpt" },
 	{ urlTarget: false, hidden: false, guarded: true, insertionDelay: 60_100 },
 	{ urlTarget: false, hidden: false, guarded: true, transition: "chatgpt" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "chatgpt", truncatedEcho: "full" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "chatgpt", truncatedEcho: "collapsed" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "chatgpt", truncatedEcho: "short" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "chatgpt", truncatedEcho: "wrong" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "chatgpt", truncatedEcho: "two-turns" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "chatgpt", truncatedEcho: "draft" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "existing", truncatedEcho: "full" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "existing" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "cli", truncatedEcho: "full" },
 	{ urlTarget: false, hidden: false, guarded: true, transition: "cli" },
 	{ urlTarget: false, hidden: false, guarded: true, claude: true, transition: "cli" },
 	{ urlTarget: false, hidden: true, guarded: true, claude: true },
@@ -710,8 +719,10 @@ test.each([
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong rendered blockquote" },
 	{ urlTarget: false, hidden: true, claude: true, quote: "single-line rendered blockquote", singleLine: true },
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong single-line rendered blockquote", singleLine: true },
-])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote, dots $dotsControl, receipt $dotsEcho, guarded $guarded, code $guardedCode, insertion delay $insertionDelay, transition $transition)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine, dotsControl, dotsEcho, guarded, guardedCode, insertionDelay, transition }) => {
-	const url = claude ? (transition ? "https://claude.ai/new" : claudeUrl) : urlTarget
+])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote, dots $dotsControl, receipt $dotsEcho, guarded $guarded, code $guardedCode, insertion delay $insertionDelay, transition $transition, echo $truncatedEcho)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine, dotsControl, dotsEcho, guarded, guardedCode, insertionDelay, transition, truncatedEcho }) => {
+	const chatgptPath = "/c/01000000-0000-4000-8000-000000000000";
+	const url = transition === "existing" ? new URL(chatgptPath, tab.url).href
+		: claude ? (transition ? "https://claude.ai/new" : claudeUrl) : urlTarget
 		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
 		: tab.url;
 	cdp.list.mockResolvedValue([{ ...tab, url }]);
@@ -731,7 +742,7 @@ test.each([
 	const codeHeader = "Fixture [dots-cli 0123456789abcdef0123456789abcdef]";
 	const codeBody = "left + right";
 	const fence = String.fromCharCode(96).repeat(3);
-	const prompt = guardedCode ? [codeHeader, "", fence, codeBody, fence].join("\n")
+	const prompt = truncatedEcho ? "0123456789".repeat(5800) : guardedCode ? [codeHeader, "", fence, codeBody, fence].join("\n")
 		: dotsEcho ? `Reply OK\n${quotedBody}` : quote ? `Reply OK\n\n${quotedBody}` : "Reply OK";
 	const dotsUser = (key: string, content: string) =>
 		`<div data-message-id="${key}" aria-describedby="fixture-user-sender"><div data-fitted-message-text="true">${content}</div></div>`;
@@ -740,19 +751,24 @@ test.each([
 	const renderedBody = singleLine
 		? (wrongEcho ? "Different line" : "First line")
 		: `First line\n${wrongEcho ? "Different line" : "Second line"}`;
-	const echo = quote
+	const prefix = prompt.slice(0, truncatedEcho === "short" ? 1_999 : 10_240);
+	const echo = truncatedEcho === "wrong" ? `X${prefix.slice(1)}`
+		: truncatedEcho === "collapsed" ? `${prefix}<button>Show more</button>`
+		: truncatedEcho ? prefix : quote
 		? `<p>Reply OK</p> <blockquote><p>${renderedBody}</p></blockquote>`
 		: "<p>Reply OK</p>";
-	const reachedPath = claude ? new URL(claudeUrl).pathname : "/c/01000000-0000-4000-8000-000000000000";
+	const reachedPath = claude ? new URL(claudeUrl).pathname : chatgptPath;
 	let directClicks = 0;
 	let confirmationReads = 0;
 	let submitted = false;
+	const userTurn = (key: string) =>
+		`<section data-turn-key="${key}"><div data-turn-transcript="live"><div data-transcript-key="user-message-${key}"><div data-accepted-prompt-id="${key}">${echo}</div></div></div></section>`;
 	const submit = () => {
 		submitted = true;
 		if (transition) location.pathname = transition === "intermediate" || transition === "unrelated" ? "/c/loading" : reachedPath;
 		if (transition === "document") timeOrigin++;
 		if (transition === "origin") location = new URL(reachedPath, "https://example.test");
-		composer.textContent = "";
+		composer.textContent = truncatedEcho === "draft" ? "Draft remains" : "";
 		if (dotsEcho) {
 			const rendered = guardedCode
 				? `<p>${codeHeader}</p><pre><code>${guardedCode === "matching" ? codeBody : "left - right"}</code></pre>`
@@ -770,7 +786,9 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 		} else {
 			conversation.innerHTML = claude
 				? `<article data-transcript-row="true" data-perf-row="human" data-of="${claudeUserId}"><div data-cds="UserMessage" data-turn-key="${claudeUserId}"><div data-testid="user-message">${echo}</div></div></article>`
-				: '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
+				: truncatedEcho
+					? userTurn("sent") + (truncatedEcho === "two-turns" ? userTurn("extra") : "")
+					: '<section data-turn-key="sent"><div data-user-message-bubble="true">Reply OK</div></section>';
 		}
 		for (const node of conversation.querySelectorAll("*")) {
 			Object.defineProperty(node, "getBoundingClientRect", {
@@ -909,10 +927,44 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 		const receiptFile = join(fixturePolicyDir, "receipt.json");
 		writeFileSync(receiptFile, JSON.stringify(receipt));
 		cdp.list.mockResolvedValue([{ ...tab, url: location.href }]);
-		expect(await runChatCdpFixture([
-			"wait", "--receipt", receiptFile, "--timeout-ms", "50",
-		], undefined, "failure")).toMatchObject({ state: "uncertain", reason: "wait_timeout" });
-		expect(cdp.attach).toHaveBeenCalledTimes(2);
+		if (truncatedEcho) {
+			const assistant = document.createElement("section");
+			assistant.setAttribute("data-turn-key", "reply");
+			assistant.innerHTML = '<div data-turn-transcript="live"><div data-transcript-key="assistant-message-reply"><div class="markdown">Fixture reply</div></div></div>';
+			for (const node of assistant.querySelectorAll("*")) {
+				Object.defineProperty(node, "getBoundingClientRect", { value: () => ({ width: 10, height: 10 }) });
+			}
+			conversation.append(assistant);
+			const waitArgs = ["wait", "--receipt", receiptFile, "--timeout-ms", "12000"];
+			let clock = 0;
+			const now = vi.spyOn(performance, "now").mockImplementation(() => clock += 1_000);
+			try {
+				// Advance transcript stability without waiting for the production polling interval.
+				expect(await runChatCdpFixture(waitArgs, undefined, "success"))
+					.toMatchObject({ state: "done", userKey: receipt.userKey, text: "Fixture reply" });
+			} finally {
+				now.mockRestore();
+			}
+			writeFileSync(receiptFile, JSON.stringify({ ...receipt, conversationPath: undefined }));
+			expect(await runChatCdpFixture(waitArgs, undefined, "failure"))
+				.toMatchObject({ state: "failed", reason: "turn_changed" });
+			writeFileSync(receiptFile, JSON.stringify({ ...receipt, userKey: "different:user" }));
+			expect(await runChatCdpFixture(waitArgs, undefined, "failure"))
+				.toMatchObject({ state: "failed", reason: "turn_changed" });
+			for (const [conversationPath, reason] of [
+				["/c/not-a-uuid", "invalid_receipt"],
+				[reachedPath.replace(/0$/, "1"), "target_changed"],
+			]) {
+				writeFileSync(receiptFile, JSON.stringify({ ...receipt, conversationPath }));
+				expect(await runChatCdpFixture(waitArgs, undefined, "failure")).toMatchObject({ state: "failed", reason });
+			}
+			expect(cdp.attach).toHaveBeenCalledTimes(4);
+		} else {
+			expect(await runChatCdpFixture([
+				"wait", "--receipt", receiptFile, "--timeout-ms", "50",
+			], undefined, "failure")).toMatchObject({ state: "uncertain", reason: "wait_timeout" });
+			expect(cdp.attach).toHaveBeenCalledTimes(2);
+		}
 		expect(directClicks).toBe(1);
 		expect(events).toEqual([]);
 		return;
@@ -963,9 +1015,15 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 		return;
 	}
 	if (transition) {
-		expect(result).toMatchObject(["chatgpt", "claude", "intermediate"].includes(transition)
-			? { state: "sent", conversationPath: reachedPath }
-			: { state: "uncertain", reason: "send_unconfirmed" });
+		const acceptedEcho = !truncatedEcho || ["full", "collapsed"].includes(truncatedEcho);
+		if (transition === "existing" && !truncatedEcho) {
+			expect(result).toMatchObject({ state: "sent" });
+			expect(result).not.toHaveProperty("conversationPath");
+		} else {
+			expect(result).toMatchObject(acceptedEcho && ["chatgpt", "claude", "intermediate"].includes(transition)
+				? { state: "sent", conversationPath: reachedPath }
+				: { state: "uncertain", reason: "send_unconfirmed" });
+		}
 		expect(directClicks).toBe(1);
 		expect(events).toEqual([]);
 		return;

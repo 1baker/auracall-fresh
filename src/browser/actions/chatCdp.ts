@@ -920,6 +920,14 @@ function normalizeSuperhumanEcho(text: string): string {
 	return normalizePrompt(lines.join("\n"));
 }
 
+function matchesGuardedChatgptPrefix(snapshot: ChatSnapshot, turn: Turn, expected: string): boolean {
+	if (!turn.chatgptTranscript || snapshot.dots || snapshot.claude || snapshot.superhuman ||
+		snapshot.composer !== "") return false;
+	const echo = normalizePrompt(turn.text);
+	const prompt = normalizePrompt(expected);
+	return echo.length >= 2_000 && echo.length < prompt.length && prompt.startsWith(echo);
+}
+
 function matchesEcho(snapshot: ChatSnapshot, turn: Turn, expected: string): boolean {
 	const received = turn.text;
 	if (turn.code && snapshot.dots) {
@@ -1274,10 +1282,13 @@ async function sendChatOnce(
 				(current.claude === true && current.composer !== null && /^\n+$/.test(current.composer));
 			const go = current.superhuman;
 			const newest = go ? go.latestUser : current.users.at(-1);
+			const newUsers = current.users.filter(({ key }) => !priorUsers.includes(key));
 			const promptMatches = Boolean(newest && (attachmentPasteLines !== undefined
 				? current.claude && matchesPastedLineCount(newest, attachmentPasteLines)
-				: matchesEcho(current, newest, prompt)));
-			const newUsers = current.users.filter(({ key }) => !priorUsers.includes(key));
+				: matchesEcho(current, newest, prompt) ||
+					(Boolean(page.observeConfirmation && current.conversationPath?.startsWith("/c/")) &&
+						newUsers.length === 1 && newUsers[0].key === newest.key &&
+						matchesGuardedChatgptPrefix(current, newest, prompt))));
 			const newGoUsers = go && goBaseline ? go.userCount - goBaseline.baselineUserCount : undefined;
 			const newUserCountAdmissible = newGoUsers !== undefined
 				? newGoUsers <= 1 : !goBaseline && (before.dots || newUsers.length <= 1);
@@ -1314,7 +1325,7 @@ async function sendChatOnce(
 				timing.trace?.("sent");
 				return {
 					state: "sent",
-					...(current.conversationPath && { conversationPath: current.conversationPath }),
+					...(page.observeConfirmation && current.conversationPath && { conversationPath: current.conversationPath }),
 					visibility: ready.visibility,
 					document: before.document,
 					userKey: newest.key,
@@ -1432,7 +1443,9 @@ export async function waitChat(
 				const current = await page.observe();
 				const now = options.now();
 				if (stopped || now >= deadline) break;
-				if (current.document !== sent.document) return failure(page, "target_changed");
+				if (current.document !== sent.document ||
+					(sent.state === "sent" && sent.conversationPath !== undefined &&
+						current.conversationPath !== sent.conversationPath)) return failure(page, "target_changed");
 				if (current.superhuman) {
 					approvalMode = current.superhuman.approvalMode;
 					const controlLabel = current.superhuman.unknownControl;
@@ -1475,7 +1488,10 @@ export async function waitChat(
 				const attachmentPasteLines = sent.state === "sent" ? sent.attachmentPasteLines : undefined;
 				const matchesPrompt = user && (attachmentPasteLines !== undefined
 					? current.claude && matchesPastedLineCount(user, attachmentPasteLines)
-					: matchesEcho(current, user, sent.userText) &&
+					: (matchesEcho(current, user, sent.userText) ||
+						(sent.state === "sent" && sent.conversationPath?.startsWith("/c/") &&
+							user.key === sent.userKey &&
+							matchesGuardedChatgptPrefix(current, user, sent.userText))) &&
 					(!attachmentName || (current.claude && user.attachments?.length === 1 &&
 						!user.attachments[0]?.pending && user.attachments[0]?.name === attachmentName)) &&
 					(!attachmentPasteHash || (current.claude && matchesPastedTurn(user, attachmentPasteHash))));
