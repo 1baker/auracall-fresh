@@ -22,6 +22,7 @@ const sent = z.object({
 	port: z.number().int().min(1).max(65_535),
 	session: z.string().min(1).optional(),
 	expectedPath: z.string().optional(),
+	conversationPath: z.string().regex(/^\/(?:c|chat)\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i).optional(),
 	provider: z.enum(["chatgpt", "claude"]).optional(),
 });
 const waitReceipt = z.discriminatedUnion("state", [
@@ -201,6 +202,10 @@ program.command("wait")
 		const receipt = waitReceipt.parse(await readJson(options.receipt));
 		const recordedPath = receipt.state === "sent" ? receipt.expectedPath : undefined;
 		if (recordedPath !== undefined && options.expectedPath !== undefined && recordedPath !== options.expectedPath)
+			throw new ChatCdpTargetChanged();
+		if (receipt.state === "sent" && receipt.conversationPath !== undefined &&
+			(receipt.conversationPath !== recordedPath ||
+				!receipt.conversationPath.startsWith(receipt.provider === "claude" ? "/chat/" : "/c/")))
 			throw new ChatCdpTargetChanged();
 		const expectedPath = recordedPath ?? options.expectedPath;
 		validateExpectedPath(expectedPath, receipt.tabId);

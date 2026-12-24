@@ -1432,8 +1432,12 @@ export async function withChatCdpPage<T>(
 	let dispatchDocument: string | undefined;
 	let boundConversationId: string | undefined;
 	let conversationChanged = false;
+	const expectedConversation = options.guarded && (
+		(provider === "chatgpt" && CHATGPT_CONVERSATION.test(options.expectedPath ?? "")) ||
+		(provider === "claude" && CLAUDE_CONVERSATION.test(options.expectedPath ?? ""))
+	);
 	const observe = (signal?: AbortSignal, confirmation?: { document: string; conversation: RegExp }) => evaluate<ChatSnapshot>(
-		`return { ...dom.snapshot, document: identity${confirmation ? `, conversationPath: location.pathname` : ""}${provider === "chatgpt" ? ", composerDiagnostic: dom.composerDiagnostic, viewportCollapsed" : ""}${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
+		`return { ...dom.snapshot, document: identity${confirmation || expectedConversation ? ", conversationPath: location.pathname" : ""}${provider === "chatgpt" ? ", composerDiagnostic: dom.composerDiagnostic, viewportCollapsed" : ""}${provider === "claude" ? ", claudeUrl: location.href" : ""}${options.guarded ? ', action: dom.action === "click" ? "click" : null' : ""} };`,
 		undefined, signal, confirmation,
 	);
 
