@@ -677,6 +677,19 @@ const claudeUserId = "10000000-0000-4000-8000-000000000001";
 
 test.each([
 	{ urlTarget: false, hidden: false },
+	{ urlTarget: false, hidden: false, guarded: true, insertionDelay: 10_100, transition: "chatgpt" },
+	{ urlTarget: false, hidden: false, guarded: true, insertionDelay: 60_100 },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "chatgpt" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "cli" },
+	{ urlTarget: false, hidden: false, guarded: true, claude: true, transition: "cli" },
+	{ urlTarget: false, hidden: true, guarded: true, claude: true },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "before-click" },
+	{ urlTarget: false, hidden: true, guarded: true, claude: true, transition: "claude" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "intermediate" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "second-id" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "unrelated" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "document" },
+	{ urlTarget: false, hidden: false, guarded: true, transition: "origin" },
 	{ urlTarget: true, hidden: false },
 	{ urlTarget: true, hidden: false, dotsControl: "external" },
 	{ urlTarget: true, hidden: false, dotsControl: "external", dotsEcho: "matching" },
@@ -697,8 +710,8 @@ test.each([
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong rendered blockquote" },
 	{ urlTarget: false, hidden: true, claude: true, quote: "single-line rendered blockquote", singleLine: true },
 	{ urlTarget: false, hidden: true, claude: true, quote: "wrong single-line rendered blockquote", singleLine: true },
-])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote, dots $dotsControl, receipt $dotsEcho, guarded $guarded, code $guardedCode)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine, dotsControl, dotsEcho, guarded, guardedCode }) => {
-	const url = claude ? claudeUrl : urlTarget
+])("the attach adapter dispatches once ($urlTarget URL target, $hidden hidden, Claude $claude, new $navigateNew, $quote, dots $dotsControl, receipt $dotsEcho, guarded $guarded, code $guardedCode, insertion delay $insertionDelay, transition $transition)", async ({ urlTarget, hidden, claude, navigateNew, quote, singleLine, dotsControl, dotsEcho, guarded, guardedCode, insertionDelay, transition }) => {
+	const url = claude ? (transition ? "https://claude.ai/new" : claudeUrl) : urlTarget
 		? "https://chatgpt.com/dots/12345678-1234-4abc-9def-123456789abc~fedcba9876543210fedcba9876543210"
 		: tab.url;
 	cdp.list.mockResolvedValue([{ ...tab, url }]);
@@ -730,8 +743,15 @@ test.each([
 	const echo = quote
 		? `<p>Reply OK</p> <blockquote><p>${renderedBody}</p></blockquote>`
 		: "<p>Reply OK</p>";
+	const reachedPath = claude ? new URL(claudeUrl).pathname : "/c/01000000-0000-4000-8000-000000000000";
 	let directClicks = 0;
+	let confirmationReads = 0;
+	let submitted = false;
 	const submit = () => {
+		submitted = true;
+		if (transition) location.pathname = transition === "intermediate" || transition === "unrelated" ? "/c/loading" : reachedPath;
+		if (transition === "document") timeOrigin++;
+		if (transition === "origin") location = new URL(reachedPath, "https://example.test");
 		composer.textContent = "";
 		if (dotsEcho) {
 			const rendered = guardedCode
@@ -758,9 +778,9 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 			});
 		}
 	};
-	const clickExpected = hidden || dotsControl === "external";
+	const clickExpected = hidden || dotsControl === "external" || Boolean(transition || insertionDelay);
 	let dotsSend: HTMLButtonElement | undefined;
-	if (hidden || dotsControl) {
+	if (clickExpected || dotsControl) {
 		const send = claudeSend ?? document.createElement("button");
 		if (!claudeSend) send.setAttribute("aria-label", "Send");
 		// Synthetic mouse events have no submit handler in the hidden fixture.
@@ -808,6 +828,7 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 	});
 	const insertInPage = vi.fn((_operation: string, _ui: boolean, text: string) => {
 		composer.textContent = text;
+		claudeSend?.removeAttribute("disabled");
 		dotsSend?.removeAttribute("disabled");
 		return true;
 	});
@@ -820,10 +841,21 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
 		Runtime: {
 			evaluate: async ({ expression }: { expression: string }) => {
+				if (transition === "before-click" && expression.includes("dom.send.click()")) location.pathname = reachedPath;
+				if (submitted && expression.includes("return { ...dom.snapshot, document: identity")) {
+					confirmationReads++;
+					if (transition === "intermediate" && confirmationReads === 2) location.pathname = reachedPath;
+					if (transition === "second-id" && confirmationReads === 1) composer.textContent = prompt;
+					if (transition === "second-id" && confirmationReads === 2) {
+						location.pathname = reachedPath.replace(/0$/, "1");
+						composer.textContent = "";
+					}
+					if (transition === "second-id" && confirmationReads === 3) location.pathname = reachedPath;
+				}
 				if (urlTarget && expression.includes("Send evidence changed")) {
 					conversation.querySelector('[data-turn-key="old"]')?.remove();
 				}
-				return {
+				const response = {
 					result: {
 						value: runInNewContext(expression, {
 							document,
@@ -840,6 +872,10 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 						}),
 					},
 				};
+				if (insertionDelay && expression.includes('document.execCommand("insertText"')) {
+					await new Promise<void>((resolve) => setTimeout(resolve, insertionDelay));
+				}
+				return response;
 			},
 		},
 		// biome-ignore lint/style/useNamingConvention: CDP protocol domain.
@@ -862,7 +898,27 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 	}
 	let elapsed = 0;
 	const trace = vi.fn();
-	const result = await withChatCdpPage(
+	if (transition === "cli") {
+		const promptFile = join(fixturePolicyDir, "prompt.txt");
+		writeFileSync(promptFile, prompt);
+		const receipt = await runChatCdpFixture([
+			"send", "--tab", tab.id, "--expected-path", new URL(url).pathname, "--prompt-file", promptFile,
+			...(claude ? ["--provider", "claude"] : []),
+		], undefined, "success");
+		expect(receipt).toMatchObject({ state: "sent", expectedPath: reachedPath });
+		const receiptFile = join(fixturePolicyDir, "receipt.json");
+		writeFileSync(receiptFile, JSON.stringify(receipt));
+		cdp.list.mockResolvedValue([{ ...tab, url: location.href }]);
+		expect(await runChatCdpFixture([
+			"wait", "--receipt", receiptFile, "--timeout-ms", "50",
+		], undefined, "failure")).toMatchObject({ state: "uncertain", reason: "wait_timeout" });
+		expect(cdp.attach).toHaveBeenCalledTimes(2);
+		expect(directClicks).toBe(1);
+		expect(events).toEqual([]);
+		return;
+	}
+	if (insertionDelay) vi.useFakeTimers();
+	const resultPromise = withChatCdpPage(
 		{
 			port: 9333,
 			target: urlTarget && !dotsControl ? parseChatTarget(navigateNew ? "https://claude.ai/new" : url) : "current",
@@ -880,6 +936,40 @@ ${dotsEcho === "changed" ? "Different line" : "Second line"}</p>`;
 				trace,
 			}),
 	);
+	let result;
+	try {
+		if (insertionDelay) await vi.advanceTimersByTimeAsync(insertionDelay);
+		result = await resultPromise;
+	} finally {
+		if (insertionDelay) vi.useRealTimers();
+	}
+	if (insertionDelay === 60_100) {
+		expect(result).toMatchObject({ state: "failed", reason: "insertion_timeout", composer_left_text: true, cleared: false });
+		expect(trace.mock.calls.map(([stage]) => stage)).not.toContain("typed");
+		expect(events).toEqual([]);
+		expect(directClicks).toBe(0);
+		expect(insertInPage).toHaveBeenCalledOnce();
+		expect(composer.textContent).toBe(prompt);
+		return;
+	}
+	if (insertionDelay) {
+		expect(insertInPage).toHaveBeenCalledOnce();
+		expect(trace.mock.calls.filter(([stage]) => stage === "typed")).toHaveLength(1);
+	}
+	if (transition === "before-click") {
+		expect(result).toMatchObject({ state: "failed", reason: "target_changed" });
+		expect(directClicks).toBe(0);
+		expect(events).toEqual([]);
+		return;
+	}
+	if (transition) {
+		expect(result).toMatchObject(["chatgpt", "claude", "intermediate"].includes(transition)
+			? { state: "sent", conversationPath: reachedPath }
+			: { state: "uncertain", reason: "send_unconfirmed" });
+		expect(directClicks).toBe(1);
+		expect(events).toEqual([]);
+		return;
+	}
 	expect(insertInPage).toHaveBeenCalledTimes(guarded ? 1 : 0);
 	const blockedDots = Boolean(dotsControl && !clickExpected);
 	if (blockedDots) {
